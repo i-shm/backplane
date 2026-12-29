@@ -37,6 +37,7 @@ if [[ -f "${WEB_DIR}/package.json" ]]; then
       echo "ERROR: pnpm build succeeded but ${INDEX_FILE} was not produced." >&2
       exit 1
     fi
+    touch "${BUILD_DIR}/.gitkeep"
     exit 0
   fi
 
