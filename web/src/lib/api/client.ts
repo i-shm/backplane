@@ -1,4 +1,5 @@
 import { client } from '$lib/api/generated/client.gen';
+import { getJobArtifact } from '$lib/api/generated/sdk.gen';
 import type { ApiErrorBody, JobStatus } from '$lib/api/generated/types.gen';
 import { t, type MessageKey } from '$lib/i18n';
 
@@ -57,6 +58,10 @@ const API_ERROR_CODE_MAP: Record<string, MessageKey> = {
 	job_in_progress: 'errors.api.jobInProgress',
 	job_node_mismatch: 'errors.api.jobNodeMismatch',
 	job_not_running: 'errors.api.jobNotRunning',
+	invalid_job_kind: 'errors.api.invalidJobKind',
+	job_not_succeeded: 'errors.api.jobNotSucceeded',
+	artifact_not_found: 'errors.api.artifactNotFound',
+	invalid_artifact_path: 'errors.api.invalidArtifactPath',
 	internal_error: 'errors.api.internalError'
 };
 
@@ -129,5 +134,97 @@ export function formatApiError(error: unknown): FormattedApiError {
 
 	return {
 		message: t('errors.api.requestFailed')
+	};
+}
+
+/**
+ * Extracts a download filename from a `Content-Disposition` response header,
+ * supporting both RFC 5987 `filename*=` and quoted/unquoted `filename=`.
+ */
+export function parseContentDispositionFilename(header: string | null | undefined): string | null {
+	if (!header) return null;
+
+	const extendedMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)/i.exec(header);
+	if (extendedMatch?.[1]) {
+		const raw = extendedMatch[1].trim().replace(/^"(.*)"$/, '$1');
+		try {
+			const decoded = decodeURIComponent(raw).trim();
+			if (decoded.length > 0) return decoded;
+		} catch {
+			if (raw.length > 0) return raw;
+		}
+	}
+
+	const quotedMatch = /filename\s*=\s*"([^"\r\n]+)"/i.exec(header);
+	if (quotedMatch?.[1]) {
+		const name = quotedMatch[1].trim();
+		if (name.length > 0) return name;
+	}
+
+	const bareMatch = /filename\s*=\s*([^;\r\n]+)/i.exec(header);
+	if (bareMatch?.[1]) {
+		const name = bareMatch[1].trim();
+		if (name.length > 0) return name;
+	}
+
+	return null;
+}
+
+export interface DownloadedArtifact {
+	fileName: string;
+	sizeBytes: number;
+}
+
+/**
+ * Downloads a succeeded `export_instance` or `archive_instance` ZIP artifact via the generated
+ * `getJobArtifact` SDK operation using same-origin credentials (cached browser Basic auth),
+ * resolving the filename from `Content-Disposition` with a safe fallback.
+ */
+export async function downloadJobArtifact(
+	jobId: string,
+	fallbackFileName?: string | null
+): Promise<DownloadedArtifact> {
+	const { data, response } = await getJobArtifact({
+		path: { id: jobId },
+		parseAs: 'blob',
+		throwOnError: true
+	});
+
+	const rawData: unknown = data;
+	const blob =
+		rawData instanceof Blob
+			? rawData
+			: rawData instanceof ArrayBuffer
+				? new Blob([rawData], { type: 'application/zip' })
+				: new Blob([new Uint8Array(Array.isArray(rawData) ? rawData : [])], {
+						type: 'application/zip'
+					});
+
+	const headerFileName = parseContentDispositionFilename(
+		response.headers.get('content-disposition')
+	);
+	const trimmedFallback = fallbackFileName?.trim();
+	const fileName =
+		headerFileName ||
+		(trimmedFallback && trimmedFallback.length > 0 ? trimmedFallback : `backplane-${jobId}.zip`);
+
+	const objectUrl = URL.createObjectURL(blob);
+	try {
+		const link = document.createElement('a');
+		link.href = objectUrl;
+		link.download = fileName;
+		link.rel = 'noopener';
+		document.body.appendChild(link);
+		link.click();
+		link.remove();
+	} finally {
+		window.setTimeout(() => {
+			URL.revokeObjectURL(objectUrl);
+		}, 1000);
+	}
+
+	return {
+		fileName,
+		sizeBytes: blob.size
 	};
 }

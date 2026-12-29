@@ -4,15 +4,23 @@ Svelte 5 + SvelteKit static SPA for the Backplane fleet console. The production 
 
 ## Pages
 
-- `/` — fleet operations overview with summary counters (nodes online/offline, total and managed instances, running/stopped and degraded/failed counts), searchable and filterable instances and nodes tables, Create Instance dialog, managed lifecycle quick actions, and live job status tracking.
-- `/instances/[id]` — instance detail with a compact overview strip (host node, spec/revision, endpoint/ports, freshness), metadata, lifecycle controls and job status for managed instances, read-only notices for externally discovered containers, host platform capabilities/limitations, and published ports.
+- `/` — fleet operations overview with summary counters (nodes online/offline, total and managed instances, running/stopped and degraded/failed counts), searchable and filterable instances and nodes views (dense tables on desktop `md+`, stacked touch-friendly cards on mobile `< md`), Create Instance dialog, managed lifecycle quick actions (start/stop/restart and unified Remove/Archive/Export dialog), and live job status tracking with ZIP artifact download.
+- `/instances/[id]` — instance detail with a compact overview strip (host node, spec/revision, endpoint/ports, freshness), metadata, lifecycle controls (`Start`, `Stop`, `Restart`, and unified `Remove` dialog supporting container delete keeping data, destructive container + data delete with name confirmation, archive & remove with optional data deletion, and live ZIP export), live job status with admin-only ZIP download (`GET /api/v1/jobs/{id}/artifact`), read-only notices for externally discovered containers, host platform capabilities/limitations, and published ports (table on desktop, stacked cards on mobile).
+
+## Mobile responsive layout
+
+The console supports phone viewports (~360–430px wide) using Tailwind CSS responsive utilities without custom JS viewport listeners while preserving the desktop workbench layout:
+
+- **Navigation shell:** on `< md`, the desktop sidebar collapses into a compact top bar with a localized hamburger button opening a slide-over `Sheet` navigation drawer (auto-closing on route change), brand link, quick `Fleet` link on detail pages, and language switcher.
+- **Dashboard & detail views:** summary counters wrap into a 2-column grid on mobile; wide nodes, instances, and ports tables switch to stacked cards (`md:hidden`) with `>= 44px` touch targets; search/filter controls expand to full width; header and lifecycle action buttons wrap/stack cleanly.
+- **Dialogs:** Create Instance and Remove/Export dialogs clamp to `max-w-[calc(100vw-1rem)]` and `max-h-[calc(100dvh-1rem)]` with scrollable bodies and sticky footers that stack full-width buttons on small screens.
 
 ## Internationalization (i18n)
 
 The console ships with a lightweight, dependency-free i18n layer under `src/lib/i18n/` supporting English (`en`) and Simplified Chinese (`zh-CN`):
 
 - **Locale resolution & persistence:** reads `localStorage` key `backplane.locale` when valid; otherwise falls back to `navigator.language` (`zh*` -> `zh-CN`, all others -> `en`).
-- **Live switching:** the global header includes a language switcher (`app/locale-switcher.svelte`) backed by reactive Svelte 5 `$state` runes (`src/lib/i18n/state.svelte.ts`) that updates all visible copy, validation messages, API error mappings, and `document.documentElement.lang` immediately without reloading.
+- **Live switching:** both desktop and mobile headers include the language switcher (`app/locale-switcher.svelte`) backed by reactive Svelte 5 `$state` runes (`src/lib/i18n/state.svelte.ts`) that updates all visible copy, removal mode descriptions and security warnings, form validation messages, API/artifact download error mappings, mobile navigation labels, and `document.documentElement.lang` immediately without reloading.
 - **Type safety:** `src/lib/i18n/en.ts` defines the canonical `MessageKey` union and `src/lib/i18n/zh-CN.ts` is checked against `Record<MessageKey, string>`, so missing keys fail `svelte-check`.
 - **Locale-aware formatting:** `src/lib/format.ts` formats numbers, byte capacities (consistent `B`/`KiB`/`MiB`/`GiB`/`TiB` units), timestamps, and relative times with `Intl.NumberFormat`, `Intl.DateTimeFormat`, and `Intl.RelativeTimeFormat`.
 
@@ -51,13 +59,14 @@ Rust types and handlers are the source of truth. The generated client lives in `
 
 Regenerate with `bash scripts/gen-sdk.sh` from the repository root. Do not edit files under `src/lib/api/generated/` or hand-write fetch paths and response interfaces.
 
-`src/lib/api/client.ts` configures the generated client for same-origin relative requests and maps `ApiErrorBody` error codes to localized messages; it is initialized once from the root layout.
+`src/lib/api/client.ts` configures the generated client for same-origin relative requests, maps `ApiErrorBody` error codes (including artifact download errors) to localized messages, and wraps `getJobArtifact` for authenticated blob downloads using `Content-Disposition` filenames; it is initialized once from the root layout.
 
 ## UI architecture
 
 - `src/lib/components/ui/**` — vendored shadcn-svelte source (all 62 official components remain installed). Do not add business logic or page-specific styles here.
 - `src/lib/components/app/**` — project wrappers (status badges, panels, fleet summary, locale switcher, data table, buttons, inputs, alerts, etc.).
-- `src/lib/components/patterns/**` — composed workbench patterns such as the app shell, fleet tables, lifecycle dialogs, and job status panel.
+- `src/lib/components/patterns/**` — composed workbench patterns such as the responsive app shell, fleet tables/cards, lifecycle dialogs (`create-instance-dialog.svelte`, `remove-instance-dialog.svelte`), and job status panel with ZIP artifact download.
+- `src/lib/state/active-job.svelte.ts` — reactive client state handing off succeeded `archive_instance` jobs when navigating from `/instances/[id]` back to `/` so the Download ZIP action remains immediately accessible.
 - Business routes import only `app/**` and `patterns/**`, never `ui/**` directly.
 - The temporary admin component catalog route was removed from the product UI; see [the component usage matrix](../docs/ui/component-usage.md) for the current inventory of all 62 vendored components and their active product usage.
 

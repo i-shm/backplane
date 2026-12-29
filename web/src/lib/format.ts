@@ -7,6 +7,7 @@ import type {
 	NodeStatus,
 	OsFamily,
 	PortMapping,
+	RemoveMode,
 	RuntimeKind,
 	SupportTier
 } from '$lib/api/generated/types.gen';
@@ -253,8 +254,23 @@ export function formatJobKind(kind: JobKind | null | undefined): string {
 			return t('job.kind.restart');
 		case 'delete_instance':
 			return t('job.kind.delete');
+		case 'archive_instance':
+			return t('job.kind.archive');
+		case 'export_instance':
+			return t('job.kind.export');
 		default:
 			return t('job.kind.generic');
+	}
+}
+
+export function formatRemoveMode(mode: RemoveMode): string {
+	switch (mode) {
+		case 'delete':
+			return t('removeMode.delete');
+		case 'archive':
+			return t('removeMode.archive');
+		case 'export':
+			return t('removeMode.export');
 	}
 }
 

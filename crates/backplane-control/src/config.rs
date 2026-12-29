@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::ConfigError;
 
@@ -9,6 +10,8 @@ use crate::error::ConfigError;
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 /// Default SQLite connection URL (`sqlite://backplane.db`).
 pub const DEFAULT_DATABASE_URL: &str = "sqlite://backplane.db";
+/// Default root directory where single-node pilot archive/export ZIP artifacts are stored.
+pub const DEFAULT_ARCHIVE_ROOT: &str = "/home/somhairle/backplane/data/archives";
 
 /// Authentication credentials loaded from environment variables.
 #[derive(Clone, PartialEq, Eq)]
@@ -40,6 +43,11 @@ pub struct ControlConfig {
     pub database_url: String,
     /// Required pilot authentication configuration.
     pub auth: AuthConfig,
+    /// Root directory containing export/archive ZIP artifacts served by `GET /api/v1/jobs/{id}/artifact`.
+    ///
+    /// In the single-node pilot, `backplane-control` and `backplane-agent` share this directory via
+    /// `BACKPLANE_ARCHIVE_ROOT` (or derived as `<BACKPLANE_DATA_ROOT>/../archives`).
+    pub archive_root: PathBuf,
 }
 
 impl fmt::Debug for ControlConfig {
@@ -48,6 +56,7 @@ impl fmt::Debug for ControlConfig {
             .field("bind_addr", &self.bind_addr)
             .field("database_url", &self.database_url)
             .field("auth", &self.auth)
+            .field("archive_root", &self.archive_root)
             .finish()
     }
 }
@@ -56,7 +65,8 @@ impl ControlConfig {
     /// Loads [`ControlConfig`] from process environment variables, failing closed if auth is missing.
     ///
     /// # Errors
-    /// Returns [`ConfigError`] when required auth variables are absent/empty or `BACKPLANE_BIND` is invalid.
+    /// Returns [`ConfigError`] when required auth variables are absent/empty or `BACKPLANE_BIND` /
+    /// `BACKPLANE_ARCHIVE_ROOT` is invalid.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -64,7 +74,8 @@ impl ControlConfig {
     /// Loads [`ControlConfig`] using a custom lookup closure (used in tests without mutating process env).
     ///
     /// # Errors
-    /// Returns [`ConfigError`] when required auth variables are absent/empty or `BACKPLANE_BIND` is invalid.
+    /// Returns [`ConfigError`] when required auth variables are absent/empty or `BACKPLANE_BIND` /
+    /// `BACKPLANE_ARCHIVE_ROOT` is invalid.
     pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -85,6 +96,11 @@ impl ControlConfig {
         let admin_password = require_non_empty(&lookup, "BACKPLANE_ADMIN_PASSWORD")?;
         let agent_token = require_non_empty(&lookup, "BACKPLANE_AGENT_TOKEN")?;
 
+        let archive_root = resolve_archive_root(
+            lookup("BACKPLANE_ARCHIVE_ROOT").as_deref(),
+            lookup("BACKPLANE_DATA_ROOT").as_deref(),
+        )?;
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -93,8 +109,52 @@ impl ControlConfig {
                 admin_password,
                 agent_token,
             },
+            archive_root,
         })
     }
+}
+
+fn resolve_archive_root(
+    explicit_archive_root: Option<&str>,
+    data_root: Option<&str>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(raw) = explicit_archive_root
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let path = PathBuf::from(raw);
+        validate_root_path("BACKPLANE_ARCHIVE_ROOT", &path)?;
+        return Ok(path);
+    }
+
+    if let Some(raw) = data_root.map(str::trim).filter(|v| !v.is_empty()) {
+        let data_path = PathBuf::from(raw);
+        validate_root_path("BACKPLANE_DATA_ROOT", &data_path)?;
+        let derived = match data_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("archives"),
+            _ => data_path.join("archives"),
+        };
+        return Ok(derived);
+    }
+
+    Ok(PathBuf::from(DEFAULT_ARCHIVE_ROOT))
+}
+
+fn validate_root_path(name: &'static str, path: &Path) -> Result<(), ConfigError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ConfigError::InvalidEnv {
+            name,
+            reason: format!(
+                "path '{}' must be an absolute path without '..' components",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn require_non_empty<F>(lookup: &F, name: &'static str) -> Result<String, ConfigError>
@@ -128,11 +188,54 @@ mod tests {
         assert_eq!(cfg.bind_addr.to_string(), DEFAULT_BIND_ADDR);
         assert_eq!(cfg.database_url, DEFAULT_DATABASE_URL);
         assert_eq!(cfg.auth.admin_user, "ops");
+        assert_eq!(cfg.archive_root, PathBuf::from(DEFAULT_ARCHIVE_ROOT));
 
         let debug_str = format!("{cfg:?}");
         assert!(!debug_str.contains("super-secret-pass"));
         assert!(!debug_str.contains("agent-secret-token"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolves_archive_root_from_explicit_env_or_data_root() {
+        let env_from_data = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_AGENT_TOKEN", "tok"),
+            ("BACKPLANE_DATA_ROOT", "/srv/backplane/data/instances"),
+        ]);
+        let cfg_data = ControlConfig::from_lookup(lookup_from(&env_from_data))
+            .expect("derive archive root from data root");
+        assert_eq!(
+            cfg_data.archive_root,
+            PathBuf::from("/srv/backplane/data/archives")
+        );
+
+        let env_explicit = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_AGENT_TOKEN", "tok"),
+            ("BACKPLANE_DATA_ROOT", "/srv/backplane/data/instances"),
+            ("BACKPLANE_ARCHIVE_ROOT", "/mnt/backups/backplane"),
+        ]);
+        let cfg_explicit = ControlConfig::from_lookup(lookup_from(&env_explicit))
+            .expect("explicit archive root overrides data root");
+        assert_eq!(
+            cfg_explicit.archive_root,
+            PathBuf::from("/mnt/backups/backplane")
+        );
+
+        for bad in ["relative/archives", "/srv/backplane/../escape"] {
+            let env_bad = HashMap::from([
+                ("BACKPLANE_ADMIN_USER", "ops"),
+                ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+                ("BACKPLANE_AGENT_TOKEN", "tok"),
+                ("BACKPLANE_ARCHIVE_ROOT", bad),
+            ]);
+            let err = ControlConfig::from_lookup(lookup_from(&env_bad))
+                .expect_err("must reject invalid archive root");
+            assert!(matches!(err, ConfigError::InvalidEnv { .. }));
+        }
     }
 
     #[test]

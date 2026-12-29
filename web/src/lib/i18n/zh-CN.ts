@@ -12,6 +12,9 @@ export const zhCN: MessageDictionary = {
 	'shell.breadcrumb.instanceFallback': '实例',
 	'shell.languageSwitcher': '切换界面语言',
 	'shell.toggleSidebar': '切换侧边栏',
+	'shell.openNavigation': '打开导航菜单',
+	'shell.navigationTitle': '导航',
+	'shell.navigationDesc': '浏览 Backplane 控制台页面',
 
 	// Page Titles
 	'title.fleet': '舰队总览 — Backplane',
@@ -80,13 +83,24 @@ export const zhCN: MessageDictionary = {
 	'actions.stop': '停止',
 	'actions.restart': '重启',
 	'actions.delete': '删除',
+	'actions.remove': '移除',
+	'actions.exportZip': '导出 ZIP',
+	'actions.downloadZip': '下载 ZIP',
+	'actions.downloadingZip': '正在下载...',
+	'actions.viewDetails': '详情',
 	'actions.createInstance': '创建实例',
+
+	'removeMode.delete': '删除',
+	'removeMode.archive': '归档并移除',
+	'removeMode.export': '导出 ZIP',
 
 	'job.kind.create': '创建实例',
 	'job.kind.start': '启动实例',
 	'job.kind.stop': '停止实例',
 	'job.kind.restart': '重启实例',
 	'job.kind.delete': '删除实例',
+	'job.kind.archive': '归档并移除实例',
+	'job.kind.export': '导出实例 ZIP',
 	'job.kind.generic': '生命周期任务',
 
 	// API Error Messages
@@ -103,6 +117,10 @@ export const zhCN: MessageDictionary = {
 	'errors.api.jobInProgress': '该实例当前已有正在执行的生命周期任务。',
 	'errors.api.jobNodeMismatch': '该任务归属于其他节点。',
 	'errors.api.jobNotRunning': '该任务当前未处于运行状态。',
+	'errors.api.invalidJobKind': '该任务类型不生成可下载的归档文件。',
+	'errors.api.jobNotSucceeded': '仅在任务执行成功后才可下载归档文件。',
+	'errors.api.artifactNotFound': '控制面上未找到该归档文件。',
+	'errors.api.invalidArtifactPath': '归档文件路径未通过安全校验。',
 	'errors.api.internalError': '控制面发生内部错误。',
 	'errors.api.network': '请求控制面时发生网络错误。',
 	'errors.api.unknown': '控制面拒绝了本次请求。',
@@ -243,6 +261,45 @@ export const zhCN: MessageDictionary = {
 		'此操作将在节点 {nodeId} 上提交 delete_instance 任务以停止并移除该 Backplane 受管容器。仅带有 backplane.managed=true 标签且实例 ID 匹配的容器允许删除。',
 	'deleteDialog.confirm': '确认删除',
 
+	// Unified Remove / Archive / Export Dialog
+	'removeDialog.title': '移除或导出“{name}”',
+	'removeDialog.description':
+		'选择如何移除或备份节点 {nodeId} 上的 Backplane 受管实例“{name}”。',
+	'removeDialog.modeLabel': '操作模式',
+	'removeDialog.mode.deleteKeep.title': '删除容器（保留数据）',
+	'removeDialog.mode.deleteKeep.desc':
+		'停止并移除受管容器，同时在宿主机磁盘上保留其数据目录。',
+	'removeDialog.mode.deleteAll.title': '删除容器及数据',
+	'removeDialog.mode.deleteAll.desc':
+		'停止并移除容器，并永久删除宿主机上的数据目录。',
+	'removeDialog.mode.archive.title': '归档并移除',
+	'removeDialog.mode.archive.desc':
+		'将实例数据打包为可下载的 ZIP 归档（包含完整数据及密钥，仅限管理员），随后移除容器。',
+	'removeDialog.mode.export.title': '导出 ZIP',
+	'removeDialog.mode.export.desc':
+		'将实例数据打包为可下载的 ZIP 归档（包含完整数据及密钥，仅限管理员），同时保持容器继续运行。',
+	'removeDialog.securityNotice.title': '敏感归档（仅限管理员）',
+	'removeDialog.securityNotice.desc':
+		'导出的 ZIP 文件包含实例数据目录中的所有常规文件，其中可能含有密钥、令牌或凭据，请仅限管理员妥善保管。',
+	'removeDialog.deleteAllWarning.title': '永久删除数据',
+	'removeDialog.deleteAllWarning.desc':
+		'此操作将永久清除实例“{name}”在宿主机上的数据目录，且无法撤销。',
+	'removeDialog.confirmName.label': '请输入“{name}”以确认永久删除',
+	'removeDialog.confirmName.placeholder': '{name}',
+	'removeDialog.validation.confirmNameMismatch':
+		'请准确输入“{name}”以确认删除容器及数据。',
+	'removeDialog.archiveDeleteData.label': '创建 ZIP 归档后同时删除宿主机数据目录',
+	'removeDialog.archiveDeleteData.warningTitle': '归档完成后将删除宿主机数据',
+	'removeDialog.archiveDeleteData.warningDesc':
+		'ZIP 归档生成并移除容器后，宿主机数据目录将被永久删除。请在任务完成后及时下载 ZIP 文件。',
+	'removeDialog.errorTitle': '请求失败',
+	'removeDialog.errorTitleWithCode': '请求被拒绝（{code}）',
+	'removeDialog.submitting': '正在提交...',
+	'removeDialog.submit.deleteKeep': '删除容器',
+	'removeDialog.submit.deleteAll': '删除容器及数据',
+	'removeDialog.submit.archive': '归档并移除',
+	'removeDialog.submit.export': '导出 ZIP',
+
 	// Instance Actions Bar
 	'actionsBar.title': '生命周期操作',
 	'actionsBar.descOnline': '操作将生成持久化任务，由所在节点代理拉取并执行。',
@@ -272,6 +329,11 @@ export const zhCN: MessageDictionary = {
 	'jobPanel.failedNoDetails': '节点代理报告执行失败，但未提供详细信息。',
 	'jobPanel.completed': '{kind}已完成',
 	'jobPanel.containerShort': '容器 {id}',
+	'jobPanel.artifactReady': 'ZIP 归档已就绪（{fileName}）',
+	'jobPanel.artifactSize': '大小 {size}',
+	'jobPanel.artifactSecurityNote': '仅限管理员下载：包含完整实例数据及其中存储的密钥。',
+	'jobPanel.artifactDownloadErrorTitle': '下载 ZIP 失败',
+	'jobPanel.artifactDownloadErrorTitleWithCode': '下载 ZIP 失败（{code}）',
 	'jobPanel.meta.jobId': '任务 ID',
 	'jobPanel.meta.attempts': '尝试次数',
 	'jobPanel.meta.created': '创建时间',
@@ -290,12 +352,21 @@ export const zhCN: MessageDictionary = {
 	'toast.createFailedWithCode': '创建实例失败（{code}）',
 	'toast.actionFailed': '{action}失败',
 	'toast.actionFailedWithCode': '{action}失败（{code}）',
+	'toast.removeQueued': '已为 {name} 提交{mode}任务',
+	'toast.removeFailed': '{mode}失败',
+	'toast.removeFailedWithCode': '{mode}失败（{code}）',
 	'toast.instanceDeleted': '已删除实例“{name}”',
+	'toast.instanceArchived': '已归档并移除实例“{name}”',
+	'toast.artifactDownloaded': '已下载 {fileName}',
+	'toast.artifactDownloadFailed': '下载归档失败',
+	'toast.artifactDownloadFailedWithCode': '下载归档失败（{code}）',
 
 	// Instance Detail Page (/instances/[id])
 	'detail.titleFallback': '实例详情',
 	'detail.deleted.title': '实例已删除',
 	'detail.deleted.description': '受管实例“{name}”已从舰队中移除。',
+	'detail.archived.title': '实例已归档并移除',
+	'detail.archived.description': '受管实例“{name}”已完成归档并从舰队中移除。',
 	'detail.notFound.title': '未找到实例',
 	'detail.notFound.description': '当前舰队快照中不存在 ID 为“{id}”的实例。',
 	'detail.offlineNode.title': '所在节点已离线',

@@ -3,8 +3,8 @@
 import { type DefaultError, type MutationOptions, queryOptions } from '@tanstack/svelte-query';
 
 import { client } from '../client.gen';
-import { getFleet, getHealthz, getJob, getOpenApi, type Options, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction } from '../sdk.gen';
-import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceResponse } from '../types.gen';
+import { getFleet, getHealthz, getJob, getJobArtifact, getOpenApi, type Options, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove } from '../sdk.gen';
+import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResponse } from '../types.gen';
 
 /**
  * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
@@ -135,6 +135,37 @@ export const postInstanceActionMutation = (options?: Partial<Options<PostInstanc
     return mutationOptions;
 };
 
+/**
+ * Enqueues a removal, archive, or data export job (`delete`, `archive`, or `export`) for a
+ * Backplane-managed instance.
+ *
+ * - `delete`: removes the managed container (and deletes its host data directory when
+ * `delete_data` is `true`).
+ * - `archive`: packages all regular files in the instance data directory into a ZIP artifact,
+ * removes the managed container, marks the instance deleted on success, and deletes the host
+ * data directory when `delete_data` is `true`.
+ * - `export`: packages all regular files in the instance data directory into a ZIP artifact while
+ * leaving the container running and instance state unchanged.
+ *
+ * Security warning: `archive` and `export` ZIP artifacts contain all regular files in the
+ * instance data directory, including any secrets or credentials stored there.
+ *
+ * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+ */
+export const postInstanceRemoveMutation = (options?: Partial<Options<PostInstanceRemoveData>>): MutationOptions<PostInstanceRemoveResponse, PostInstanceRemoveError, Options<PostInstanceRemoveData>> => {
+    const mutationOptions: MutationOptions<PostInstanceRemoveResponse, PostInstanceRemoveError, Options<PostInstanceRemoveData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postInstanceRemove({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
 export const getJobQueryKey = (options: Options<GetJobData>) => createQueryKey('getJob', options);
 
 /**
@@ -151,6 +182,33 @@ export const getJobOptions = (options: Options<GetJobData>) => queryOptions<GetJ
         return data;
     },
     queryKey: getJobQueryKey(options)
+});
+
+export const getJobArtifactQueryKey = (options: Options<GetJobArtifactData>) => createQueryKey('getJobArtifact', options);
+
+/**
+ * Downloads the ZIP archive artifact produced by a succeeded `export_instance` or
+ * `archive_instance` job.
+ *
+ * Single-node pilot model: `backplane-control` reads the finalized ZIP directly from the shared
+ * `BACKPLANE_ARCHIVE_ROOT` directory after verifying that its canonical path resides strictly
+ * beneath the configured archive root. Multi-node artifact upload from remote agents is tracked
+ * as future work.
+ *
+ * Security warning: exported ZIP artifacts include all regular files from the instance data
+ * directory, which may contain secrets or credentials.
+ */
+export const getJobArtifactOptions = (options: Options<GetJobArtifactData>) => queryOptions<GetJobArtifactResponse, GetJobArtifactError, GetJobArtifactResponse, ReturnType<typeof getJobArtifactQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await getJobArtifact({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: getJobArtifactQueryKey(options)
 });
 
 export const getOpenApiQueryKey = (options?: Options<GetOpenApiData>) => createQueryKey('getOpenApi', options);

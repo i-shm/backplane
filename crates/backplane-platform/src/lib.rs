@@ -5,6 +5,7 @@
 pub mod error;
 pub mod fake;
 pub mod freebsd;
+pub mod fs_cleanup;
 pub mod linux;
 pub mod macos;
 pub mod podman;
@@ -21,6 +22,7 @@ pub use fake::{
     FakeIngressConnector, FakePlatform, FakeRuntime, FakeRuntimeCall, FakeServiceManager,
 };
 pub use freebsd::FreebsdPlatform;
+pub use fs_cleanup::remove_dir_all_under_root;
 pub use linux::LinuxPlatform;
 pub use macos::MacosPlatform;
 pub use podman::PodmanRuntime;

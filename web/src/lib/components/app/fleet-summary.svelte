@@ -105,11 +105,11 @@
 	{:else}
 		{#each metrics as item, idx (item.id)}
 			<div
-				class="flex flex-col gap-0.5 bg-card p-3 {idx === 4
+				class="flex min-w-0 flex-col gap-0.5 bg-card p-3 {idx === 4
 					? 'col-span-2 sm:col-span-2 lg:col-span-1'
 					: ''}"
 			>
-				<span class="text-[11px] font-medium text-muted-foreground">{item.label}</span>
+				<span class="truncate text-[11px] font-medium text-muted-foreground">{item.label}</span>
 				<span
 					class="text-lg font-semibold leading-tight tracking-tight tabular-nums {item.tone ===
 					'error'
@@ -118,7 +118,7 @@
 				>
 					{item.value}
 				</span>
-				<span class="text-[11px] text-muted-foreground tabular-nums">{item.sub}</span>
+				<span class="break-words text-[11px] text-muted-foreground tabular-nums">{item.sub}</span>
 			</div>
 		{/each}
 	{/if}

@@ -1,5 +1,6 @@
 //! Backplane node agent library: platform discovery, heartbeat construction, job execution, and run loop.
 
+pub mod archive;
 pub mod client;
 pub mod config;
 pub mod error;

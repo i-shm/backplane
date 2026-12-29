@@ -439,6 +439,116 @@
         ]
       }
     },
+    "/api/v1/instances/{id}/remove": {
+      "post": {
+        "tags": [
+          "instances"
+        ],
+        "summary": "Enqueues a removal, archive, or data export job (`delete`, `archive`, or `export`) for a\nBackplane-managed instance.",
+        "description": "- `delete`: removes the managed container (and deletes its host data directory when\n  `delete_data` is `true`).\n- `archive`: packages all regular files in the instance data directory into a ZIP artifact,\n  removes the managed container, marks the instance deleted on success, and deletes the host\n  data directory when `delete_data` is `true`.\n- `export`: packages all regular files in the instance data directory into a ZIP artifact while\n  leaving the container running and instance state unchanged.\n\nSecurity warning: `archive` and `export` ZIP artifacts contain all regular files in the\ninstance data directory, including any secrets or credentials stored there.\n\nUnmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).",
+        "operationId": "postInstanceRemove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Deterministic instance identifier (<node_id>:<name>)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client idempotency key for safe retries",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveInstanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Removal, archive, or export job enqueued (or existing job returned on replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveInstanceResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid remove payload or header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Instance not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Instance is unmanaged, busy, or idempotency key conflicted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/jobs/{id}": {
       "get": {
         "tags": [
@@ -480,6 +590,99 @@
           },
           "404": {
             "description": "Job not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/jobs/{id}/artifact": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Downloads the ZIP archive artifact produced by a succeeded `export_instance` or\n`archive_instance` job.",
+        "description": "Single-node pilot model: `backplane-control` reads the finalized ZIP directly from the shared\n`BACKPLANE_ARCHIVE_ROOT` directory after verifying that its canonical path resides strictly\nbeneath the configured archive root. Multi-node artifact upload from remote agents is tracked\nas future work.\n\nSecurity warning: exported ZIP artifacts include all regular files from the instance data\ndirectory, which may contain secrets or credentials.",
+        "operationId": "getJobArtifact",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Lifecycle job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ZIP archive artifact bytes",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Job kind does not produce an artifact or artifact path is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job or artifact file not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Job has not succeeded yet",
             "content": {
               "application/json": {
                 "schema": {
@@ -1021,7 +1224,9 @@
           "start_instance",
           "stop_instance",
           "restart_instance",
-          "delete_instance"
+          "delete_instance",
+          "archive_instance",
+          "export_instance"
         ]
       },
       "JobResultRequest": {
@@ -1441,6 +1646,45 @@
             "description": "Transport protocol (`tcp` or `udp`)."
           }
         }
+      },
+      "RemoveInstanceRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/instances/{id}/remove`.\n\nNote: `archive` and `export` ZIP artifacts contain all regular files from the instance data\ndirectory (including any secrets or credentials stored there).",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "delete_data": {
+            "type": "boolean",
+            "description": "When `true` (for `delete` or `archive`), delete the instance's persistent host data\ndirectory after container removal (and after ZIP creation in `archive` mode).\nIgnored in `export` mode."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RemoveMode",
+            "description": "Removal or backup operation mode (`delete`, `archive`, or `export`)."
+          }
+        }
+      },
+      "RemoveInstanceResponse": {
+        "type": "object",
+        "description": "Response body returned by `POST /api/v1/instances/{id}/remove`.",
+        "required": [
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobSummary",
+            "description": "Enqueued (or idempotently replayed) removal, archive, or export job."
+          }
+        }
+      },
+      "RemoveMode": {
+        "type": "string",
+        "description": "Operation mode requested via `POST /api/v1/instances/{id}/remove`.\n\nArchives and exports package all regular files inside the instance's persistent data directory,\nwhich may contain secrets, API keys, or credentials. Treat exported ZIP artifacts as sensitive.",
+        "enum": [
+          "delete",
+          "archive",
+          "export"
+        ]
       },
       "ReportedInstance": {
         "type": "object",

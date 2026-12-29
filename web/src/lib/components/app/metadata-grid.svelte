@@ -16,10 +16,12 @@
 	} = $props();
 </script>
 
-<dl class="grid grid-cols-1 divide-y divide-border border border-border sm:grid-cols-2 sm:divide-y-0">
+<dl
+	class="grid min-w-0 grid-cols-1 divide-y divide-border border border-border sm:grid-cols-2 sm:divide-y-0"
+>
 	{#each items as item, idx (item.label)}
 		<div
-			class="flex flex-col gap-0.5 px-3 py-2 {idx % 2 === 0
+			class="flex min-w-0 flex-col gap-0.5 px-3 py-2 {idx % 2 === 0
 				? 'sm:border-r sm:border-border'
 				: ''} {idx >= 2 ? 'sm:border-t sm:border-border' : ''}"
 		>

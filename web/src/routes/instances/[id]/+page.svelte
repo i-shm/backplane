@@ -13,11 +13,7 @@
 	import { toast } from 'svelte-sonner';
 	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
-	import type {
-		InstanceAction,
-		JobSummary,
-		PortMapping
-	} from '$lib/api/generated/types.gen';
+	import type { JobSummary, PortMapping } from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Badge from '$lib/components/app/badge.svelte';
 	import Button from '$lib/components/app/button.svelte';
@@ -48,6 +44,7 @@
 		formatTimestamp
 	} from '$lib/format';
 	import { t } from '$lib/i18n';
+	import { fleetActiveJob } from '$lib/state/active-job.svelte';
 
 	const instanceId = $derived.by(() => {
 		const raw = page.params.id ?? '';
@@ -75,12 +72,14 @@
 	let trackedJob = $state<JobSummary | null>(null);
 	let trackedForInstanceId = $state<string | null>(null);
 	let deletedInstanceName = $state<string | null>(null);
+	let deletedByArchive = $state(false);
 
 	$effect(() => {
 		if (trackedForInstanceId !== instanceId) {
 			trackedForInstanceId = instanceId;
 			trackedJob = null;
 			deletedInstanceName = null;
+			deletedByArchive = false;
 		}
 	});
 
@@ -98,10 +97,11 @@
 			: null
 	);
 
-	function handleJobEnqueued(action: InstanceAction, job: JobSummary) {
+	function handleJobEnqueued(job: JobSummary) {
 		trackedJob = job;
-		if (action === 'delete') {
+		if (job.kind === 'delete_instance' || job.kind === 'archive_instance') {
 			deletedInstanceName = instance?.name ?? instanceId;
+			deletedByArchive = job.kind === 'archive_instance';
 		}
 	}
 
@@ -117,9 +117,21 @@
 		}
 		if (job.status === 'succeeded') {
 			if (job.kind === 'delete_instance') {
-				const targetName = instance?.name ?? instanceId;
+				const targetName = instance?.name ?? deletedInstanceName ?? instanceId;
 				deletedInstanceName = targetName;
+				deletedByArchive = false;
 				toast.success(t('toast.instanceDeleted', { name: targetName }), {
+					description: t('toast.jobCompleted', { id: job.id })
+				});
+				void goto('/');
+				return;
+			}
+			if (job.kind === 'archive_instance') {
+				const targetName = instance?.name ?? deletedInstanceName ?? instanceId;
+				deletedInstanceName = targetName;
+				deletedByArchive = true;
+				fleetActiveJob.set({ job, instanceName: targetName });
+				toast.success(t('toast.instanceArchived', { name: targetName }), {
 					description: t('toast.jobCompleted', { id: job.id })
 				});
 				void goto('/');
@@ -293,16 +305,25 @@
 	</title>
 </svelte:head>
 
-<div class="flex flex-col gap-4">
-	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-		<div class="flex flex-wrap items-center gap-2">
-			<Button variant="outline" size="sm" href="/">
+<div class="flex min-w-0 flex-col gap-4">
+	<div
+		class="flex flex-col gap-3 border-b border-border pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+	>
+		<div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+			<Button
+				variant="outline"
+				size="sm"
+				href="/"
+				class="min-h-10 self-start sm:min-h-0 sm:self-auto"
+			>
 				<ArrowLeftIcon class="size-3" />
 				<span>{t('common.fleet')}</span>
 			</Button>
 			{#if instance}
-				<div class="flex flex-wrap items-center gap-2">
-					<h1 class="text-sm font-semibold tracking-tight text-foreground">{instance.name}</h1>
+				<div class="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+					<h1 class="break-words text-sm font-semibold tracking-tight text-foreground">
+						{instance.name}
+					</h1>
 					<StatusBadge kind="managed" value={Boolean(instance.managed)} />
 					<StatusBadge kind="instance" value={instance.state} />
 					<StatusBadge kind="health" value={instance.health} />
@@ -314,11 +335,12 @@
 			{/if}
 		</div>
 
-		<div class="flex items-center gap-2">
+		<div class="flex flex-col gap-2 sm:flex-row sm:items-center">
 			{#if instance?.url}
 				<Button
 					variant="outline"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					href={instance.url}
 					target="_blank"
 					rel="noopener noreferrer"
@@ -330,6 +352,7 @@
 			<Button
 				variant="outline"
 				size="sm"
+				class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 				disabled={fleetQuery.isFetching}
 				onclick={() => fleetQuery.refetch()}
 			>
@@ -345,7 +368,7 @@
 
 	{#if fleetQuery.isPending}
 		<div class="flex flex-col gap-3">
-			<Skeleton class="h-8 w-64" />
+			<Skeleton class="h-8 w-full max-w-64" />
 			<Skeleton class="h-36 w-full" />
 			<Skeleton class="h-36 w-full" />
 		</div>
@@ -361,7 +384,7 @@
 				<AlertCircleIcon />
 			{/snippet}
 			{#if formattedError.details}
-				<p class="mt-1 font-mono text-[11px]">{formattedError.details}</p>
+				<p class="mt-1 break-all font-mono text-[11px]">{formattedError.details}</p>
 			{/if}
 			{#snippet action()}
 				<Button variant="outline" size="sm" onclick={() => fleetQuery.refetch()}>
@@ -370,29 +393,35 @@
 			{/snippet}
 		</Alert>
 	{:else if !instance}
-		{#if deletedInstanceName || trackedJob?.kind === 'delete_instance'}
+		{#if deletedInstanceName || trackedJob?.kind === 'delete_instance' || trackedJob?.kind === 'archive_instance'}
 			<div class="flex flex-col gap-4">
-				{#if trackedJob && !isTerminalJobStatus(trackedJob.status)}
+				{#if trackedJob && (!isTerminalJobStatus(trackedJob.status) || trackedJob.kind === 'archive_instance')}
 					<JobStatusPanel
 						jobId={trackedJob.id}
 						initialJob={trackedJob}
 						title={t('jobPanel.titleActive')}
-						notifyOnTerminal={true}
+						notifyOnTerminal={!isTerminalJobStatus(trackedJob.status)}
 						onJobChange={handleJobChange}
 						onTerminal={handleJobTerminal}
 					/>
 				{/if}
 				<EmptyState
-					title={t('detail.deleted.title')}
-					description={t('detail.deleted.description', {
-						name: deletedInstanceName ?? instanceId
-					})}
+					title={deletedByArchive || trackedJob?.kind === 'archive_instance'
+						? t('detail.archived.title')
+						: t('detail.deleted.title')}
+					description={deletedByArchive || trackedJob?.kind === 'archive_instance'
+						? t('detail.archived.description', {
+								name: deletedInstanceName ?? instanceId
+							})
+						: t('detail.deleted.description', {
+								name: deletedInstanceName ?? instanceId
+							})}
 				>
 					{#snippet icon()}
 						<CircleCheckIcon />
 					{/snippet}
 					{#snippet actions()}
-						<Button variant="outline" size="sm" href="/">
+						<Button variant="outline" size="sm" class="min-h-11 sm:min-h-0" href="/">
 							<ArrowLeftIcon class="size-3" />
 							<span>{t('common.backToFleet')}</span>
 						</Button>
@@ -408,7 +437,7 @@
 					<SearchXIcon />
 				{/snippet}
 				{#snippet actions()}
-					<Button variant="outline" size="sm" href="/">
+					<Button variant="outline" size="sm" class="min-h-11 sm:min-h-0" href="/">
 						<ArrowLeftIcon class="size-3" />
 						<span>{t('common.backToFleet')}</span>
 					</Button>
@@ -418,11 +447,11 @@
 	{:else}
 		<!-- Compact overview strip: host, spec/revision, endpoint/ports, and freshness -->
 		<div class="grid grid-cols-1 gap-px border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
-			<div class="flex flex-col gap-0.5 bg-card p-3">
+			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3">
 				<span class="text-[11px] font-medium text-muted-foreground">
 					{t('detail.summary.hostNode')}
 				</span>
-				<div class="flex items-center gap-1.5">
+				<div class="flex min-w-0 flex-wrap items-center gap-1.5">
 					<span class="truncate text-xs font-medium text-foreground">
 						{hostNode?.name ?? instance.node_id}
 					</span>
@@ -435,7 +464,7 @@
 				</span>
 			</div>
 
-			<div class="flex flex-col gap-0.5 bg-card p-3">
+			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3">
 				<span class="text-[11px] font-medium text-muted-foreground">
 					{t('detail.summary.specRevision')}
 				</span>
@@ -453,7 +482,7 @@
 				</span>
 			</div>
 
-			<div class="flex flex-col gap-0.5 bg-card p-3">
+			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3">
 				<span class="text-[11px] font-medium text-muted-foreground">
 					{t('detail.summary.endpoint')}
 				</span>
@@ -462,7 +491,7 @@
 						href={instance.url}
 						target="_blank"
 						rel="noopener noreferrer"
-						class="inline-flex items-center gap-1 truncate font-mono text-xs text-foreground underline underline-offset-2 hover:text-muted-foreground"
+						class="inline-flex min-w-0 items-center gap-1 truncate font-mono text-xs text-foreground underline underline-offset-2 hover:text-muted-foreground"
 						title={instance.url}
 					>
 						<span class="truncate">{instance.url}</span>
@@ -485,14 +514,14 @@
 				{/if}
 			</div>
 
-			<div class="flex flex-col gap-0.5 bg-card p-3 tabular-nums">
+			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3 tabular-nums">
 				<span class="text-[11px] font-medium text-muted-foreground">
 					{t('detail.summary.updated')}
 				</span>
 				<span class="text-xs font-medium text-foreground">
 					{formatRelativeTime(instance.updated_at)}
 				</span>
-				<span class="font-mono text-[11px] text-muted-foreground">
+				<span class="truncate font-mono text-[11px] text-muted-foreground">
 					{formatTimestamp(instance.updated_at)}
 				</span>
 			</div>
@@ -531,7 +560,7 @@
 			/>
 		{/if}
 
-		<Tabs.Root bind:value={activeTab}>
+		<Tabs.Root bind:value={activeTab} class="min-w-0">
 			<Tabs.List>
 				<Tabs.Trigger value="overview">{t('detail.tabs.overview')}</Tabs.Trigger>
 				<Tabs.Trigger value="platform">{t('detail.tabs.platform')}</Tabs.Trigger>
@@ -540,7 +569,7 @@
 				</Tabs.Trigger>
 			</Tabs.List>
 
-			<Tabs.Content value="overview">
+			<Tabs.Content value="overview" class="min-w-0">
 				<Panel
 					title={t('detail.overview.title')}
 					description={instance.managed === true
@@ -551,8 +580,8 @@
 				</Panel>
 			</Tabs.Content>
 
-			<Tabs.Content value="platform">
-				<div class="flex flex-col gap-4">
+			<Tabs.Content value="platform" class="min-w-0">
+				<div class="flex min-w-0 flex-col gap-4">
 					{#if hostNode}
 						<Panel
 							title={t('detail.node.panelTitle', { name: hostNode.name })}
@@ -572,7 +601,7 @@
 								title={t('detail.platform.panelTitle')}
 								description={t('detail.platform.panelDesc')}
 							>
-								<div class="flex flex-col gap-3">
+								<div class="flex min-w-0 flex-col gap-3">
 									<MetadataGrid items={platformMetadata} />
 
 									<div class="flex flex-col gap-1.5">
@@ -606,7 +635,7 @@
 												{/snippet}
 												<ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-xs">
 													{#each hostNode.platform.limitations as limitation (limitation)}
-														<li>{limitation}</li>
+														<li class="break-words">{limitation}</li>
 													{/each}
 												</ul>
 											</Alert>
@@ -634,14 +663,48 @@
 				</div>
 			</Tabs.Content>
 
-			<Tabs.Content value="ports">
+			<Tabs.Content value="ports" class="min-w-0">
 				<Panel
 					title={t('detail.ports.panelTitle')}
 					description={t('detail.ports.panelDesc')}
 					noPadding
 				>
 					{#if instance.ports && instance.ports.length > 0}
-						<DataTable data={instance.ports} columns={portColumns} />
+						<div class="hidden md:block">
+							<DataTable data={instance.ports} columns={portColumns} />
+						</div>
+						<div class="divide-y divide-border md:hidden">
+							{#each instance.ports as port, idx (`${port.container_port}-${port.protocol}-${port.host_port ?? ''}-${idx}`)}
+								<div class="flex flex-col gap-1.5 p-3 text-xs">
+									<div class="flex items-center justify-between gap-2">
+										<span class="font-mono font-medium text-foreground">
+											{formatPortMapping(port)}
+										</span>
+										<Badge variant="outline" class="font-mono text-[10px]">
+											{port.protocol.toUpperCase()}
+										</Badge>
+									</div>
+									<div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+										<div class="flex min-w-0 flex-col">
+											<span>{t('detail.ports.col.containerPort')}</span>
+											<span class="font-mono text-foreground">{port.container_port}</span>
+										</div>
+										<div class="flex min-w-0 flex-col">
+											<span>{t('detail.ports.col.hostPort')}</span>
+											<span class="font-mono text-foreground">
+												{port.host_port != null ? port.host_port : '—'}
+											</span>
+										</div>
+										<div class="col-span-2 flex min-w-0 flex-col">
+											<span>{t('detail.ports.col.hostBindIp')}</span>
+											<span class="break-all font-mono text-foreground">
+												{port.host_ip ?? '—'}
+											</span>
+										</div>
+									</div>
+								</div>
+							{/each}
+						</div>
 					{:else}
 						<div class="p-3">
 							<EmptyState

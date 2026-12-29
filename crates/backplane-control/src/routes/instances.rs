@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use backplane_domain::{
     ApiErrorBody, CreateInstanceRequest, CreateInstanceResponse, InstanceActionRequest,
-    InstanceActionResponse,
+    InstanceActionResponse, RemoveInstanceRequest, RemoveInstanceResponse,
 };
 use chrono::Utc;
 use uuid::Uuid;
@@ -122,6 +122,71 @@ pub async fn post_instance_action(
     );
 
     Ok((StatusCode::ACCEPTED, Json(InstanceActionResponse { job })))
+}
+
+/// Enqueues a removal, archive, or data export job (`delete`, `archive`, or `export`) for a
+/// Backplane-managed instance.
+///
+/// - `delete`: removes the managed container (and deletes its host data directory when
+///   `delete_data` is `true`).
+/// - `archive`: packages all regular files in the instance data directory into a ZIP artifact,
+///   removes the managed container, marks the instance deleted on success, and deletes the host
+///   data directory when `delete_data` is `true`.
+/// - `export`: packages all regular files in the instance data directory into a ZIP artifact while
+///   leaving the container running and instance state unchanged.
+///
+/// Security warning: `archive` and `export` ZIP artifacts contain all regular files in the
+/// instance data directory, including any secrets or credentials stored there.
+///
+/// Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/instances/{id}/remove",
+    tag = "instances",
+    operation_id = "postInstanceRemove",
+    security(("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Deterministic instance identifier (<node_id>:<name>)"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client idempotency key for safe retries")
+    ),
+    request_body = RemoveInstanceRequest,
+    responses(
+        (status = 202, description = "Removal, archive, or export job enqueued (or existing job returned on replay)", body = RemoveInstanceResponse),
+        (status = 400, description = "Invalid remove payload or header", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 404, description = "Instance not found", body = ApiErrorBody),
+        (status = 409, description = "Instance is unmanaged, busy, or idempotency key conflicted", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn post_instance_remove(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<RemoveInstanceRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<RemoveInstanceResponse>), ApiError> {
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request("invalid_json", err.body_text()))?;
+
+    let idempotency_key = match extract_idempotency_key(&headers)? {
+        Some(key) => key,
+        None => format!("remove:{id}:{}:{}", request.mode.as_str(), Uuid::new_v4()),
+    };
+
+    let job = state
+        .store
+        .enqueue_instance_remove(&id, request, &idempotency_key, Utc::now())
+        .await?;
+
+    tracing::info!(
+        instance_id = %id,
+        mode = %request.mode,
+        delete_data = request.delete_data,
+        job_id = %job.id,
+        "enqueued managed instance remove/archive/export job"
+    );
+
+    Ok((StatusCode::ACCEPTED, Json(RemoveInstanceResponse { job })))
 }
 
 fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {

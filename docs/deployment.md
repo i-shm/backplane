@@ -38,6 +38,8 @@ The control-plane binary embeds `web/build` at compile time. Rebuild `backplane-
   backplane.env       # 0600, control-plane config (Basic admin + agent token)
   agent.env           # 0600, agent config (control URL + token + node identity)
   data/backplane.db   # SQLite (WAL)
+  data/instances/     # Managed instance volumes (BACKPLANE_DATA_ROOT)
+  data/archives/      # Export/archive ZIP artifacts (BACKPLANE_ARCHIVE_ROOT)
   logs/
 ```
 
@@ -51,6 +53,7 @@ BACKPLANE_DATABASE_URL=sqlite:///home/somhairle/backplane/data/backplane.db
 BACKPLANE_ADMIN_USER=admin
 BACKPLANE_ADMIN_PASSWORD=<random>
 BACKPLANE_AGENT_TOKEN=<random>
+BACKPLANE_ARCHIVE_ROOT=/home/somhairle/backplane/data/archives
 ```
 
 `agent.env` (mode 0600):
@@ -61,8 +64,12 @@ BACKPLANE_AGENT_TOKEN=<same token as control plane>
 BACKPLANE_NODE_ID=<uuid>
 BACKPLANE_NODE_NAME=pangolin
 BACKPLANE_PODMAN_SOCKET=/run/user/1000/podman/podman.sock
+BACKPLANE_DATA_ROOT=/home/somhairle/backplane/data/instances
+BACKPLANE_ARCHIVE_ROOT=/home/somhairle/backplane/data/archives
 BACKPLANE_INTERVAL_SECS=15
 ```
+
+In the single-node pilot, `backplane-control` and `backplane-agent` share `BACKPLANE_ARCHIVE_ROOT` on the local filesystem (defaulting to `<data_root>/../archives`). Multi-node artifact upload from remote agents is tracked as future work. Exported ZIP archives contain all regular files from the instance data directory (excluding symlinks, sockets, `*.lock`, `*.tmp`, `gateway.lock`, and `state/*.heartbeat`), which may include secrets or credentials; protect archive storage and downloads accordingly.
 
 Never commit these files or print secret values.
 

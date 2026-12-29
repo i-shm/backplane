@@ -4,7 +4,7 @@
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import { toast } from 'svelte-sonner';
-	import { formatApiError } from '$lib/api/client';
+	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
 	import type { CreateInstanceResponse, JobSummary } from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
@@ -20,26 +20,44 @@
 	import NodesTable from '$lib/components/patterns/nodes-table.svelte';
 	import { formatJobKind, formatRelativeTime, formatTimestamp } from '$lib/format';
 	import { t } from '$lib/i18n';
+	import { fleetActiveJob } from '$lib/state/active-job.svelte';
 
 	const fleetQuery = createQuery(() => getFleetOptions());
 	const formattedError = $derived(fleetQuery.isError ? formatApiError(fleetQuery.error) : null);
 
 	let createDialogOpen = $state(false);
-	let activeJob = $state<{ job: JobSummary; instanceName: string } | null>(null);
+	const activeJob = $derived(fleetActiveJob.current);
 
 	function handleInstanceCreated(response: CreateInstanceResponse) {
-		activeJob = {
+		fleetActiveJob.set({
 			job: response.job,
 			instanceName: response.instance.name
-		};
+		});
 	}
 
 	function handleRowJobStarted(job: JobSummary, instanceName: string) {
-		activeJob = { job, instanceName };
+		fleetActiveJob.set({ job, instanceName });
+	}
+
+	function handleJobChange(job: JobSummary) {
+		fleetActiveJob.updateJob(job);
 	}
 
 	function handleJobTerminal(job: JobSummary) {
+		fleetActiveJob.updateJob(job);
 		if (job.status === 'succeeded') {
+			if (job.kind === 'delete_instance' && activeJob?.instanceName) {
+				toast.success(t('toast.instanceDeleted', { name: activeJob.instanceName }), {
+					description: t('toast.jobCompleted', { id: job.id })
+				});
+				return;
+			}
+			if (job.kind === 'archive_instance' && activeJob?.instanceName) {
+				toast.success(t('toast.instanceArchived', { name: activeJob.instanceName }), {
+					description: t('toast.jobCompleted', { id: job.id })
+				});
+				return;
+			}
 			toast.success(t('toast.jobSucceeded', { kind: formatJobKind(job.kind) }), {
 				description: activeJob?.instanceName
 					? `${activeJob.instanceName} (${job.id})`
@@ -57,16 +75,18 @@
 	<title>{t('title.fleet')}</title>
 </svelte:head>
 
-<div class="flex flex-col gap-4">
-	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-		<div class="flex flex-col gap-0.5">
+<div class="flex min-w-0 flex-col gap-4">
+	<div
+		class="flex flex-col gap-3 border-b border-border pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+	>
+		<div class="flex min-w-0 flex-col gap-0.5">
 			<div class="flex flex-wrap items-center gap-2">
 				<h1 class="text-sm font-semibold tracking-tight text-foreground">{t('fleet.title')}</h1>
 				<Badge variant="outline" class="h-5 text-[10px] text-muted-foreground">
 					{t('app.phaseBadge')}
 				</Badge>
 			</div>
-			<p class="text-[11px] text-muted-foreground tabular-nums">
+			<p class="break-words text-[11px] text-muted-foreground tabular-nums">
 				{#if fleetQuery.data}
 					{t('fleet.snapshotAt', {
 						relative: formatRelativeTime(fleetQuery.data.generated_at),
@@ -80,10 +100,11 @@
 			</p>
 		</div>
 
-		<div class="flex items-center gap-2">
+		<div class="grid grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
 			<Button
 				variant="default"
 				size="sm"
+				class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 				disabled={!fleetQuery.data || fleetQuery.data.nodes.length === 0}
 				onclick={() => (createDialogOpen = true)}
 			>
@@ -93,6 +114,7 @@
 			<Button
 				variant="outline"
 				size="sm"
+				class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 				disabled={fleetQuery.isFetching}
 				onclick={() => fleetQuery.refetch()}
 			>
@@ -112,9 +134,10 @@
 			initialJob={activeJob.job}
 			instanceName={activeJob.instanceName}
 			showInstanceLink={true}
-			notifyOnTerminal={true}
+			notifyOnTerminal={!isTerminalJobStatus(activeJob.job.status)}
+			onJobChange={handleJobChange}
 			onTerminal={handleJobTerminal}
-			onDismiss={() => (activeJob = null)}
+			onDismiss={() => fleetActiveJob.clear()}
 		/>
 	{/if}
 
@@ -149,7 +172,7 @@
 				<AlertCircleIcon />
 			{/snippet}
 			{#if formattedError.details}
-				<p class="mt-1 font-mono text-[11px]">{formattedError.details}</p>
+				<p class="mt-1 break-all font-mono text-[11px]">{formattedError.details}</p>
 			{/if}
 			{#snippet action()}
 				<Button variant="outline" size="sm" onclick={() => fleetQuery.refetch()}>

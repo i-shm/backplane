@@ -20,11 +20,11 @@ Phase 2a adds a safe lifecycle slice on top of the read-only Phase 1 foundation:
 
 - Node agent heartbeat, idempotent node/instance inventory, and stale-node detection (30 seconds).
 - Durable `jobs` and `instance_revisions` tables (migration `0002_lifecycle_jobs.sql`); jobs are claimed atomically in the heartbeat acknowledgement and reported back through `POST /api/v1/agents/jobs/{job_id}/result`.
-- Managed lifecycle API: `POST /api/v1/instances`, `POST /api/v1/instances/{id}/actions`, `GET /api/v1/jobs/{id}`; managed instances are labeled `backplane.managed=true` and `backplane.instance-id=<id>`.
+- Managed lifecycle API: `POST /api/v1/instances`, `POST /api/v1/instances/{id}/actions`, `POST /api/v1/instances/{id}/remove` (`delete` / `archive` / `export` with optional `delete_data`), `GET /api/v1/jobs/{id}`, and `GET /api/v1/jobs/{id}/artifact` (ZIP download for succeeded `archive`/`export` jobs); managed instances are labeled `backplane.managed=true` and `backplane.instance-id=<id>`.
 - Control plane endpoints: `GET /healthz`, `POST /api/v1/agents/heartbeat`, `GET /api/v1/fleet`, `GET /api/v1/openapi.json`, plus the lifecycle endpoints above.
 - SQLite persistence with embedded SQLx migrations; deterministic instance IDs from `(node_id, container_name)`; unmanaged containers remain read-only and are rejected by mutation actions.
 - OpenAPI 3.1 export and generated TypeScript SDK with `@tanstack/svelte-query` options.
-- SvelteKit console pages with English / Simplified Chinese i18n: fleet overview (`/`) with operations summary, node/instance filters, Create Instance dialog, and managed-instance actions; instance detail (`/instances/[id]`) with overview strip, lifecycle controls, job status, host platform capabilities, and ports.
+- SvelteKit console pages with English / Simplified Chinese i18n and mobile-friendly responsive layout (collapsible mobile header + slide-over navigation drawer, stacked cards on phones for nodes/instances/ports, and viewport-fitted dialogs): fleet overview (`/`) with operations summary, node/instance filters, Create Instance dialog, and managed-instance actions; instance detail (`/instances/[id]`) with overview strip, lifecycle controls, unified Remove dialog (`delete` keeping or erasing data with name confirmation, `archive` & remove with optional data deletion, and `export` ZIP keeping the container running), live job status with admin-only ZIP artifact download, host platform capabilities, and ports.
 - OS abstraction layer with a Linux Tier 1 adapter, macOS path/capability adapter, Windows/FreeBSD capability descriptors, and test fakes.
 - Single-binary control plane with embedded static assets, SPA fallback, MIME detection, cache headers, and a hash-based CSP for SvelteKit's inline bootstrap script.
 
@@ -132,7 +132,7 @@ cargo run -p backplane-agent -- \
   --once
 ```
 
-Remove `--once` to run continuously with exponential backoff (capped at 60 seconds). Every flag also accepts the matching `BACKPLANE_*` environment variable: `BACKPLANE_CONTROL_URL`, `BACKPLANE_AGENT_TOKEN`, `BACKPLANE_NODE_ID`, `BACKPLANE_NODE_NAME`, `BACKPLANE_PODMAN_SOCKET`, `BACKPLANE_DATA_ROOT`, `BACKPLANE_INTERVAL_SECS`, `BACKPLANE_READY_TIMEOUT_SECS`.
+Remove `--once` to run continuously with exponential backoff (capped at 60 seconds). Every flag also accepts the matching `BACKPLANE_*` environment variable: `BACKPLANE_CONTROL_URL`, `BACKPLANE_AGENT_TOKEN`, `BACKPLANE_NODE_ID`, `BACKPLANE_NODE_NAME`, `BACKPLANE_PODMAN_SOCKET`, `BACKPLANE_DATA_ROOT`, `BACKPLANE_ARCHIVE_ROOT` (default `<data_root>/../archives`), `BACKPLANE_INTERVAL_SECS`, `BACKPLANE_READY_TIMEOUT_SECS`. `backplane-control` also accepts `BACKPLANE_ARCHIVE_ROOT` (or derives `<BACKPLANE_DATA_ROOT>/../archives`) so both binaries share the archive directory in the single-node pilot (multi-node artifact upload from remote agents is future work).
 
 ### 4. Run the console in development
 
@@ -163,7 +163,9 @@ The production control-plane binary serves the embedded console without an exter
 | `GET /api/v1/fleet` | HTTP Basic admin credentials | Return the `FleetSnapshot` including managed metadata (`managed`, `desired_state`, `revision`, `last_job_id`) |
 | `POST /api/v1/instances` | HTTP Basic admin credentials | Create a Backplane-managed instance spec, revision 1, and `create_instance` job (`201 Created`, optional `Idempotency-Key`) |
 | `POST /api/v1/instances/{id}/actions` | HTTP Basic admin credentials | Enqueue `start`, `stop`, `restart`, or `delete` on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
+| `POST /api/v1/instances/{id}/remove` | HTTP Basic admin credentials | Enqueue `delete`, `archive`, or `export` (with optional `delete_data` for `delete`/`archive`) on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
 | `GET /api/v1/jobs/{id}` | HTTP Basic admin credentials | Inspect durable lifecycle job status, attempts, error, and result (`200 OK`) |
+| `GET /api/v1/jobs/{id}/artifact` | HTTP Basic admin credentials | Download the ZIP archive (`application/zip`) produced by a succeeded `export_instance` or `archive_instance` job (contains all regular files in the instance data directory, including any secrets) |
 | `GET /api/v1/openapi.json` | HTTP Basic admin credentials | Return the OpenAPI 3.1 document |
 | `GET /` and extensionless app routes | HTTP Basic admin credentials | Serve embedded SPA; missing files with extensions return 404 |
 | Unknown `/api/*` | HTTP Basic admin credentials | JSON 404 (never SPA HTML) |

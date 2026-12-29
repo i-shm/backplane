@@ -313,7 +313,7 @@ export type InstanceSummary = {
 /**
  * Typed operation performed by a node agent job.
  */
-export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance';
+export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance' | 'archive_instance' | 'export_instance';
 
 /**
  * Request body posted by a node agent to `POST /api/v1/agents/jobs/{job_id}/result`.
@@ -571,6 +571,43 @@ export type PortMapping = {
 };
 
 /**
+ * Request body for `POST /api/v1/instances/{id}/remove`.
+ *
+ * Note: `archive` and `export` ZIP artifacts contain all regular files from the instance data
+ * directory (including any secrets or credentials stored there).
+ */
+export type RemoveInstanceRequest = {
+    /**
+     * When `true` (for `delete` or `archive`), delete the instance's persistent host data
+     * directory after container removal (and after ZIP creation in `archive` mode).
+     * Ignored in `export` mode.
+     */
+    delete_data?: boolean;
+    /**
+     * Removal or backup operation mode (`delete`, `archive`, or `export`).
+     */
+    mode: RemoveMode;
+};
+
+/**
+ * Response body returned by `POST /api/v1/instances/{id}/remove`.
+ */
+export type RemoveInstanceResponse = {
+    /**
+     * Enqueued (or idempotently replayed) removal, archive, or export job.
+     */
+    job: JobSummary;
+};
+
+/**
+ * Operation mode requested via `POST /api/v1/instances/{id}/remove`.
+ *
+ * Archives and exports package all regular files inside the instance's persistent data directory,
+ * which may contain secrets, API keys, or credentials. Treat exported ZIP artifacts as sensitive.
+ */
+export type RemoveMode = 'delete' | 'archive' | 'export';
+
+/**
  * Normalized instance state included in an [`AgentHeartbeat`].
  */
 export type ReportedInstance = {
@@ -825,6 +862,58 @@ export type PostInstanceActionResponses = {
 
 export type PostInstanceActionResponse = PostInstanceActionResponses[keyof PostInstanceActionResponses];
 
+export type PostInstanceRemoveData = {
+    body: RemoveInstanceRequest;
+    headers?: {
+        /**
+         * Optional client idempotency key for safe retries
+         */
+        'Idempotency-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Deterministic instance identifier (<node_id>:<name>)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/instances/{id}/remove';
+};
+
+export type PostInstanceRemoveErrors = {
+    /**
+     * Invalid remove payload or header
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Instance not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Instance is unmanaged, busy, or idempotency key conflicted
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostInstanceRemoveError = PostInstanceRemoveErrors[keyof PostInstanceRemoveErrors];
+
+export type PostInstanceRemoveResponses = {
+    /**
+     * Removal, archive, or export job enqueued (or existing job returned on replay)
+     */
+    202: RemoveInstanceResponse;
+};
+
+export type PostInstanceRemoveResponse = PostInstanceRemoveResponses[keyof PostInstanceRemoveResponses];
+
 export type GetJobData = {
     body?: never;
     path: {
@@ -862,6 +951,52 @@ export type GetJobResponses = {
 };
 
 export type GetJobResponse = GetJobResponses[keyof GetJobResponses];
+
+export type GetJobArtifactData = {
+    body?: never;
+    path: {
+        /**
+         * Lifecycle job identifier
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/jobs/{id}/artifact';
+};
+
+export type GetJobArtifactErrors = {
+    /**
+     * Job kind does not produce an artifact or artifact path is invalid
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Job or artifact file not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Job has not succeeded yet
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type GetJobArtifactError = GetJobArtifactErrors[keyof GetJobArtifactErrors];
+
+export type GetJobArtifactResponses = {
+    /**
+     * ZIP archive artifact bytes
+     */
+    200: Array<number>;
+};
+
+export type GetJobArtifactResponse = GetJobArtifactResponses[keyof GetJobArtifactResponses];
 
 export type GetOpenApiData = {
     body?: never;

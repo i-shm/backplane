@@ -23,17 +23,17 @@
 	} = $props();
 </script>
 
-<UiAlert.Root {variant} class={cn('rounded-none px-3 py-2.5 shadow-none', className)}>
+<UiAlert.Root {variant} class={cn('min-w-0 rounded-none px-3 py-2.5 shadow-none', className)}>
 	{#if icon}
 		{@render icon()}
 	{/if}
 	{#if title}
-		<UiAlert.Title class="text-xs font-medium">{title}</UiAlert.Title>
+		<UiAlert.Title class="min-w-0 break-words text-xs font-medium">{title}</UiAlert.Title>
 	{/if}
 	{#if description || children}
-		<UiAlert.Description class="text-xs">
+		<UiAlert.Description class="min-w-0 break-words text-xs">
 			{#if description}
-				<p>{description}</p>
+				<p class="break-words">{description}</p>
 			{/if}
 			{@render children?.()}
 		</UiAlert.Description>
