@@ -141,6 +141,7 @@ mod tests {
                 health: None,
                 ports: Vec::new(),
                 labels: BTreeMap::new(),
+                restart_count: None,
             },
             RuntimeContainer {
                 id: "c1".to_owned(),
@@ -154,6 +155,7 @@ mod tests {
                     "backplane.url".to_owned(),
                     "https://a.example.com".to_owned(),
                 )]),
+                restart_count: None,
             },
         ];
 

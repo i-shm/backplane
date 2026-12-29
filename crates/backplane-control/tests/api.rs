@@ -9,10 +9,10 @@ use backplane_control::db::Store;
 use backplane_control::{AppState, build_router};
 use backplane_domain::{
     AgentHeartbeat, ApiErrorBody, CreateInstanceRequest, CreateInstanceResponse, FleetSnapshot,
-    HealthStatus, HeartbeatAck, InstanceAction, InstanceActionRequest, InstanceActionResponse,
-    InstanceId, InstanceState, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary,
-    NodeFacts, NodeStatus, OkResponse, OsFamily, PlatformCapabilities, ReportedInstance,
-    RuntimeKind, SupportTier,
+    HealthStatus, HeartbeatAck, InstanceAction, InstanceActionJobPayload, InstanceActionRequest,
+    InstanceActionResponse, InstanceId, InstanceState, JobKind, JobResultRequest, JobResultStatus,
+    JobStatus, JobSummary, NodeFacts, NodeStatus, OkResponse, OsFamily, PlatformCapabilities,
+    ReportedInstance, RuntimeKind, SupportTier,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -621,6 +621,11 @@ async fn lifecycle_create_heartbeat_claim_result_and_actions_flow() {
             serde_json::from_slice(&body_bytes(claim_resp).await).expect("parse claim ack");
         assert_eq!(claim_ack.jobs.len(), 1);
         assert_eq!(claim_ack.jobs[0].id, act_body.job.id);
+        let action_payload: InstanceActionJobPayload =
+            serde_json::from_str(&claim_ack.jobs[0].payload_json)
+                .expect("decode claimed action payload");
+        assert_eq!(action_payload.name, "hermes-pilot");
+        assert_eq!(action_payload.host_port, Some(19140));
 
         // Report success.
         let done_resp = app

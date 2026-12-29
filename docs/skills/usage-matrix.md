@@ -32,7 +32,7 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 - [x] `m09-domain` — `applied`: declarative `InstanceSpec` validation (`[a-z0-9][a-z0-9-]{0,30}`, non-privileged ports `1024..=65535`), managed vs unmanaged ownership invariants, idempotent job state machine, and heartbeat reconciliation policy (`crates/backplane-domain/src/lifecycle.rs`, `crates/backplane-control/src/db.rs`).
 - [ ] `m10-performance` — allocation, cache and hot-path reviews; baseline budgets. Phase 1 budget, Phase 2 benchmark.
 - [ ] `m11-ecosystem` — crate selection, features, workspace dependency policy. Phase 1.
-- [ ] `m12-lifecycle` — connection pools, cleanup, RAII guards, graceful shutdown. Phase 1.
+- [x] `m12-lifecycle` — `applied`: container creation failure rollback (label-guarded removal on start/readiness failure) and post-start readiness gating in `crates/backplane-agent/src/jobs.rs`.
 - [x] `m13-domain-error` — `applied`: categorized API boundary errors (`crates/backplane-control/src/error.rs`) and transient vs permanent `AgentError::is_retryable()` with capped exponential backoff (`crates/backplane-agent/src/{error,report}.rs`).
 - [ ] `m14-mental-model` — document ownership/concurrency mental model for maintainers. Phase 1 docs.
 
@@ -79,3 +79,4 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 - 2026-12-29: snapshot imported; 51 Rust skills linked; no phase accepted yet.
 - 2026-12-29: Phase 1 backend/platform/agent Rust foundation pass applied 16 Rust skills + `rust-sveltekit-single-binary`; awaiting Hermes build/test verification and Phase 1 frontend pass.
 - 2026-12-29: Phase 2 backend/platform/agent lifecycle slice applied 17 Rust skills (adding `m09-domain`, extending `m05-type-driven`, `m07-concurrency`, `general-security`, `rust-review`, `domain-web`, `domain-cli`); awaiting Hermes verification and Phase 2 web pass.
+- 2026-12-29: Phase 2 lifecycle hardening pass applied `m12-lifecycle` (and reinforced `m05-type-driven`, `m06-error-handling`, `m07-concurrency`, `m09-domain`, `domain-cli`, `rust-review`) for spec-driven container `command`, `BACKPLANE_READY_TIMEOUT_SECS` readiness probing, action `host_port` propagation, and create-failure rollback.

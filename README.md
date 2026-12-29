@@ -132,7 +132,7 @@ cargo run -p backplane-agent -- \
   --once
 ```
 
-Remove `--once` to run continuously with exponential backoff (capped at 60 seconds). Every flag also accepts the matching `BACKPLANE_*` environment variable: `BACKPLANE_CONTROL_URL`, `BACKPLANE_AGENT_TOKEN`, `BACKPLANE_NODE_ID`, `BACKPLANE_NODE_NAME`, `BACKPLANE_PODMAN_SOCKET`, `BACKPLANE_DATA_ROOT`, `BACKPLANE_INTERVAL_SECS`.
+Remove `--once` to run continuously with exponential backoff (capped at 60 seconds). Every flag also accepts the matching `BACKPLANE_*` environment variable: `BACKPLANE_CONTROL_URL`, `BACKPLANE_AGENT_TOKEN`, `BACKPLANE_NODE_ID`, `BACKPLANE_NODE_NAME`, `BACKPLANE_PODMAN_SOCKET`, `BACKPLANE_DATA_ROOT`, `BACKPLANE_INTERVAL_SECS`, `BACKPLANE_READY_TIMEOUT_SECS`.
 
 ### 4. Run the console in development
 

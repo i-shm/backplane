@@ -1,19 +1,70 @@
-//! Typed lifecycle job validation, safe data directory resolution, and execution.
+//! Typed lifecycle job validation, safe data directory resolution, post-start readiness checks,
+//! rollback, and execution.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use backplane_domain::{
-    AgentJob, CreateInstanceJobPayload, InstanceActionJobPayload, InstanceId, JobKind,
-    JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE,
-    LABEL_NODE_ID, validate_instance_name,
+    AgentJob, CreateInstanceJobPayload, HERMES_GATEWAY_CMD, InstanceActionJobPayload, InstanceId,
+    JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
+    LABEL_MANAGED_TRUE, LABEL_NODE_ID, validate_host_port, validate_instance_name,
 };
 use backplane_platform::{
     ContainerRuntime, CreateContainerSpec, PlatformError, verify_managed_labels,
 };
+use tokio::time::Instant;
 
 use crate::config::AgentConfig;
+
+const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_READY_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_NO_PORT_SETTLE_DURATION: Duration = Duration::from_secs(3);
+const MIN_HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Timing parameters governing post-start container and HTTP readiness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadinessOptions {
+    /// Total deadline for the instance to become ready.
+    pub timeout: Duration,
+    /// Delay between consecutive readiness polls.
+    pub poll_interval: Duration,
+    /// Per-request HTTP timeout for `GET http://127.0.0.1:{host_port}/`.
+    pub http_timeout: Duration,
+    /// Container-state check window used when `host_port` is absent from legacy action payloads.
+    pub no_port_settle_duration: Duration,
+}
+
+impl ReadinessOptions {
+    /// Derives production [`ReadinessOptions`] from [`AgentConfig`].
+    #[must_use]
+    pub fn from_config(config: &AgentConfig) -> Self {
+        let timeout = Duration::from_secs(config.ready_timeout_secs.max(1));
+        Self {
+            timeout,
+            poll_interval: DEFAULT_READY_POLL_INTERVAL,
+            http_timeout: DEFAULT_READY_HTTP_TIMEOUT,
+            no_port_settle_duration: DEFAULT_NO_PORT_SETTLE_DURATION.min(timeout),
+        }
+    }
+}
+
+/// Returns the explicit container command vector for Backplane-managed Hermes instances.
+#[must_use]
+pub fn hermes_gateway_command() -> Vec<String> {
+    HERMES_GATEWAY_CMD
+        .iter()
+        .map(|&arg| arg.to_owned())
+        .collect()
+}
+
+/// Returns `true` when an HTTP status from `GET http://127.0.0.1:{host_port}/` indicates the
+/// Hermes gateway is serving traffic (`< 500`, rejecting `5xx` including `502`/`503`/`504`).
+#[must_use]
+pub fn is_ready_http_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() < 500
+}
 
 /// Resolves and safely creates an instance's persistent data directory strictly beneath `data_root`.
 ///
@@ -116,12 +167,24 @@ pub fn resolve_instance_data_dir(
 
 /// Executes a single typed [`AgentJob`] against `runtime` and produces a terminal [`JobResultRequest`].
 ///
-/// Enforces node identity, typed payload validation, data-root containment, and managed-label
-/// guards. Never invokes a shell and never panics on bad payloads or runtime failures.
+/// Enforces node identity, typed payload validation, data-root containment, managed-label guards,
+/// post-start readiness checks (with rollback on create failure), and never invokes a shell or
+/// panics on bad payloads or runtime failures.
 pub async fn execute_job(
     runtime: &dyn ContainerRuntime,
     config: &AgentConfig,
     job: &AgentJob,
+) -> JobResultRequest {
+    let readiness = ReadinessOptions::from_config(config);
+    execute_job_with_readiness(runtime, config, job, readiness).await
+}
+
+/// Executes a single typed [`AgentJob`] using explicit [`ReadinessOptions`].
+pub async fn execute_job_with_readiness(
+    runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
+    job: &AgentJob,
+    readiness: ReadinessOptions,
 ) -> JobResultRequest {
     if job.node_id != config.node_id {
         return failed_result(
@@ -134,10 +197,10 @@ pub async fn execute_job(
     }
 
     let outcome = match job.kind {
-        JobKind::CreateInstance => execute_create_instance(runtime, config, job).await,
-        JobKind::StartInstance => execute_start_instance(runtime, job).await,
+        JobKind::CreateInstance => execute_create_instance(runtime, config, job, readiness).await,
+        JobKind::StartInstance => execute_start_instance(runtime, job, readiness).await,
         JobKind::StopInstance => execute_stop_instance(runtime, job).await,
-        JobKind::RestartInstance => execute_restart_instance(runtime, job).await,
+        JobKind::RestartInstance => execute_restart_instance(runtime, job, readiness).await,
         JobKind::DeleteInstance => execute_delete_instance(runtime, job).await,
     };
 
@@ -161,10 +224,168 @@ fn failed_result(node_id: backplane_domain::NodeId, error: String) -> JobResultR
     }
 }
 
+async fn check_container_running(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+) -> Result<(), String> {
+    let inspected = runtime
+        .inspect_container(container_name)
+        .await
+        .map_err(|err| {
+            format!("failed to inspect container '{container_name}' during readiness check: {err}")
+        })?;
+
+    if let Some(count @ 1..) = inspected.restart_count {
+        return Err(format!(
+            "container '{container_name}' restarted during readiness check (restart_count={count})"
+        ));
+    }
+
+    if !inspected.state.eq_ignore_ascii_case("running") {
+        return Err(format!(
+            "container '{container_name}' is not running during readiness check (state='{}')",
+            inspected.state
+        ));
+    }
+
+    Ok(())
+}
+
+async fn wait_for_instance_ready(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    host_port: Option<u16>,
+    options: ReadinessOptions,
+) -> Result<(), String> {
+    let start = Instant::now();
+
+    let Some(port) = host_port else {
+        let settle_duration = options.no_port_settle_duration.min(options.timeout);
+        let deadline = start + settle_duration;
+        tracing::debug!(
+            container = %container_name,
+            settle_ms = settle_duration.as_millis(),
+            "action payload omitted host_port; skipping HTTP probe and checking container state"
+        );
+        loop {
+            check_container_running(runtime, container_name).await?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(options.poll_interval.min(remaining)).await;
+        }
+    };
+
+    let http = reqwest::Client::builder()
+        .timeout(options.http_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|err| format!("failed to construct readiness HTTP client: {err}"))?;
+
+    let url = format!("http://127.0.0.1:{port}/");
+    let deadline = start + options.timeout;
+    let mut last_probe_error: Option<String>;
+
+    loop {
+        check_container_running(runtime, container_name).await?;
+
+        let remaining_before_probe = deadline.saturating_duration_since(Instant::now());
+        let min_probe = MIN_HTTP_PROBE_TIMEOUT.min(options.http_timeout);
+        let attempt_timeout = if remaining_before_probe.is_zero() {
+            min_probe
+        } else {
+            options
+                .http_timeout
+                .min(remaining_before_probe)
+                .max(min_probe)
+        };
+
+        match http.get(url.as_str()).timeout(attempt_timeout).send().await {
+            Ok(response) => {
+                let status = response.status();
+                if is_ready_http_status(status) {
+                    tracing::info!(
+                        container = %container_name,
+                        url = %url,
+                        status = status.as_u16(),
+                        "instance passed post-start readiness probe"
+                    );
+                    return Ok(());
+                }
+                tracing::debug!(
+                    container = %container_name,
+                    url = %url,
+                    status = status.as_u16(),
+                    "instance readiness probe returned non-ready status; retrying"
+                );
+                last_probe_error = Some(format!("HTTP {status}"));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    container = %container_name,
+                    url = %url,
+                    error = %err,
+                    "instance readiness probe transport error; retrying"
+                );
+                last_probe_error = Some(err.to_string());
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let detail = last_probe_error
+                .as_deref()
+                .unwrap_or("readiness deadline exceeded");
+            return Err(format!(
+                "instance '{container_name}' failed readiness check at {url} after {:?} (last probe: {detail})",
+                options.timeout
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(options.poll_interval.min(remaining)).await;
+    }
+}
+
+async fn rollback_created_container(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+    cause: String,
+) -> String {
+    tracing::warn!(
+        container = %container_name,
+        instance_id = %expected_instance_id,
+        error = %cause,
+        "rolling back newly created container after startup or readiness failure"
+    );
+    match runtime
+        .remove_container(container_name, expected_instance_id, true)
+        .await
+    {
+        Ok(()) | Err(PlatformError::NotFound { .. }) => {
+            format!("{cause}; rolled back created container '{container_name}'")
+        }
+        Err(rb_err) => {
+            tracing::error!(
+                container = %container_name,
+                instance_id = %expected_instance_id,
+                rollback_error = %rb_err,
+                "failed to roll back newly created container"
+            );
+            format!("{cause}; rollback removal of container '{container_name}' failed: {rb_err}")
+        }
+    }
+}
+
 async fn execute_create_instance(
     runtime: &dyn ContainerRuntime,
     config: &AgentConfig,
     job: &AgentJob,
+    readiness: ReadinessOptions,
 ) -> Result<serde_json::Value, String> {
     let payload: CreateInstanceJobPayload = serde_json::from_str(&job.payload_json)
         .map_err(|err| format!("invalid create_instance job payload: {err}"))?;
@@ -217,10 +438,18 @@ async fn execute_create_instance(
                 .start_container(&existing.name, expected_instance_id.as_str())
                 .await
                 .map_err(|err| err.to_string())?;
+            wait_for_instance_ready(
+                runtime,
+                &existing.name,
+                Some(payload.spec.host_port),
+                readiness,
+            )
+            .await?;
             return Ok(serde_json::json!({
                 "container_id": existing.id,
                 "created": false,
                 "started": true,
+                "ready": true,
                 "data_dir": data_dir.display().to_string(),
             }));
         }
@@ -240,6 +469,7 @@ async fn execute_create_instance(
     let create_spec = CreateContainerSpec {
         name: payload.spec.name.clone(),
         image: payload.spec.image,
+        command: hermes_gateway_command(),
         labels,
         env: payload.spec.env,
         host_port: payload.spec.host_port,
@@ -254,15 +484,43 @@ async fn execute_create_instance(
         .await
         .map_err(|err| err.to_string())?;
 
-    runtime
+    if let Err(err) = runtime
         .start_container(&create_spec.name, expected_instance_id.as_str())
         .await
-        .map_err(|err| err.to_string())?;
+    {
+        let msg = rollback_created_container(
+            runtime,
+            &create_spec.name,
+            expected_instance_id.as_str(),
+            format!("failed to start container '{}': {err}", create_spec.name),
+        )
+        .await;
+        return Err(msg);
+    }
+
+    if let Err(err) = wait_for_instance_ready(
+        runtime,
+        &create_spec.name,
+        Some(payload.spec.host_port),
+        readiness,
+    )
+    .await
+    {
+        let msg = rollback_created_container(
+            runtime,
+            &create_spec.name,
+            expected_instance_id.as_str(),
+            format!("post-start readiness check failed: {err}"),
+        )
+        .await;
+        return Err(msg);
+    }
 
     Ok(serde_json::json!({
         "container_id": container_id,
         "created": true,
         "started": true,
+        "ready": true,
         "data_dir": data_dir.display().to_string(),
     }))
 }
@@ -273,6 +531,10 @@ fn parse_action_payload(job: &AgentJob) -> Result<InstanceActionJobPayload, Stri
 
     if payload.name.trim().is_empty() {
         return Err("action payload container name must not be empty".to_owned());
+    }
+    if let Some(port) = payload.host_port {
+        validate_host_port(port)
+            .map_err(|err| format!("invalid {} job payload host_port: {err}", job.kind))?;
     }
     if job
         .instance_id
@@ -291,15 +553,18 @@ fn parse_action_payload(job: &AgentJob) -> Result<InstanceActionJobPayload, Stri
 async fn execute_start_instance(
     runtime: &dyn ContainerRuntime,
     job: &AgentJob,
+    readiness: ReadinessOptions,
 ) -> Result<serde_json::Value, String> {
     let payload = parse_action_payload(job)?;
     runtime
         .start_container(&payload.name, payload.instance_id.as_str())
         .await
         .map_err(|err| err.to_string())?;
+    wait_for_instance_ready(runtime, &payload.name, payload.host_port, readiness).await?;
     Ok(serde_json::json!({
         "action": "start",
         "name": payload.name,
+        "ready": true,
     }))
 }
 
@@ -321,15 +586,18 @@ async fn execute_stop_instance(
 async fn execute_restart_instance(
     runtime: &dyn ContainerRuntime,
     job: &AgentJob,
+    readiness: ReadinessOptions,
 ) -> Result<serde_json::Value, String> {
     let payload = parse_action_payload(job)?;
     runtime
         .restart_container(&payload.name, payload.instance_id.as_str())
         .await
         .map_err(|err| err.to_string())?;
+    wait_for_instance_ready(runtime, &payload.name, payload.host_port, readiness).await?;
     Ok(serde_json::json!({
         "action": "restart",
         "name": payload.name,
+        "ready": true,
     }))
 }
 
@@ -358,7 +626,34 @@ async fn execute_delete_instance(
 
 #[cfg(test)]
 mod tests {
+    use backplane_domain::{InstanceSpec, NodeId};
+    use backplane_platform::{FakePlatform, FakeRuntimeCall, RuntimeContainer};
+    use uuid::Uuid;
+
     use super::*;
+
+    fn test_config(node_id: NodeId, data_root: PathBuf) -> AgentConfig {
+        AgentConfig {
+            control_url: "http://127.0.0.1:8080".to_owned(),
+            agent_token: "test-token".to_owned(),
+            node_id,
+            node_name: "test-node".to_owned(),
+            podman_socket: None,
+            data_root,
+            interval_secs: 10,
+            ready_timeout_secs: 2,
+            once: true,
+        }
+    }
+
+    fn fast_readiness() -> ReadinessOptions {
+        ReadinessOptions {
+            timeout: Duration::from_millis(120),
+            poll_interval: Duration::from_millis(25),
+            http_timeout: Duration::from_millis(50),
+            no_port_settle_duration: Duration::from_millis(60),
+        }
+    }
 
     #[test]
     fn resolve_instance_data_dir_enforces_root_boundary() {
@@ -392,5 +687,200 @@ mod tests {
             resolve_instance_data_dir(&root, "hermes-f", root.to_str()).is_err(),
             "data root itself must be rejected"
         );
+    }
+
+    #[test]
+    fn is_ready_http_status_accepts_sub_500_and_rejects_5xx() {
+        for ok_status in [
+            reqwest::StatusCode::OK,
+            reqwest::StatusCode::FOUND,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+        ] {
+            assert!(
+                is_ready_http_status(ok_status),
+                "expected {ok_status} to count as ready"
+            );
+        }
+
+        for not_ready in [
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                !is_ready_http_status(not_ready),
+                "expected {not_ready} to keep polling"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_action_payload_without_host_port_checks_container_state_without_http_probe() {
+        let temp = tempfile::tempdir().expect("temp data root");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-legacy");
+        let cfg = test_config(node_id, temp.path().join("instances"));
+
+        let platform = FakePlatform::with_containers(vec![RuntimeContainer {
+            id: "cid-legacy".to_owned(),
+            name: "hermes-legacy".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            state: "exited".to_owned(),
+            status_text: Some("Exited (0)".to_owned()),
+            health: None,
+            ports: Vec::new(),
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                (
+                    LABEL_INSTANCE_ID.to_owned(),
+                    instance_id.as_str().to_owned(),
+                ),
+                (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+            ]),
+            restart_count: None,
+        }]);
+        let rt = platform.fake_runtime();
+
+        // Legacy payload omits host_port completely.
+        let legacy_json = format!(
+            r#"{{"instance_id":"{}","name":"hermes-legacy"}}"#,
+            instance_id.as_str()
+        );
+        let job = AgentJob {
+            id: "job-legacy-start".to_owned(),
+            kind: JobKind::StartInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: legacy_json,
+        };
+
+        let ok_res = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(ok_res.status, JobResultStatus::Succeeded);
+
+        // If container exits instead of staying running, state check still fails without removing container.
+        rt.set_post_start_state(Some("exited".to_owned()));
+        let fail_res = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(fail_res.status, JobResultStatus::Failed);
+        assert!(
+            fail_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not running")
+        );
+        assert!(rt.inspect_container("hermes-legacy").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn create_rolls_back_when_start_fails() {
+        let temp = tempfile::tempdir().expect("temp data root");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-start-err");
+        let cfg = test_config(node_id, temp.path().join("instances"));
+
+        let platform = FakePlatform::with_containers(Vec::new());
+        let rt = platform.fake_runtime();
+        rt.set_start_failure(Some("simulated start error".to_owned()));
+
+        let spec = InstanceSpec {
+            name: "hermes-start-err".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            host_port: 19250,
+            data_dir: None,
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+            env: BTreeMap::new(),
+        };
+        let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
+            instance_id: instance_id.clone(),
+            revision: 1,
+            spec,
+        })
+        .expect("serialize create payload");
+
+        let job = AgentJob {
+            id: "job-start-err".to_owned(),
+            kind: JobKind::CreateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        };
+
+        let result = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(result.status, JobResultStatus::Failed);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("rolled back")
+        );
+
+        let calls = rt.calls();
+        assert!(matches!(calls.first(), Some(FakeRuntimeCall::Create(_))));
+        assert!(matches!(
+            calls.last(),
+            Some(FakeRuntimeCall::Remove {
+                target,
+                force: true,
+                ..
+            }) if target == "hermes-start-err"
+        ));
+        assert!(matches!(
+            rt.inspect_container("hermes-start-err").await,
+            Err(PlatformError::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_rolls_back_when_restart_count_is_nonzero() {
+        let temp = tempfile::tempdir().expect("temp data root");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-crashloop");
+        let cfg = test_config(node_id, temp.path().join("instances"));
+
+        let platform = FakePlatform::with_containers(Vec::new());
+        let rt = platform.fake_runtime();
+        rt.set_post_start_restart_count(Some(2));
+
+        let spec = InstanceSpec {
+            name: "hermes-crashloop".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            host_port: 19251,
+            data_dir: None,
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+            env: BTreeMap::new(),
+        };
+        let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
+            instance_id: instance_id.clone(),
+            revision: 1,
+            spec,
+        })
+        .expect("serialize create payload");
+
+        let job = AgentJob {
+            id: "job-crashloop".to_owned(),
+            kind: JobKind::CreateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        };
+
+        let result = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(result.status, JobResultStatus::Failed);
+        let err_msg = result.error.as_deref().unwrap_or("");
+        assert!(err_msg.contains("restart_count=2"));
+        assert!(err_msg.contains("rolled back"));
+        assert!(matches!(
+            rt.inspect_container("hermes-crashloop").await,
+            Err(PlatformError::NotFound { .. })
+        ));
     }
 }

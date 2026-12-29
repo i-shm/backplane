@@ -1,23 +1,26 @@
 //! Integration tests for agent `--once` heartbeat delivery, Bearer auth, job execution, and safety guards.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::routing::post;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use backplane_agent::client::HeartbeatClient;
 use backplane_agent::config::AgentConfig;
 use backplane_agent::error::AgentError;
 use backplane_agent::run_agent;
 use backplane_domain::{
-    AgentHeartbeat, AgentJob, CreateInstanceJobPayload, HealthStatus, HeartbeatAck,
-    InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState, JobKind, JobResultRequest,
-    JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID,
-    OkResponse, OsFamily, PortMapping, SupportTier,
+    AgentHeartbeat, AgentJob, CreateInstanceJobPayload, HERMES_GATEWAY_CMD, HealthStatus,
+    HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState, JobKind,
+    JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE,
+    LABEL_NODE_ID, OkResponse, OsFamily, PortMapping, SupportTier,
 };
-use backplane_platform::{FakePlatform, FakeRuntimeCall, RuntimeContainer};
+use backplane_platform::{
+    ContainerRuntime, FakePlatform, FakeRuntimeCall, PlatformError, RuntimeContainer,
+};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -129,6 +132,44 @@ fn no_proxy_client(control_url: &str, token: &str) -> HeartbeatClient {
     HeartbeatClient::with_client(http, control_url, token)
 }
 
+async fn spawn_instance_http_fixture(statuses: Vec<StatusCode>) -> (u16, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_handler = hits.clone();
+    let statuses = Arc::new(statuses);
+
+    let app = Router::new().route(
+        "/",
+        get(move || {
+            let hits = hits_handler.clone();
+            let statuses = statuses.clone();
+            async move {
+                let idx = hits.fetch_add(1, Ordering::SeqCst);
+                let status = statuses
+                    .get(idx)
+                    .or_else(|| statuses.last())
+                    .copied()
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                let mut headers = HeaderMap::new();
+                if status == StatusCode::FOUND {
+                    headers.insert(header::LOCATION, HeaderValue::from_static("/login"));
+                }
+                (status, headers, "")
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local instance HTTP fixture");
+    let port = listener.local_addr().expect("read fixture addr").port();
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (port, hits)
+}
+
 #[tokio::test]
 async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
     let temp = tempfile::tempdir().expect("temp data root");
@@ -153,6 +194,7 @@ async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
             "backplane.url".to_owned(),
             "https://alice.example.com".to_owned(),
         )]),
+        restart_count: None,
     }]));
 
     let config = AgentConfig {
@@ -163,6 +205,7 @@ async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
         podman_socket: None,
         data_root: temp.path().join("instances"),
         interval_secs: 10,
+        ready_timeout_secs: 2,
         once: true,
     };
 
@@ -216,6 +259,7 @@ async fn agent_once_fails_when_control_plane_returns_non_2xx() {
         podman_socket: None,
         data_root: temp.path().join("instances"),
         interval_secs: 10,
+        ready_timeout_secs: 2,
         once: true,
     };
 
@@ -237,11 +281,15 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
     let node_id = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("fixed uuid");
     let instance_id = InstanceId::deterministic(node_id, "hermes-pilot");
 
+    // Local HTTP fixture returns 503 on the first probe, then 302 Found once ready.
+    let (host_port, probe_hits) =
+        spawn_instance_http_fixture(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::FOUND]).await;
+
     let spec = InstanceSpec {
         name: "hermes-pilot".to_owned(),
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
-        host_port: 19150,
+        host_port,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.5),
@@ -280,21 +328,24 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
         podman_socket: None,
         data_root: data_root.clone(),
         interval_secs: 10,
+        ready_timeout_secs: 3,
         once: true,
     };
 
     let client = no_proxy_client(&control_url, &config.agent_token);
     run_agent(platform, config, client, std::future::pending())
         .await
-        .expect("agent --once succeeds on create job");
+        .expect("agent --once succeeds on create job after readiness 302");
 
-    // Verify FakeRuntime created + started container with managed labels and data dir under root.
+    // Verify FakeRuntime created + started container with explicit Hermes command and managed labels.
     let calls = rt.calls();
     assert_eq!(calls.len(), 2);
     match &calls[0] {
         FakeRuntimeCall::Create(spec) => {
             assert_eq!(spec.name, "hermes-pilot");
-            assert_eq!(spec.host_port, 19150);
+            assert_eq!(spec.host_port, host_port);
+            let cmd_refs: Vec<&str> = spec.command.iter().map(String::as_str).collect();
+            assert_eq!(cmd_refs.as_slice(), HERMES_GATEWAY_CMD);
             assert_eq!(
                 spec.labels.get(LABEL_MANAGED).map(String::as_str),
                 Some(LABEL_MANAGED_TRUE)
@@ -313,6 +364,10 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
         other => panic!("expected Create call, got {other:?}"),
     }
     assert!(matches!(calls[1], FakeRuntimeCall::Start { .. }));
+    assert!(
+        probe_hits.load(Ordering::SeqCst) >= 2,
+        "expected readiness probe to retry after 503 until 302"
+    );
 
     // Verify job result was POSTed with Bearer auth and succeeded status.
     let results = mock_state
@@ -328,7 +383,322 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
     assert_eq!(results[0].job_id, "job-create-1");
     assert_eq!(results[0].payload.node_id, node_id);
     assert_eq!(results[0].payload.status, JobResultStatus::Succeeded);
+    assert_eq!(
+        results[0]
+            .payload
+            .result
+            .as_ref()
+            .and_then(|v| v["ready"].as_bool()),
+        Some(true)
+    );
     assert!(results[0].payload.error.is_none());
+}
+
+#[tokio::test]
+async fn agent_create_rolls_back_and_reports_failed_when_container_exits_after_start() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-exits");
+    let (host_port, _hits) = spawn_instance_http_fixture(vec![StatusCode::FOUND]).await;
+
+    let spec = InstanceSpec {
+        name: "hermes-exits".to_owned(),
+        node_id,
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        host_port,
+        data_dir: None,
+        memory_bytes: None,
+        cpus: None,
+        shm_bytes: None,
+        env: BTreeMap::new(),
+    };
+    let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
+        instance_id: instance_id.clone(),
+        revision: 1,
+        spec,
+    })
+    .expect("serialize payload");
+
+    let mock_state = MockControlState::default();
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-create-exit".to_owned(),
+            kind: JobKind::CreateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        });
+
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+    let platform = Arc::new(FakePlatform::with_containers(Vec::new()));
+    let rt = platform.fake_runtime();
+    rt.set_post_start_state(Some("exited".to_owned()));
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "agent-secret".to_owned(),
+        node_id,
+        node_name: "pangolin-test".to_owned(),
+        podman_socket: None,
+        data_root: temp.path().join("instances"),
+        interval_secs: 10,
+        ready_timeout_secs: 2,
+        once: true,
+    };
+
+    let client = no_proxy_client(&control_url, &config.agent_token);
+    let err = run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect_err("create must fail when container exits immediately");
+    assert!(matches!(err, AgentError::JobFailed { .. }));
+
+    let calls = rt.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(matches!(calls[0], FakeRuntimeCall::Create(_)));
+    assert!(matches!(calls[1], FakeRuntimeCall::Start { .. }));
+    assert!(matches!(
+        &calls[2],
+        FakeRuntimeCall::Remove {
+            target,
+            expected_instance_id,
+            force: true,
+        } if target == "hermes-exits" && expected_instance_id == instance_id.as_str()
+    ));
+    assert!(matches!(
+        rt.inspect_container("hermes-exits").await,
+        Err(PlatformError::NotFound { .. })
+    ));
+
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].job_id, "job-create-exit");
+    assert_eq!(results[0].payload.status, JobResultStatus::Failed);
+    let error_text = results[0].payload.error.as_deref().unwrap_or("");
+    assert!(error_text.contains("not running"));
+    assert!(error_text.contains("rolled back"));
+}
+
+#[tokio::test]
+async fn agent_create_rolls_back_and_reports_failed_when_http_stays_503() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-503");
+    let (host_port, probe_hits) =
+        spawn_instance_http_fixture(vec![StatusCode::SERVICE_UNAVAILABLE]).await;
+
+    let spec = InstanceSpec {
+        name: "hermes-503".to_owned(),
+        node_id,
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        host_port,
+        data_dir: None,
+        memory_bytes: None,
+        cpus: None,
+        shm_bytes: None,
+        env: BTreeMap::new(),
+    };
+    let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
+        instance_id: instance_id.clone(),
+        revision: 1,
+        spec,
+    })
+    .expect("serialize payload");
+
+    let mock_state = MockControlState::default();
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-create-503".to_owned(),
+            kind: JobKind::CreateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        });
+
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+    let platform = Arc::new(FakePlatform::with_containers(Vec::new()));
+    let rt = platform.fake_runtime();
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "agent-secret".to_owned(),
+        node_id,
+        node_name: "pangolin-test".to_owned(),
+        podman_socket: None,
+        data_root: temp.path().join("instances"),
+        interval_secs: 10,
+        ready_timeout_secs: 1,
+        once: true,
+    };
+
+    let client = no_proxy_client(&control_url, &config.agent_token);
+    let err = run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect_err("create must fail when HTTP probe stays 503");
+    assert!(matches!(err, AgentError::JobFailed { .. }));
+    assert!(probe_hits.load(Ordering::SeqCst) >= 1);
+
+    let calls = rt.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(matches!(calls[0], FakeRuntimeCall::Create(_)));
+    assert!(matches!(calls[1], FakeRuntimeCall::Start { .. }));
+    assert!(matches!(
+        &calls[2],
+        FakeRuntimeCall::Remove {
+            target,
+            force: true,
+            ..
+        } if target == "hermes-503"
+    ));
+    assert!(matches!(
+        rt.inspect_container("hermes-503").await,
+        Err(PlatformError::NotFound { .. })
+    ));
+
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].job_id, "job-create-503");
+    assert_eq!(results[0].payload.status, JobResultStatus::Failed);
+    let error_text = results[0].payload.error.as_deref().unwrap_or("");
+    assert!(error_text.contains("503"));
+    assert!(error_text.contains("rolled back"));
+}
+
+#[tokio::test]
+async fn agent_start_and_restart_report_failed_without_removing_container_on_readiness_failure() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-flaky");
+    let (host_port, _hits) =
+        spawn_instance_http_fixture(vec![StatusCode::SERVICE_UNAVAILABLE]).await;
+
+    let payload_json = serde_json::to_string(&InstanceActionJobPayload {
+        instance_id: instance_id.clone(),
+        name: "hermes-flaky".to_owned(),
+        host_port: Some(host_port),
+    })
+    .expect("serialize action payload");
+
+    let mock_state = MockControlState::default();
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+
+    let platform = Arc::new(FakePlatform::with_containers(vec![RuntimeContainer {
+        id: "cid-flaky".to_owned(),
+        name: "hermes-flaky".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        state: "exited".to_owned(),
+        status_text: Some("Exited (0)".to_owned()),
+        health: None,
+        ports: vec![PortMapping {
+            container_port: 9120,
+            host_port: Some(host_port),
+            host_ip: Some("127.0.0.1".to_owned()),
+            protocol: "tcp".to_owned(),
+        }],
+        labels: BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+            (
+                LABEL_INSTANCE_ID.to_owned(),
+                instance_id.as_str().to_owned(),
+            ),
+            (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+        ]),
+        restart_count: None,
+    }]));
+    let rt = platform.fake_runtime();
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "agent-secret".to_owned(),
+        node_id,
+        node_name: "pangolin-test".to_owned(),
+        podman_socket: None,
+        data_root: temp.path().join("instances"),
+        interval_secs: 10,
+        ready_timeout_secs: 1,
+        once: true,
+    };
+    let client = no_proxy_client(&control_url, &config.agent_token);
+
+    // 1. Start fails readiness (HTTP 503) and leaves container intact.
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-start-503".to_owned(),
+            kind: JobKind::StartInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: payload_json.clone(),
+        });
+
+    let start_err = run_agent(
+        platform.clone(),
+        config.clone(),
+        client.clone(),
+        std::future::pending(),
+    )
+    .await
+    .expect_err("start must fail when readiness HTTP stays 503");
+    assert!(matches!(start_err, AgentError::JobFailed { .. }));
+    assert!(
+        rt.inspect_container("hermes-flaky").await.is_ok(),
+        "start readiness failure must leave container in place"
+    );
+
+    // 2. Restart fails readiness (container exits) and leaves container intact.
+    rt.set_post_start_state(Some("exited".to_owned()));
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-restart-exit".to_owned(),
+            kind: JobKind::RestartInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        });
+
+    let restart_err = run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect_err("restart must fail when container exits");
+    assert!(matches!(restart_err, AgentError::JobFailed { .. }));
+    assert!(
+        rt.inspect_container("hermes-flaky").await.is_ok(),
+        "restart readiness failure must leave container in place"
+    );
+    assert!(
+        rt.calls()
+            .iter()
+            .all(|call| !matches!(call, FakeRuntimeCall::Remove { .. })),
+        "start/restart readiness failures must never remove the container"
+    );
+
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].job_id, "job-start-503");
+    assert_eq!(results[0].payload.status, JobResultStatus::Failed);
+    assert_eq!(results[1].job_id, "job-restart-exit");
+    assert_eq!(results[1].payload.status, JobResultStatus::Failed);
 }
 
 #[tokio::test]
@@ -340,6 +710,7 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
     let payload_json = serde_json::to_string(&InstanceActionJobPayload {
         instance_id: instance_id.clone(),
         name: "hermes-dai".to_owned(),
+        host_port: None,
     })
     .expect("serialize stop payload");
 
@@ -367,6 +738,7 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
         health: Some(HealthStatus::Healthy),
         ports: Vec::new(),
         labels: BTreeMap::new(),
+        restart_count: None,
     }]));
     let rt = platform.fake_runtime();
 
@@ -378,6 +750,7 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
         podman_socket: None,
         data_root: temp.path().join("instances"),
         interval_secs: 10,
+        ready_timeout_secs: 2,
         once: true,
     };
 
@@ -458,6 +831,7 @@ async fn agent_rejects_data_dir_outside_data_root_without_calling_runtime() {
         podman_socket: None,
         data_root: temp.path().join("instances"),
         interval_secs: 10,
+        ready_timeout_secs: 2,
         once: true,
     };
 
@@ -483,9 +857,14 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
     let node_id = Uuid::new_v4();
     let instance_id = InstanceId::deterministic(node_id, "hermes-del");
 
+    // Delete jobs must not probe HTTP even when host_port is present and returns 503.
+    let (host_port, probe_hits) =
+        spawn_instance_http_fixture(vec![StatusCode::SERVICE_UNAVAILABLE]).await;
+
     let payload_json = serde_json::to_string(&InstanceActionJobPayload {
         instance_id: instance_id.clone(),
         name: "hermes-del".to_owned(),
+        host_port: Some(host_port),
     })
     .expect("serialize delete payload");
 
@@ -519,6 +898,7 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
             ),
             (LABEL_NODE_ID.to_owned(), node_id.to_string()),
         ]),
+        restart_count: None,
     }]));
 
     let config = AgentConfig {
@@ -529,6 +909,7 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
         podman_socket: None,
         data_root: temp.path().join("instances"),
         interval_secs: 10,
+        ready_timeout_secs: 2,
         once: true,
     };
 
@@ -558,6 +939,12 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
     run_agent(platform, config, client, std::future::pending())
         .await
         .expect("second idempotent delete succeeds");
+
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        0,
+        "delete jobs must not probe instance HTTP readiness"
+    );
 
     let results = mock_state
         .captured_results

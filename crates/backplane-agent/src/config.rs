@@ -17,6 +17,9 @@ pub const MAX_BACKOFF_SECS: u64 = 60;
 /// Default root directory under which Backplane-managed instance volumes are created.
 pub const DEFAULT_DATA_ROOT: &str = "/home/somhairle/backplane/data/instances";
 
+/// Default post-start readiness timeout in seconds before create/start/restart jobs fail.
+pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 45;
+
 /// Configuration parsed from CLI flags and `BACKPLANE_*` environment variables.
 #[derive(Clone, Parser)]
 #[command(
@@ -53,6 +56,14 @@ pub struct AgentConfig {
     #[arg(long, env = "BACKPLANE_INTERVAL_SECS", default_value_t = DEFAULT_INTERVAL_SECS)]
     pub interval_secs: u64,
 
+    /// Maximum seconds to wait for a started or restarted instance to pass readiness checks.
+    #[arg(
+        long,
+        env = "BACKPLANE_READY_TIMEOUT_SECS",
+        default_value_t = DEFAULT_READY_TIMEOUT_SECS
+    )]
+    pub ready_timeout_secs: u64,
+
     /// Send a single heartbeat, execute any returned jobs, report results, and exit (non-zero on failure).
     #[arg(long, default_value_t = false)]
     pub once: bool,
@@ -68,6 +79,7 @@ impl fmt::Debug for AgentConfig {
             .field("podman_socket", &self.podman_socket)
             .field("data_root", &self.data_root)
             .field("interval_secs", &self.interval_secs)
+            .field("ready_timeout_secs", &self.ready_timeout_secs)
             .field("once", &self.once)
             .finish()
     }
@@ -125,6 +137,12 @@ impl AgentConfig {
             });
         }
 
+        if self.ready_timeout_secs == 0 {
+            return Err(AgentError::InvalidConfig {
+                message: "ready_timeout_secs must be at least 1".to_owned(),
+            });
+        }
+
         Ok(())
     }
 }
@@ -142,6 +160,7 @@ mod tests {
             podman_socket: None,
             data_root: PathBuf::from(DEFAULT_DATA_ROOT),
             interval_secs: 10,
+            ready_timeout_secs: DEFAULT_READY_TIMEOUT_SECS,
             once: true,
         }
     }
@@ -181,5 +200,29 @@ mod tests {
         let mut zero_interval = valid_config();
         zero_interval.interval_secs = 0;
         assert!(zero_interval.validate().is_err());
+
+        let mut zero_ready_timeout = valid_config();
+        zero_ready_timeout.ready_timeout_secs = 0;
+        assert!(zero_ready_timeout.validate().is_err());
+    }
+
+    #[test]
+    fn ready_timeout_flag_defaults_to_45_and_accepts_override() {
+        let parsed = AgentConfig::try_parse_from([
+            "backplane-agent",
+            "--control-url",
+            "http://127.0.0.1:8080",
+            "--agent-token",
+            "tok",
+            "--node-id",
+            "00000000-0000-0000-0000-000000000000",
+            "--node-name",
+            "node-01",
+            "--ready-timeout-secs",
+            "12",
+        ])
+        .expect("parse CLI args");
+        assert_eq!(parsed.ready_timeout_secs, 12);
+        assert_eq!(DEFAULT_READY_TIMEOUT_SECS, 45);
     }
 }
