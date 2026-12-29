@@ -89,13 +89,17 @@ export type ApiErrorDetail = {
  */
 export type CreateInstanceRequest = {
     /**
-     * Optional container CPU quota in fractional cores (for example `1.5`).
+     * Optional container CPU quota in fractional cores (for example `1.5`; overrides profile suggestion when set).
      */
     cpus?: number | null;
     /**
      * Optional host data directory (relative to or strictly under the agent data root).
      */
     data_dir?: string | null;
+    /**
+     * Optional advisory disk budget in bytes (validated and stored as metadata only; not enforced by rootless Podman).
+     */
+    disk_bytes?: number | null;
     /**
      * Optional deterministic environment variables injected into the container.
      */
@@ -111,7 +115,7 @@ export type CreateInstanceRequest = {
      */
     image: string;
     /**
-     * Optional container memory limit in bytes.
+     * Optional container memory limit in bytes (overrides profile suggestion when set).
      */
     memory_bytes?: number | null;
     /**
@@ -123,7 +127,15 @@ export type CreateInstanceRequest = {
      */
     node_id: string;
     /**
-     * Optional `/dev/shm` size limit in bytes.
+     * Optional container PID limit (`PidsLimit`; overrides profile suggestion when set).
+     */
+    pids_limit?: number | null;
+    /**
+     * Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+     */
+    profile?: InstanceProfile;
+    /**
+     * Optional `/dev/shm` size limit in bytes (overrides profile suggestion when set).
      */
     shm_bytes?: number | null;
 };
@@ -140,6 +152,28 @@ export type CreateInstanceResponse = {
      * Enqueued (or idempotently replayed) `create_instance` job.
      */
     job: JobSummary;
+};
+
+/**
+ * Observed desktop and computer-use runtime availability for an instance.
+ */
+export type DesktopStatus = {
+    /**
+     * Whether a desktop runtime environment is available for this instance.
+     */
+    available?: boolean;
+    /**
+     * Whether computer-use automation is verified ready (`false` until confirmed).
+     */
+    computer_use_ready?: boolean;
+    /**
+     * Optional human-readable diagnostic detail.
+     */
+    detail?: string | null;
+    /**
+     * Optional display identifier (for example `:99` or `wayland-0`).
+     */
+    display?: string | null;
 };
 
 /**
@@ -244,6 +278,42 @@ export type InstanceActionResponse = {
 export type InstanceId = string;
 
 /**
+ * Operational runtime profile for a Hermes instance.
+ */
+export type InstanceProfile = 'headless' | 'desktop';
+
+/**
+ * Resource limit specification stored on a managed [`InstanceSpec`].
+ *
+ * `memory_bytes`, `cpus`, `shm_bytes`, and `pids_limit` are enforced by Podman when creating or
+ * recreating a container (such as during an image update). `disk_bytes` is validated and stored as
+ * advisory metadata only: rootless Podman cannot enforce per-volume disk quotas without host
+ * filesystem quota support.
+ */
+export type InstanceResources = {
+    /**
+     * Optional container CPU quota in fractional cores.
+     */
+    cpus?: number | null;
+    /**
+     * Optional advisory disk budget in bytes (metadata only; not enforced by rootless Podman).
+     */
+    disk_bytes?: number | null;
+    /**
+     * Optional container memory limit in bytes.
+     */
+    memory_bytes?: number | null;
+    /**
+     * Optional container PID limit (`PidsLimit`).
+     */
+    pids_limit?: number | null;
+    /**
+     * Optional `/dev/shm` size limit in bytes.
+     */
+    shm_bytes?: number | null;
+};
+
+/**
  * Lifecycle state of a Hermes instance.
  */
 export type InstanceState = 'pending' | 'provisioning' | 'running' | 'degraded' | 'stopped' | 'failed' | 'deleting';
@@ -256,6 +326,7 @@ export type InstanceSummary = {
      * Target lifecycle state requested by the control plane, if managed.
      */
     desired_state?: string | null;
+    desktop_status?: null | DesktopStatus;
     /**
      * Current health status (`unknown` if the hosting node is offline).
      */
@@ -268,6 +339,14 @@ export type InstanceSummary = {
      * Container image reference.
      */
     image: string;
+    /**
+     * Optional OCI image creation timestamp reported by the node agent.
+     */
+    image_created_at?: string | null;
+    /**
+     * Optional OCI image digest reported by the node agent.
+     */
+    image_digest?: string | null;
     /**
      * Most recent lifecycle job identifier affecting this instance, if any.
      */
@@ -289,6 +368,10 @@ export type InstanceSummary = {
      */
     ports?: Array<PortMapping>;
     /**
+     * Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+     */
+    profile?: InstanceProfile;
+    /**
      * Monotonic declarative spec revision number (`0` for unmanaged containers).
      */
     revision?: number;
@@ -308,12 +391,16 @@ export type InstanceSummary = {
      * Optional external HTTPS URL.
      */
     url?: string | null;
+    /**
+     * Optional Hermes/image semantic version reported by the node agent.
+     */
+    version?: string | null;
 };
 
 /**
  * Typed operation performed by a node agent job.
  */
-export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance' | 'archive_instance' | 'export_instance';
+export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance' | 'archive_instance' | 'export_instance' | 'update_instance';
 
 /**
  * Request body posted by a node agent to `POST /api/v1/agents/jobs/{job_id}/result`.
@@ -611,6 +698,7 @@ export type RemoveMode = 'delete' | 'archive' | 'export';
  * Normalized instance state included in an [`AgentHeartbeat`].
  */
 export type ReportedInstance = {
+    desktop_status?: null | DesktopStatus;
     /**
      * Container health status.
      */
@@ -620,6 +708,14 @@ export type ReportedInstance = {
      */
     image: string;
     /**
+     * Optional OCI image creation timestamp string.
+     */
+    image_created_at?: string | null;
+    /**
+     * Optional OCI image digest (for example `sha256:...`).
+     */
+    image_digest?: string | null;
+    /**
      * Unique container/instance name on the node.
      */
     name: string;
@@ -627,6 +723,7 @@ export type ReportedInstance = {
      * Published container ports.
      */
     ports?: Array<PortMapping>;
+    profile?: null | InstanceProfile;
     /**
      * Derived Backplane instance state.
      */
@@ -639,6 +736,10 @@ export type ReportedInstance = {
      * Optional external HTTPS URL for connecting to this Hermes instance.
      */
     url?: string | null;
+    /**
+     * Optional Hermes/image semantic version parsed from container metadata.
+     */
+    version?: string | null;
 };
 
 /**
@@ -650,6 +751,74 @@ export type RuntimeKind = 'podman_rootless' | 'podman_machine' | 'podman_wsl2' |
  * Platform support tier defined by ADR 0002.
  */
 export type SupportTier = 'tier1' | 'tier2' | 'unsupported';
+
+/**
+ * Request body for `POST /api/v1/instances/{id}/update`.
+ */
+export type UpdateInstanceRequest = {
+    /**
+     * Target container image reference (tag and/or digest) to deploy.
+     */
+    image: string;
+};
+
+/**
+ * Request body for `PATCH /api/v1/instances/{id}/resources`.
+ *
+ * Omitted fields preserve their existing stored values. Persisted resource limits take effect on
+ * the next container recreate (such as an instance update). `disk_bytes` is advisory metadata
+ * only and is not enforced by rootless Podman.
+ */
+export type UpdateInstanceResourcesRequest = {
+    /**
+     * Optional updated container CPU quota in fractional cores (finite and strictly positive when set).
+     */
+    cpus?: number | null;
+    /**
+     * Optional updated advisory disk budget in bytes (metadata only; strictly positive when set).
+     */
+    disk_bytes?: number | null;
+    /**
+     * Optional updated container memory limit in bytes (strictly positive when set).
+     */
+    memory_bytes?: number | null;
+    /**
+     * Optional updated container PID limit (`PidsLimit`; strictly positive when set).
+     */
+    pids_limit?: number | null;
+    /**
+     * Optional updated `/dev/shm` size limit in bytes (strictly positive when set).
+     */
+    shm_bytes?: number | null;
+};
+
+/**
+ * Response body returned by `PATCH /api/v1/instances/{id}/resources`.
+ */
+export type UpdateInstanceResourcesResponse = {
+    /**
+     * Always `true`: updated container resource limits are applied on the next recreate/update.
+     */
+    applies_on_next_recreate: boolean;
+    /**
+     * Updated managed instance summary reflecting the incremented spec revision.
+     */
+    instance: InstanceSummary;
+    /**
+     * Effective persisted resource limits in the updated spec revision.
+     */
+    resources: InstanceResources;
+};
+
+/**
+ * Response body returned by `POST /api/v1/instances/{id}/update`.
+ */
+export type UpdateInstanceResponse = {
+    /**
+     * Enqueued (or idempotently replayed) `update_instance` job.
+     */
+    job: JobSummary;
+};
 
 export type PostAgentHeartbeatData = {
     body: AgentHeartbeat;
@@ -913,6 +1082,104 @@ export type PostInstanceRemoveResponses = {
 };
 
 export type PostInstanceRemoveResponse = PostInstanceRemoveResponses[keyof PostInstanceRemoveResponses];
+
+export type PatchInstanceResourcesData = {
+    body: UpdateInstanceResourcesRequest;
+    path: {
+        /**
+         * Deterministic instance identifier (<node_id>:<name>)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/instances/{id}/resources';
+};
+
+export type PatchInstanceResourcesErrors = {
+    /**
+     * Invalid or empty resource update payload
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Instance not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Instance is unmanaged or has an active job in progress
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PatchInstanceResourcesError = PatchInstanceResourcesErrors[keyof PatchInstanceResourcesErrors];
+
+export type PatchInstanceResourcesResponses = {
+    /**
+     * Updated resource limits persisted to a new spec revision (applies on next recreate)
+     */
+    200: UpdateInstanceResourcesResponse;
+};
+
+export type PatchInstanceResourcesResponse = PatchInstanceResourcesResponses[keyof PatchInstanceResourcesResponses];
+
+export type PostInstanceUpdateData = {
+    body: UpdateInstanceRequest;
+    headers?: {
+        /**
+         * Optional client idempotency key for safe retries
+         */
+        'Idempotency-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Deterministic instance identifier (<node_id>:<name>)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/instances/{id}/update';
+};
+
+export type PostInstanceUpdateErrors = {
+    /**
+     * Invalid image reference or header
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Instance not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Instance is unmanaged, busy, or idempotency key conflicted
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostInstanceUpdateError = PostInstanceUpdateErrors[keyof PostInstanceUpdateErrors];
+
+export type PostInstanceUpdateResponses = {
+    /**
+     * Image update job enqueued (or existing job returned on replay)
+     */
+    202: UpdateInstanceResponse;
+};
+
+export type PostInstanceUpdateResponse = PostInstanceUpdateResponses[keyof PostInstanceUpdateResponses];
 
 export type GetJobData = {
     body?: never;

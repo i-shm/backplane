@@ -146,6 +146,19 @@ pub trait ContainerRuntime: fmt::Debug + Send + Sync {
         expected_instance_id: &str,
         force: bool,
     ) -> Result<(), PlatformError>;
+
+    /// Renames a Backplane-managed container after verifying its ownership labels.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, [`PlatformError::InvalidSpec`] if
+    /// `new_name` is invalid, or transport/API errors.
+    async fn rename_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        new_name: &str,
+    ) -> Result<(), PlatformError>;
 }
 
 /// Host service supervision abstraction (`systemd`, `launchd`, Windows SCM, `rc.d`).

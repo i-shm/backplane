@@ -49,6 +49,12 @@ pub enum DomainError {
         /// The unrecognized input string.
         value: String,
     },
+    /// An unknown instance profile string was encountered.
+    #[error("invalid instance profile: {value}")]
+    InvalidInstanceProfile {
+        /// The unrecognized input string.
+        value: String,
+    },
     /// An instance specification failed domain validation.
     #[error("invalid instance spec field '{field}': {reason}")]
     InvalidInstanceSpec {

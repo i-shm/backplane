@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use backplane_domain::{HERMES_GATEWAY_PORT, HealthStatus, PortMapping, RuntimeKind};
+use backplane_domain::{
+    HERMES_GATEWAY_PORT, HealthStatus, LABEL_VERSION, PortMapping, RuntimeKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ContainerRuntime;
@@ -227,6 +229,28 @@ impl ContainerRuntime for PodmanRuntime {
         }
         Err(parse_podman_error(status, &body))
     }
+
+    async fn rename_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        new_name: &str,
+    ) -> Result<(), PlatformError> {
+        let safe_new_name =
+            validate_container_id(new_name).map_err(|err| PlatformError::InvalidSpec {
+                reason: err.to_string(),
+            })?;
+        let inspected = self
+            .inspect_and_verify_managed(name_or_id, expected_instance_id)
+            .await?;
+        let target_id = validate_container_id(&inspected.id)?;
+        let path = format!("/v4.0.0/containers/{target_id}/rename?name={safe_new_name}");
+        let (status, body) = self.request_bytes(hyper::Method::POST, &path, None).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(parse_podman_error(status, &body))
+    }
 }
 
 fn validate_container_id(id: &str) -> Result<&str, PlatformError> {
@@ -368,6 +392,8 @@ struct CompatHostConfig {
     nano_cpus: Option<u64>,
     #[serde(rename = "ShmSize", skip_serializing_if = "Option::is_none")]
     shm_size: Option<u64>,
+    #[serde(rename = "PidsLimit", skip_serializing_if = "Option::is_none")]
+    pids_limit: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -460,6 +486,7 @@ pub(crate) fn build_create_container_body(
             memory: spec.memory_bytes,
             nano_cpus,
             shm_size: spec.shm_bytes,
+            pids_limit: spec.pids_limit,
         },
     };
 
@@ -562,6 +589,12 @@ struct RawPodmanContainer {
     names: Option<Vec<String>>,
     #[serde(rename = "Image", alias = "image", default)]
     image: Option<String>,
+    #[serde(rename = "ImageDigest", alias = "image_digest", default)]
+    image_digest: Option<String>,
+    #[serde(rename = "ImageID", alias = "image_id", default)]
+    image_id: Option<String>,
+    #[serde(rename = "ImageCreated", alias = "image_created", default)]
+    image_created: Option<String>,
     #[serde(rename = "State", alias = "state", default)]
     state: Option<String>,
     #[serde(rename = "Status", alias = "status", default)]
@@ -606,6 +639,12 @@ struct RawPodmanInspect {
     name: Option<String>,
     #[serde(rename = "ImageName", alias = "image_name", default)]
     image_name: Option<String>,
+    #[serde(rename = "ImageDigest", alias = "image_digest", default)]
+    image_digest: Option<String>,
+    #[serde(rename = "Image", alias = "image_id", default)]
+    image_id: Option<String>,
+    #[serde(rename = "ImageCreated", alias = "image_created", default)]
+    image_created: Option<String>,
     #[serde(rename = "RestartCount", alias = "restart_count", default)]
     restart_count: Option<u32>,
     #[serde(rename = "State", alias = "state", default)]
@@ -666,6 +705,11 @@ pub(crate) fn parse_containers_response(
                 })
                 .collect();
 
+            let labels = raw.labels.unwrap_or_default();
+            let version = extract_version_from_labels(&labels);
+            let image_digest = normalize_image_digest(raw.image_digest, raw.image_id);
+            let image_created_at = extract_image_created(raw.image_created, &labels);
+
             RuntimeContainer {
                 id: raw.id,
                 name,
@@ -674,8 +718,11 @@ pub(crate) fn parse_containers_response(
                 status_text: raw.status.filter(|s| !s.trim().is_empty()),
                 health,
                 ports,
-                labels: raw.labels.unwrap_or_default(),
+                labels,
                 restart_count: None,
+                version,
+                image_digest,
+                image_created_at,
             }
         })
         .collect();
@@ -712,6 +759,9 @@ pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, Pl
     let image = raw.image_name.or(config_image).unwrap_or_default();
     let health = parse_health(health_str.as_deref(), None);
     let restart_count = raw.restart_count.or(state_restart_count);
+    let version = extract_version_from_labels(&labels);
+    let image_digest = normalize_image_digest(raw.image_digest, raw.image_id);
+    let image_created_at = extract_image_created(raw.image_created, &labels);
 
     Ok(RuntimeContainer {
         id: raw.id,
@@ -723,7 +773,60 @@ pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, Pl
         ports: Vec::new(),
         labels,
         restart_count,
+        version,
+        image_digest,
+        image_created_at,
     })
+}
+
+fn extract_version_from_labels(labels: &BTreeMap<String, String>) -> Option<String> {
+    for key in [
+        LABEL_VERSION,
+        "hermes.version",
+        "org.opencontainers.image.version",
+    ] {
+        if let Some(value) = labels.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_image_created(
+    explicit: Option<String>,
+    labels: &BTreeMap<String, String>,
+) -> Option<String> {
+    explicit
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            labels
+                .get("org.opencontainers.image.created")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn normalize_image_digest(
+    explicit_digest: Option<String>,
+    image_id: Option<String>,
+) -> Option<String> {
+    if let Some(digest) = explicit_digest
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(digest);
+    }
+    let id = image_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    if id.starts_with("sha256:") || id.contains(':') {
+        return Some(id);
+    }
+    if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("sha256:{id}"));
+    }
+    Some(id)
 }
 
 fn parse_health(explicit: Option<&str>, status_text: Option<&str>) -> Option<HealthStatus> {
@@ -779,6 +882,7 @@ mod tests {
             memory_bytes: Some(2 * 1024 * 1024 * 1024),
             cpus: Some(1.5),
             shm_bytes: Some(64 * 1024 * 1024),
+            pids_limit: Some(512),
         }
     }
 
@@ -812,6 +916,7 @@ mod tests {
         assert_eq!(parsed["HostConfig"]["Memory"], 2_147_483_648_u64);
         assert_eq!(parsed["HostConfig"]["NanoCpus"], 1_500_000_000_u64);
         assert_eq!(parsed["HostConfig"]["ShmSize"], 67_108_864_u64);
+        assert_eq!(parsed["HostConfig"]["PidsLimit"], 512_i64);
     }
 
     #[test]
@@ -837,6 +942,7 @@ mod tests {
             memory_bytes: None,
             cpus: None,
             shm_bytes: None,
+            pids_limit: None,
         };
 
         let bytes = build_create_container_body(&minimal_spec).expect("build create body");
@@ -865,18 +971,52 @@ mod tests {
     }
 
     #[test]
-    fn parses_inspect_restart_count() {
+    fn parses_inspect_restart_count_and_image_metadata() {
         let with_top_level = br#"{
             "Id": "cid-1",
             "Name": "/hermes-a",
             "ImageName": "ghcr.io/hermes/hermes-desktop:latest",
+            "ImageDigest": "sha256:deadbeef0123456789",
             "RestartCount": 2,
             "State": {"Status": "running"},
-            "Config": {"Labels": {}}
+            "Config": {
+                "Labels": {
+                    "org.opencontainers.image.version": "0.9.4",
+                    "org.opencontainers.image.created": "2026-12-28T10:00:00Z"
+                }
+            }
         }"#;
         let parsed = parse_inspect_response(with_top_level).expect("parse inspect");
         assert_eq!(parsed.restart_count, Some(2));
         assert_eq!(parsed.state, "running");
+        assert_eq!(parsed.version.as_deref(), Some("0.9.4"));
+        assert_eq!(
+            parsed.image_digest.as_deref(),
+            Some("sha256:deadbeef0123456789")
+        );
+        assert_eq!(
+            parsed.image_created_at.as_deref(),
+            Some("2026-12-28T10:00:00Z")
+        );
+
+        let with_hermes_label = br#"{
+            "Id": "cid-1b",
+            "Name": "/hermes-1b",
+            "Image": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "State": {"Status": "running"},
+            "Config": {
+                "Labels": {
+                    "hermes.version": "1.0.0-rc1",
+                    "org.opencontainers.image.version": "0.9.0"
+                }
+            }
+        }"#;
+        let parsed_hermes = parse_inspect_response(with_hermes_label).expect("parse inspect");
+        assert_eq!(parsed_hermes.version.as_deref(), Some("1.0.0-rc1"));
+        assert_eq!(
+            parsed_hermes.image_digest.as_deref(),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
 
         let without_restarts = br#"{
             "Id": "cid-2",
@@ -886,6 +1026,9 @@ mod tests {
         }"#;
         let parsed_none = parse_inspect_response(without_restarts).expect("parse inspect");
         assert_eq!(parsed_none.restart_count, None);
+        assert_eq!(parsed_none.version, None);
+        assert_eq!(parsed_none.image_digest, None);
+        assert_eq!(parsed_none.image_created_at, None);
     }
 
     #[test]
@@ -1057,10 +1200,12 @@ mod tests {
             // 6. GET /v4.0.0/libpod/containers/hermes-pilot/json (running)
             // 7. POST /v4.0.0/containers/cid-managed/restart
             // 8. GET /v4.0.0/libpod/containers/hermes-pilot/json (running)
-            // 9. DELETE /v4.0.0/containers/cid-managed?force=true
-            // 10. GET /v4.0.0/libpod/containers/hermes-dai/json (unmanaged -> rejected before POST)
+            // 9. POST /v4.0.0/containers/cid-managed/rename?name=hermes-pilot-backup
+            // 10. GET /v4.0.0/libpod/containers/hermes-pilot/json (running)
+            // 11. DELETE /v4.0.0/containers/cid-managed?force=true
+            // 12. GET /v4.0.0/libpod/containers/hermes-dai/json (unmanaged -> rejected before POST)
             let mut inspect_call = 0u32;
-            for _ in 0..10 {
+            for _ in 0..12 {
                 let (mut stream, _) = listener.accept().await.expect("accept client");
                 let (headers, body) = read_raw_http_request(&mut stream).await;
                 let first_line = headers.lines().next().unwrap_or("").to_owned();
@@ -1090,6 +1235,9 @@ mod tests {
                 } else if first_line.starts_with("POST /v4.0.0/containers/cid-managed/start ")
                     || first_line.starts_with("POST /v4.0.0/containers/cid-managed/stop ")
                     || first_line.starts_with("POST /v4.0.0/containers/cid-managed/restart ")
+                    || first_line.starts_with(
+                        "POST /v4.0.0/containers/cid-managed/rename?name=hermes-pilot-backup ",
+                    )
                     || first_line.starts_with("DELETE /v4.0.0/containers/cid-managed?force=true ")
                 {
                     ("HTTP/1.1 204 No Content", "")
@@ -1136,6 +1284,10 @@ mod tests {
             .await
             .expect("restart managed container");
         runtime
+            .rename_container("hermes-pilot", expected_instance_id, "hermes-pilot-backup")
+            .await
+            .expect("rename managed container");
+        runtime
             .remove_container("hermes-pilot", expected_instance_id, true)
             .await
             .expect("remove managed container");
@@ -1152,7 +1304,7 @@ mod tests {
         server.await.expect("mock podman server finished");
 
         let captured = seen_requests.lock().expect("lock seen requests");
-        assert_eq!(captured.len(), 10);
+        assert_eq!(captured.len(), 12);
         assert!(
             captured[0]
                 .0

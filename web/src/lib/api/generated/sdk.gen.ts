@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResponses } from './types.gen';
+import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -109,6 +109,50 @@ export const postInstanceAction = <ThrowOnError extends boolean = false>(options
 export const postInstanceRemove = <ThrowOnError extends boolean = false>(options: Options<PostInstanceRemoveData, ThrowOnError>): RequestResult<PostInstanceRemoveResponses, PostInstanceRemoveErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceRemoveResponses, PostInstanceRemoveErrors, ThrowOnError>({
     security: [{ scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/remove',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Validates and persists updated resource limits on a Backplane-managed instance specification.
+ *
+ * Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,
+ * `cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next
+ * container recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored
+ * as advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without
+ * host filesystem quota support.
+ *
+ * Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
+ * (`409 Conflict`).
+ */
+export const patchInstanceResources = <ThrowOnError extends boolean = false>(options: Options<PatchInstanceResourcesData, ThrowOnError>): RequestResult<PatchInstanceResourcesResponses, PatchInstanceResourcesErrors, ThrowOnError> => (options.client ?? client).patch<PatchInstanceResourcesResponses, PatchInstanceResourcesErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/instances/{id}/resources',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Enqueues an image update job (`update_instance`) for a Backplane-managed instance.
+ *
+ * The control plane validates the target image reference and enqueues a durable job containing
+ * both the previous and target [`backplane_domain::InstanceSpec`]. The agent stops and renames
+ * the existing container as a rollback backup, recreates the container with the target image and
+ * latest stored resource limits while preserving its data volume, and verifies readiness before
+ * deleting the backup (rolling back automatically on failure). The stored instance spec and
+ * revision are updated only after the job reports `succeeded`.
+ *
+ * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+ */
+export const postInstanceUpdate = <ThrowOnError extends boolean = false>(options: Options<PostInstanceUpdateData, ThrowOnError>): RequestResult<PostInstanceUpdateResponses, PostInstanceUpdateErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceUpdateResponses, PostInstanceUpdateErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/instances/{id}/update',
     ...options,
     headers: {
         'Content-Type': 'application/json',

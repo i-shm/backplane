@@ -13,10 +13,16 @@
 	import { toast } from 'svelte-sonner';
 	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
-	import type { JobSummary, PortMapping } from '$lib/api/generated/types.gen';
+	import type {
+		InstanceResources,
+		JobSummary,
+		PortMapping,
+		UpdateInstanceResourcesResponse
+	} from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Badge from '$lib/components/app/badge.svelte';
 	import Button from '$lib/components/app/button.svelte';
+	import CopyDigest from '$lib/components/app/copy-digest.svelte';
 	import DataTable, {
 		type BackplaneTableFeatures
 	} from '$lib/components/app/data-table.svelte';
@@ -30,9 +36,12 @@
 	import InstanceActionsBar from '$lib/components/patterns/instance-actions-bar.svelte';
 	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import {
+		detectVersionDrift,
 		formatBytes,
 		formatDesiredState,
+		formatDesktopStatus,
 		formatHealthStatus,
+		formatInstanceProfile,
 		formatInstanceState,
 		formatJobKind,
 		formatNumber,
@@ -41,7 +50,8 @@
 		formatRelativeTime,
 		formatRuntimeKind,
 		formatSupportTier,
-		formatTimestamp
+		formatTimestamp,
+		formatVersionDriftReason
 	} from '$lib/format';
 	import { t } from '$lib/i18n';
 	import { fleetActiveJob } from '$lib/state/active-job.svelte';
@@ -68,11 +78,23 @@
 			: null
 	);
 
+	const instanceDrift = $derived(
+		instance && fleetQuery.data
+			? detectVersionDrift(instance, fleetQuery.data.instances)
+			: null
+	);
+
+	const desktopFormatted = $derived(
+		instance ? formatDesktopStatus(instance.desktop_status, instance.profile) : null
+	);
+
 	let activeTab = $state('overview');
 	let trackedJob = $state<JobSummary | null>(null);
 	let trackedForInstanceId = $state<string | null>(null);
 	let deletedInstanceName = $state<string | null>(null);
 	let deletedByArchive = $state(false);
+	let savedResources = $state<InstanceResources | null>(null);
+	let savedResourcesRevision = $state<number | null>(null);
 
 	$effect(() => {
 		if (trackedForInstanceId !== instanceId) {
@@ -80,6 +102,8 @@
 			trackedJob = null;
 			deletedInstanceName = null;
 			deletedByArchive = false;
+			savedResources = null;
+			savedResourcesRevision = null;
 		}
 	});
 
@@ -111,11 +135,20 @@
 		}
 	}
 
+	function handleResourcesUpdated(response: UpdateInstanceResourcesResponse) {
+		savedResources = response.resources;
+		savedResourcesRevision = response.instance.revision ?? null;
+	}
+
 	function handleJobTerminal(job: JobSummary) {
 		if (trackedJob && trackedJob.id === job.id) {
 			trackedJob = job;
 		}
 		if (job.status === 'succeeded') {
+			if (job.kind === 'update_instance') {
+				savedResources = null;
+				savedResourcesRevision = null;
+			}
 			if (job.kind === 'delete_instance') {
 				const targetName = instance?.name ?? deletedInstanceName ?? instanceId;
 				deletedInstanceName = targetName;
@@ -173,6 +206,75 @@
 			cell: (info) => renderSnippet(monoCell, { value: formatPortMapping(info.row.original) })
 		})
 	]);
+
+	const runtimeMetadata = $derived.by((): MetadataItem[] => {
+		if (!instance) return [];
+		return [
+			{
+				label: t('runtime.meta.profile'),
+				render: profileMetaValue
+			},
+			{
+				label: t('runtime.meta.version'),
+				render: versionMetaValue
+			},
+			{
+				label: t('runtime.meta.image'),
+				value: instance.image,
+				mono: true
+			},
+			{
+				label: t('runtime.meta.digest'),
+				render: digestMetaValue
+			},
+			{
+				label: t('runtime.meta.imageCreated'),
+				value: instance.image_created_at
+					? `${formatTimestamp(instance.image_created_at)} (${formatRelativeTime(instance.image_created_at)})`
+					: t('runtime.createdUnknown')
+			},
+			{
+				label: t('runtime.meta.desktopStatus'),
+				render: desktopMetaValue
+			},
+			{
+				label: t('runtime.meta.versionDrift'),
+				render: driftMetaValue
+			}
+		];
+	});
+
+	const savedResourcesMetadata = $derived.by((): MetadataItem[] => {
+		if (!savedResources) return [];
+		return [
+			{
+				label: t('runtime.resources.memory'),
+				value: formatBytes(savedResources.memory_bytes),
+				mono: true
+			},
+			{
+				label: t('runtime.resources.cpus'),
+				value:
+					savedResources.cpus != null
+						? t('runtime.resources.cpusValue', {
+								count: formatNumber(savedResources.cpus, { maximumFractionDigits: 2 })
+							})
+						: '—',
+				mono: true
+			},
+			{
+				label: t('runtime.resources.shm'),
+				value: formatBytes(savedResources.shm_bytes),
+				mono: true
+			},
+			{
+				label: t('runtime.resources.pids'),
+				value:
+					savedResources.pids_limit != null ? formatNumber(savedResources.pids_limit) : '—',
+				mono: true
+			}
+		];
+	});
 
 	const instanceMetadata = $derived.by((): MetadataItem[] => {
 		if (!instance) return [];
@@ -297,6 +399,75 @@
 	<span class="font-mono text-[11px]">{value}</span>
 {/snippet}
 
+{#snippet profileMetaValue()}
+	{#if instance}
+		<div class="flex flex-wrap items-center gap-1.5">
+			<StatusBadge kind="profile" value={instance.profile} />
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet versionMetaValue()}
+	{#if instance}
+		{@const versionText = instance.version?.trim() || null}
+		<div class="flex flex-wrap items-center gap-1.5">
+			<span class="font-mono {versionText ? 'text-foreground' : 'text-muted-foreground'}">
+				{versionText ?? t('runtime.versionUnknown')}
+			</span>
+			{#if instanceDrift}
+				<StatusBadge kind="drift" title={formatVersionDriftReason(instanceDrift)} />
+			{/if}
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet digestMetaValue()}
+	{#if instance}
+		<CopyDigest digest={instance.image_digest} />
+	{/if}
+{/snippet}
+
+{#snippet desktopMetaValue()}
+	{#if instance && desktopFormatted}
+		<div class="flex flex-col gap-1">
+			<div class="flex flex-wrap items-center gap-1.5">
+				<StatusBadge
+					kind="desktop"
+					value={instance.desktop_status}
+					profile={instance.profile}
+				/>
+				{#if desktopFormatted.display}
+					<span class="font-mono text-[11px] text-muted-foreground">
+						{t('runtime.desktop.display', { display: desktopFormatted.display })}
+					</span>
+				{/if}
+			</div>
+			{#if desktopFormatted.detail}
+				<span class="text-[11px] text-muted-foreground">{desktopFormatted.detail}</span>
+			{/if}
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet driftMetaValue()}
+	{#if instance}
+		{#if instanceDrift}
+			<div class="flex flex-col gap-1">
+				<div class="flex flex-wrap items-center gap-1.5">
+					<StatusBadge kind="drift" />
+				</div>
+				<span class="text-[11px] text-muted-foreground">
+					{formatVersionDriftReason(instanceDrift)}
+				</span>
+			</div>
+		{:else if instance.version?.trim()}
+			<span class="text-muted-foreground">{t('runtime.drift.none')}</span>
+		{:else}
+			<span class="text-muted-foreground">{t('runtime.drift.unknown')}</span>
+		{/if}
+	{/if}
+{/snippet}
+
 <svelte:head>
 	<title>
 		{instance
@@ -325,8 +496,12 @@
 						{instance.name}
 					</h1>
 					<StatusBadge kind="managed" value={Boolean(instance.managed)} />
+					<StatusBadge kind="profile" value={instance.profile} />
 					<StatusBadge kind="instance" value={instance.state} />
 					<StatusBadge kind="health" value={instance.health} />
+					{#if instanceDrift}
+						<StatusBadge kind="drift" title={formatVersionDriftReason(instanceDrift)} />
+					{/if}
 				</div>
 			{:else}
 				<h1 class="text-sm font-semibold tracking-tight text-foreground">
@@ -468,15 +643,21 @@
 				<span class="text-[11px] font-medium text-muted-foreground">
 					{t('detail.summary.specRevision')}
 				</span>
-				{#if instance.managed === true}
-					<span class="font-mono text-xs font-medium text-foreground tabular-nums">
-						r{instance.revision ?? 0} · {formatDesiredState(instance.desired_state)}
+				<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+					{#if instance.managed === true}
+						<span class="font-mono text-xs font-medium text-foreground tabular-nums">
+							r{instance.revision ?? 0} · {formatDesiredState(instance.desired_state)}
+						</span>
+					{:else}
+						<span class="text-xs font-medium text-muted-foreground">
+							{t('detail.summary.readOnly')}
+						</span>
+					{/if}
+					<span class="font-mono text-[11px] text-muted-foreground">
+						{formatInstanceProfile(instance.profile)} · {instance.version?.trim() ||
+							t('runtime.versionUnknown')}
 					</span>
-				{:else}
-					<span class="text-xs font-medium text-muted-foreground">
-						{t('detail.summary.readOnly')}
-					</span>
-				{/if}
+				</div>
 				<span class="truncate font-mono text-[11px] text-muted-foreground" title={instance.image}>
 					{instance.image}
 				</span>
@@ -542,11 +723,29 @@
 			</Alert>
 		{/if}
 
+		{#if instanceDrift}
+			<Alert
+				title={t('runtime.drift.alertTitle')}
+				description={formatVersionDriftReason(instanceDrift)}
+			>
+				{#snippet icon()}
+					<TriangleAlertIcon />
+				{/snippet}
+				{#if instance.managed === true}
+					<p class="mt-1 text-[11px] text-muted-foreground">
+						{t('runtime.drift.alertHintManaged')}
+					</p>
+				{/if}
+			</Alert>
+		{/if}
+
 		<InstanceActionsBar
 			{instance}
 			hostNodeOffline={hostNode?.status === 'offline'}
 			busy={isTrackedJobActive}
+			{savedResources}
 			onJobEnqueued={handleJobEnqueued}
+			onResourcesUpdated={handleResourcesUpdated}
 		/>
 
 		{#if effectiveJobId}
@@ -570,14 +769,37 @@
 			</Tabs.List>
 
 			<Tabs.Content value="overview" class="min-w-0">
-				<Panel
-					title={t('detail.overview.title')}
-					description={instance.managed === true
-						? t('detail.overview.descManaged')
-						: t('detail.overview.descDiscovered')}
-				>
-					<MetadataGrid items={instanceMetadata} />
-				</Panel>
+				<div class="flex min-w-0 flex-col gap-4">
+					<Panel title={t('runtime.title')} description={t('runtime.desc')}>
+						{#snippet actions()}
+							<StatusBadge kind="profile" value={instance.profile} />
+							{#if instanceDrift}
+								<StatusBadge kind="drift" title={formatVersionDriftReason(instanceDrift)} />
+							{/if}
+						{/snippet}
+						<MetadataGrid items={runtimeMetadata} />
+					</Panel>
+
+					{#if savedResources}
+						<Panel
+							title={t('runtime.resources.title')}
+							description={t('runtime.resources.desc', {
+								revision: formatNumber(savedResourcesRevision ?? instance.revision ?? 0)
+							})}
+						>
+							<MetadataGrid items={savedResourcesMetadata} />
+						</Panel>
+					{/if}
+
+					<Panel
+						title={t('detail.overview.title')}
+						description={instance.managed === true
+							? t('detail.overview.descManaged')
+							: t('detail.overview.descDiscovered')}
+					>
+						<MetadataGrid items={instanceMetadata} />
+					</Panel>
+				</div>
 			</Tabs.Content>
 
 			<Tabs.Content value="platform" class="min-w-0">

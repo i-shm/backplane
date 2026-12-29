@@ -2,11 +2,11 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Backplane Control Plane API",
-    "description": "Fleet inventory, managed instance lifecycle, durable jobs, and node agent heartbeat API.",
+    "description": "Fleet inventory, runtime metadata, managed instance profiles, lifecycle actions, image updates, resource limits, durable jobs, and node agent heartbeat API.",
     "license": {
       "name": ""
     },
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "paths": {
     "/api/v1/agents/heartbeat": {
@@ -549,6 +549,214 @@
         ]
       }
     },
+    "/api/v1/instances/{id}/resources": {
+      "patch": {
+        "tags": [
+          "instances"
+        ],
+        "summary": "Validates and persists updated resource limits on a Backplane-managed instance specification.",
+        "description": "Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,\n`cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next\ncontainer recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored\nas advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without\nhost filesystem quota support.\n\nRejects unmanaged discovered containers (`409 Conflict`) and instances with an active job\n(`409 Conflict`).",
+        "operationId": "patchInstanceResources",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Deterministic instance identifier (<node_id>:<name>)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInstanceResourcesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated resource limits persisted to a new spec revision (applies on next recreate)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateInstanceResourcesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or empty resource update payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Instance not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Instance is unmanaged or has an active job in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/instances/{id}/update": {
+      "post": {
+        "tags": [
+          "instances"
+        ],
+        "summary": "Enqueues an image update job (`update_instance`) for a Backplane-managed instance.",
+        "description": "The control plane validates the target image reference and enqueues a durable job containing\nboth the previous and target [`backplane_domain::InstanceSpec`]. The agent stops and renames\nthe existing container as a rollback backup, recreates the container with the target image and\nlatest stored resource limits while preserving its data volume, and verifies readiness before\ndeleting the backup (rolling back automatically on failure). The stored instance spec and\nrevision are updated only after the job reports `succeeded`.\n\nUnmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).",
+        "operationId": "postInstanceUpdate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Deterministic instance identifier (<node_id>:<name>)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client idempotency key for safe retries",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInstanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Image update job enqueued (or existing job returned on replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateInstanceResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid image reference or header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Instance not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Instance is unmanaged, busy, or idempotency key conflicted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/jobs/{id}": {
       "get": {
         "tags": [
@@ -889,7 +1097,7 @@
               "null"
             ],
             "format": "double",
-            "description": "Optional container CPU quota in fractional cores (for example `1.5`)."
+            "description": "Optional container CPU quota in fractional cores (for example `1.5`; overrides profile suggestion when set)."
           },
           "data_dir": {
             "type": [
@@ -897,6 +1105,15 @@
               "null"
             ],
             "description": "Optional host data directory (relative to or strictly under the agent data root)."
+          },
+          "disk_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional advisory disk budget in bytes (validated and stored as metadata only; not enforced by rootless Podman).",
+            "minimum": 0
           },
           "env": {
             "type": "object",
@@ -924,7 +1141,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Optional container memory limit in bytes.",
+            "description": "Optional container memory limit in bytes (overrides profile suggestion when set).",
             "minimum": 0
           },
           "name": {
@@ -936,13 +1153,25 @@
             "format": "uuid",
             "description": "Target node UUID that will host the container."
           },
+          "pids_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional container PID limit (`PidsLimit`; overrides profile suggestion when set)."
+          },
+          "profile": {
+            "$ref": "#/components/schemas/InstanceProfile",
+            "description": "Operational runtime profile (`headless` or `desktop`; defaults to `headless`)."
+          },
           "shm_bytes": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int64",
-            "description": "Optional `/dev/shm` size limit in bytes.",
+            "description": "Optional `/dev/shm` size limit in bytes (overrides profile suggestion when set).",
             "minimum": 0
           }
         }
@@ -962,6 +1191,34 @@
           "job": {
             "$ref": "#/components/schemas/JobSummary",
             "description": "Enqueued (or idempotently replayed) `create_instance` job."
+          }
+        }
+      },
+      "DesktopStatus": {
+        "type": "object",
+        "description": "Observed desktop and computer-use runtime availability for an instance.",
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Whether a desktop runtime environment is available for this instance."
+          },
+          "computer_use_ready": {
+            "type": "boolean",
+            "description": "Whether computer-use automation is verified ready (`false` until confirmed)."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable diagnostic detail."
+          },
+          "display": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional display identifier (for example `:99` or `wayland-0`)."
           }
         }
       },
@@ -1113,6 +1370,63 @@
         "type": "string",
         "description": "Deterministic opaque identifier for a Hermes instance."
       },
+      "InstanceProfile": {
+        "type": "string",
+        "description": "Operational runtime profile for a Hermes instance.",
+        "enum": [
+          "headless",
+          "desktop"
+        ]
+      },
+      "InstanceResources": {
+        "type": "object",
+        "description": "Resource limit specification stored on a managed [`InstanceSpec`].\n\n`memory_bytes`, `cpus`, `shm_bytes`, and `pids_limit` are enforced by Podman when creating or\nrecreating a container (such as during an image update). `disk_bytes` is validated and stored as\nadvisory metadata only: rootless Podman cannot enforce per-volume disk quotas without host\nfilesystem quota support.",
+        "properties": {
+          "cpus": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional container CPU quota in fractional cores."
+          },
+          "disk_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional advisory disk budget in bytes (metadata only; not enforced by rootless Podman).",
+            "minimum": 0
+          },
+          "memory_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional container memory limit in bytes.",
+            "minimum": 0
+          },
+          "pids_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional container PID limit (`PidsLimit`)."
+          },
+          "shm_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional `/dev/shm` size limit in bytes.",
+            "minimum": 0
+          }
+        }
+      },
       "InstanceState": {
         "type": "string",
         "description": "Lifecycle state of a Hermes instance.",
@@ -1146,6 +1460,17 @@
             ],
             "description": "Target lifecycle state requested by the control plane, if managed."
           },
+          "desktop_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DesktopStatus",
+                "description": "Optional desktop/computer-use availability metadata."
+              }
+            ]
+          },
           "health": {
             "$ref": "#/components/schemas/HealthStatus",
             "description": "Current health status (`unknown` if the hosting node is offline)."
@@ -1157,6 +1482,20 @@
           "image": {
             "type": "string",
             "description": "Container image reference."
+          },
+          "image_created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional OCI image creation timestamp reported by the node agent."
+          },
+          "image_digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional OCI image digest reported by the node agent."
           },
           "last_job_id": {
             "type": [
@@ -1184,6 +1523,10 @@
               "$ref": "#/components/schemas/PortMapping"
             },
             "description": "Published container ports."
+          },
+          "profile": {
+            "$ref": "#/components/schemas/InstanceProfile",
+            "description": "Operational runtime profile (`headless` or `desktop`; defaults to `headless`)."
           },
           "revision": {
             "type": "integer",
@@ -1213,6 +1556,13 @@
               "null"
             ],
             "description": "Optional external HTTPS URL."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Hermes/image semantic version reported by the node agent."
           }
         }
       },
@@ -1226,7 +1576,8 @@
           "restart_instance",
           "delete_instance",
           "archive_instance",
-          "export_instance"
+          "export_instance",
+          "update_instance"
         ]
       },
       "JobResultRequest": {
@@ -1696,6 +2047,17 @@
           "health"
         ],
         "properties": {
+          "desktop_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DesktopStatus",
+                "description": "Optional desktop/computer-use runtime status."
+              }
+            ]
+          },
           "health": {
             "$ref": "#/components/schemas/HealthStatus",
             "description": "Container health status."
@@ -1703,6 +2065,20 @@
           "image": {
             "type": "string",
             "description": "Container image reference."
+          },
+          "image_created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional OCI image creation timestamp string."
+          },
+          "image_digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional OCI image digest (for example `sha256:...`)."
           },
           "name": {
             "type": "string",
@@ -1714,6 +2090,17 @@
               "$ref": "#/components/schemas/PortMapping"
             },
             "description": "Published container ports."
+          },
+          "profile": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InstanceProfile",
+                "description": "Optional operational runtime profile derived from container labels."
+              }
+            ]
           },
           "state": {
             "$ref": "#/components/schemas/InstanceState",
@@ -1732,6 +2119,13 @@
               "null"
             ],
             "description": "Optional external HTTPS URL for connecting to this Hermes instance."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Hermes/image semantic version parsed from container metadata."
           }
         }
       },
@@ -1753,6 +2147,104 @@
           "tier2",
           "unsupported"
         ]
+      },
+      "UpdateInstanceRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/instances/{id}/update`.",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "string",
+            "description": "Target container image reference (tag and/or digest) to deploy."
+          }
+        }
+      },
+      "UpdateInstanceResourcesRequest": {
+        "type": "object",
+        "description": "Request body for `PATCH /api/v1/instances/{id}/resources`.\n\nOmitted fields preserve their existing stored values. Persisted resource limits take effect on\nthe next container recreate (such as an instance update). `disk_bytes` is advisory metadata\nonly and is not enforced by rootless Podman.",
+        "properties": {
+          "cpus": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional updated container CPU quota in fractional cores (finite and strictly positive when set)."
+          },
+          "disk_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional updated advisory disk budget in bytes (metadata only; strictly positive when set).",
+            "minimum": 0
+          },
+          "memory_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional updated container memory limit in bytes (strictly positive when set).",
+            "minimum": 0
+          },
+          "pids_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional updated container PID limit (`PidsLimit`; strictly positive when set)."
+          },
+          "shm_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional updated `/dev/shm` size limit in bytes (strictly positive when set).",
+            "minimum": 0
+          }
+        }
+      },
+      "UpdateInstanceResourcesResponse": {
+        "type": "object",
+        "description": "Response body returned by `PATCH /api/v1/instances/{id}/resources`.",
+        "required": [
+          "instance",
+          "resources",
+          "applies_on_next_recreate"
+        ],
+        "properties": {
+          "applies_on_next_recreate": {
+            "type": "boolean",
+            "description": "Always `true`: updated container resource limits are applied on the next recreate/update."
+          },
+          "instance": {
+            "$ref": "#/components/schemas/InstanceSummary",
+            "description": "Updated managed instance summary reflecting the incremented spec revision."
+          },
+          "resources": {
+            "$ref": "#/components/schemas/InstanceResources",
+            "description": "Effective persisted resource limits in the updated spec revision."
+          }
+        }
+      },
+      "UpdateInstanceResponse": {
+        "type": "object",
+        "description": "Response body returned by `POST /api/v1/instances/{id}/update`.",
+        "required": [
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobSummary",
+            "description": "Enqueued (or idempotently replayed) `update_instance` job."
+          }
+        }
       }
     },
     "securitySchemes": {

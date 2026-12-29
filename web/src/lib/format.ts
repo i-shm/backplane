@@ -1,7 +1,10 @@
 import type {
+	DesktopStatus,
 	HealthStatus,
 	InstanceAction,
+	InstanceProfile,
 	InstanceState,
+	InstanceSummary,
 	JobKind,
 	JobStatus,
 	NodeStatus,
@@ -258,6 +261,8 @@ export function formatJobKind(kind: JobKind | null | undefined): string {
 			return t('job.kind.archive');
 		case 'export_instance':
 			return t('job.kind.export');
+		case 'update_instance':
+			return t('job.kind.update');
 		default:
 			return t('job.kind.generic');
 	}
@@ -325,5 +330,239 @@ export function splitImageReference(image: string): ImageReferenceParts {
 		repository: trimmed,
 		shortName: lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed,
 		tag: null
+	};
+}
+
+export function formatInstanceProfile(profile: InstanceProfile | null | undefined): string {
+	switch (profile) {
+		case 'headless':
+			return t('status.profile.headless');
+		case 'desktop':
+			return t('status.profile.desktop');
+		default:
+			return t('status.profile.unknown');
+	}
+}
+
+/**
+ * Formats an OCI image digest (e.g. `sha256:0123456789abcdef...`) into a compact short form
+ * (`sha256:0123456789ab`) while returning `null` when absent.
+ */
+export function formatShortDigest(digest: string | null | undefined): string | null {
+	const trimmed = digest?.trim();
+	if (!trimmed) return null;
+	const colonIdx = trimmed.indexOf(':');
+	if (colonIdx > 0) {
+		const algo = trimmed.slice(0, colonIdx);
+		const hex = trimmed.slice(colonIdx + 1);
+		if (hex.length <= 12) return trimmed;
+		return `${algo}:${hex.slice(0, 12)}`;
+	}
+	if (trimmed.length <= 12) return trimmed;
+	return trimmed.slice(0, 12);
+}
+
+export type SemanticTone = 'ok' | 'warn' | 'error' | 'muted';
+
+export interface FormattedDesktopStatus {
+	label: string;
+	shortLabel: string;
+	tone: SemanticTone;
+	display: string | null;
+	detail: string | null;
+}
+
+export function formatDesktopStatus(
+	status: DesktopStatus | null | undefined,
+	profile?: InstanceProfile | null
+): FormattedDesktopStatus {
+	if (!status) {
+		if (profile === 'desktop') {
+			return {
+				label: t('runtime.desktop.unknown'),
+				shortLabel: t('runtime.desktop.shortUnknown'),
+				tone: 'muted',
+				display: null,
+				detail: null
+			};
+		}
+		return {
+			label: t('runtime.desktop.notApplicable'),
+			shortLabel: t('status.profile.headless'),
+			tone: 'muted',
+			display: null,
+			detail: null
+		};
+	}
+
+	const display = status.display?.trim() || null;
+	const detail = status.detail?.trim() || null;
+
+	if (status.available && status.computer_use_ready) {
+		return {
+			label: t('runtime.desktop.ready'),
+			shortLabel: t('runtime.desktop.shortReady'),
+			tone: 'ok',
+			display,
+			detail
+		};
+	}
+
+	if (status.available) {
+		return {
+			label: t('runtime.desktop.availableNotReady'),
+			shortLabel: t('runtime.desktop.shortNotReady'),
+			tone: 'warn',
+			display,
+			detail
+		};
+	}
+
+	return {
+		label: t('runtime.desktop.unavailable'),
+		shortLabel: t('runtime.desktop.shortUnavailable'),
+		tone: profile === 'desktop' ? 'warn' : 'muted',
+		display,
+		detail
+	};
+}
+
+interface ParsedSemverCore {
+	major: number;
+	minor: number;
+	patch: number;
+	raw: string;
+}
+
+function parseSemverCore(raw: string | null | undefined): ParsedSemverCore | null {
+	const trimmed = raw?.trim();
+	if (!trimmed) return null;
+	const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/i.exec(trimmed);
+	if (!match) return null;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	const patch = match[3] !== undefined ? Number(match[3]) : 0;
+	if (!Number.isInteger(major) || !Number.isInteger(minor) || !Number.isInteger(patch)) {
+		return null;
+	}
+	return { major, minor, patch, raw: trimmed };
+}
+
+function compareSemverCore(a: ParsedSemverCore, b: ParsedSemverCore): number {
+	if (a.major !== b.major) return a.major - b.major;
+	if (a.minor !== b.minor) return a.minor - b.minor;
+	return a.patch - b.patch;
+}
+
+function normalizeVersionToken(raw: string): string {
+	return raw.trim().replace(/^v/i, '').toLowerCase();
+}
+
+export type VersionDriftInfo =
+	| { kind: 'tag_mismatch'; actualVersion: string; expectedVersion: string }
+	| { kind: 'behind_fleet'; actualVersion: string; latestVersion: string }
+	| { kind: 'fleet_mismatch'; actualVersion: string };
+
+/**
+ * Detects version drift for a single instance from its reported Hermes version, image tag,
+ * and the rest of the fleet's reported Hermes versions.
+ */
+export function detectVersionDrift(
+	instance: InstanceSummary,
+	fleetInstances: ReadonlyArray<InstanceSummary> = []
+): VersionDriftInfo | null {
+	const actualVersion = instance.version?.trim() ?? '';
+	if (!actualVersion) return null;
+
+	const actualSemver = parseSemverCore(actualVersion);
+	const imageTag = splitImageReference(instance.image).tag;
+
+	// 1. Check whether the reported runtime version disagrees with a semver image tag.
+	if (imageTag && !imageTag.startsWith('@') && actualSemver) {
+		const tagSemver = parseSemverCore(imageTag);
+		if (tagSemver && compareSemverCore(actualSemver, tagSemver) !== 0) {
+			return {
+				kind: 'tag_mismatch',
+				actualVersion,
+				expectedVersion: imageTag
+			};
+		}
+	}
+
+	// 2. Compare against reported versions across the fleet.
+	let latestSemver: ParsedSemverCore | null = null;
+	const distinctNormalized = new Set<string>();
+
+	for (const candidate of fleetInstances) {
+		const candidateVersion = candidate.version?.trim();
+		if (!candidateVersion) continue;
+		distinctNormalized.add(normalizeVersionToken(candidateVersion));
+		const parsed = parseSemverCore(candidateVersion);
+		if (parsed && (!latestSemver || compareSemverCore(parsed, latestSemver) > 0)) {
+			latestSemver = parsed;
+		}
+	}
+
+	if (actualSemver && latestSemver && compareSemverCore(actualSemver, latestSemver) < 0) {
+		return {
+			kind: 'behind_fleet',
+			actualVersion,
+			latestVersion: latestSemver.raw
+		};
+	}
+
+	if (!actualSemver && distinctNormalized.size > 1) {
+		return {
+			kind: 'fleet_mismatch',
+			actualVersion
+		};
+	}
+
+	return null;
+}
+
+export function formatVersionDriftReason(drift: VersionDriftInfo): string {
+	switch (drift.kind) {
+		case 'tag_mismatch':
+			return t('runtime.drift.tagMismatch', {
+				actual: drift.actualVersion,
+				expected: drift.expectedVersion
+			});
+		case 'behind_fleet':
+			return t('runtime.drift.behindFleet', {
+				actual: drift.actualVersion,
+				latest: drift.latestVersion
+			});
+		case 'fleet_mismatch':
+			return t('runtime.drift.fleetMismatch', {
+				actual: drift.actualVersion
+			});
+	}
+}
+
+export interface FleetVersionDriftSummary {
+	driftedCount: number;
+	latestVersion: string | null;
+}
+
+export function summarizeFleetVersionDrift(
+	fleetInstances: ReadonlyArray<InstanceSummary>
+): FleetVersionDriftSummary {
+	let driftedCount = 0;
+	let latestSemver: ParsedSemverCore | null = null;
+
+	for (const item of fleetInstances) {
+		const parsed = parseSemverCore(item.version);
+		if (parsed && (!latestSemver || compareSemverCore(parsed, latestSemver) > 0)) {
+			latestSemver = parsed;
+		}
+		if (detectVersionDrift(item, fleetInstances) !== null) {
+			driftedCount += 1;
+		}
+	}
+
+	return {
+		driftedCount,
+		latestVersion: latestSemver?.raw ?? null
 	};
 }

@@ -131,6 +131,15 @@ pub struct RuntimeContainer {
     /// Number of runtime-triggered restarts reported on container inspect, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_count: Option<u32>,
+    /// Optional Hermes/image semantic version derived from container/image labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional OCI image digest (for example `sha256:...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Optional OCI image creation timestamp string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_created_at: Option<String>,
 }
 
 /// Typed specification for creating a Backplane-managed container.
@@ -164,6 +173,9 @@ pub struct CreateContainerSpec {
     /// Optional `/dev/shm` size limit in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_bytes: Option<u64>,
+    /// Optional container PID limit (`PidsLimit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
 }
 
 /// Enforces the Backplane managed-container safety boundary before mutating any container.
@@ -305,6 +317,12 @@ pub fn validate_create_container_spec(spec: &CreateContainerSpec) -> Result<(), 
     if spec.shm_bytes == Some(0) {
         return Err(PlatformError::InvalidSpec {
             reason: "shm_bytes must be greater than zero".to_owned(),
+        });
+    }
+
+    if spec.pids_limit.is_some_and(|pids| pids <= 0) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "pids_limit must be greater than zero".to_owned(),
         });
     }
 
@@ -498,6 +516,18 @@ impl ContainerRuntime for UnsupportedRuntime {
             reason: self.reason.clone(),
         })
     }
+
+    async fn rename_container(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+        _new_name: &str,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.rename_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
 }
 
 /// Read-only Phase 1 service manager descriptor that reports clear unsupported errors for mutations.
@@ -627,8 +657,16 @@ mod tests {
             memory_bytes: None,
             cpus: None,
             shm_bytes: None,
+            pids_limit: Some(256),
         };
         assert!(validate_create_container_spec(&spec).is_ok());
+
+        spec.pids_limit = Some(0);
+        assert!(matches!(
+            validate_create_container_spec(&spec),
+            Err(PlatformError::InvalidSpec { .. })
+        ));
+        spec.pids_limit = None;
 
         spec.command = Vec::new();
         assert!(matches!(

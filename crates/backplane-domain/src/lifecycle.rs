@@ -27,6 +27,128 @@ pub const LABEL_NODE_ID: &str = "backplane.node-id";
 /// Container label key storing an optional external HTTPS URL for the instance.
 pub const LABEL_URL: &str = "backplane.url";
 
+/// Container label key storing the instance profile (`headless` or `desktop`).
+pub const LABEL_PROFILE: &str = "backplane.profile";
+
+/// Container label key storing an explicit Backplane/Hermes version override.
+pub const LABEL_VERSION: &str = "backplane.version";
+
+/// Container label key storing an optional desktop display identifier (for example `:99`).
+pub const LABEL_DESKTOP_DISPLAY: &str = "backplane.desktop.display";
+
+/// Container label key indicating whether computer-use automation is verified ready (`true`).
+pub const LABEL_COMPUTER_USE_READY: &str = "backplane.desktop.computer-use-ready";
+
+/// Container label key storing an optional human-readable desktop runtime status detail.
+pub const LABEL_DESKTOP_DETAIL: &str = "backplane.desktop.detail";
+
+/// Maximum allowed length for a container image reference.
+pub const MAX_IMAGE_REF_LEN: usize = 512;
+
+/// Suggested default resource limits associated with an [`InstanceProfile`].
+///
+/// Explicit values provided by callers always take precedence over these defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProfileResourceDefaults {
+    /// Suggested container memory limit in bytes.
+    pub memory_bytes: u64,
+    /// Suggested container CPU quota in fractional cores.
+    pub cpus: f64,
+    /// Suggested `/dev/shm` size limit in bytes.
+    pub shm_bytes: u64,
+    /// Suggested container PID limit (`PidsLimit`).
+    pub pids_limit: i64,
+}
+
+/// Operational runtime profile for a Hermes instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceProfile {
+    /// Headless Hermes gateway runtime without desktop/GUI services.
+    #[default]
+    Headless,
+    /// Desktop-capable Hermes runtime profile with GUI/computer-use support.
+    Desktop,
+}
+
+impl InstanceProfile {
+    /// Returns the canonical snake_case wire and storage representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    /// Returns suggested default resource limits for this profile.
+    ///
+    /// Explicit resource values supplied in [`CreateInstanceRequest`] or
+    /// [`UpdateInstanceResourcesRequest`] always remain authoritative.
+    #[must_use]
+    pub const fn suggested_resources(self) -> ProfileResourceDefaults {
+        match self {
+            Self::Headless => ProfileResourceDefaults {
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                cpus: 1.0,
+                shm_bytes: 64 * 1024 * 1024,
+                pids_limit: 256,
+            },
+            Self::Desktop => ProfileResourceDefaults {
+                memory_bytes: 4 * 1024 * 1024 * 1024,
+                cpus: 2.0,
+                shm_bytes: 512 * 1024 * 1024,
+                pids_limit: 512,
+            },
+        }
+    }
+}
+
+impl fmt::Display for InstanceProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InstanceProfile {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "headless" => Ok(Self::Headless),
+            "desktop" => Ok(Self::Desktop),
+            _ => Err(DomainError::InvalidInstanceProfile {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Resource limit specification stored on a managed [`InstanceSpec`].
+///
+/// `memory_bytes`, `cpus`, `shm_bytes`, and `pids_limit` are enforced by Podman when creating or
+/// recreating a container (such as during an image update). `disk_bytes` is validated and stored as
+/// advisory metadata only: rootless Podman cannot enforce per-volume disk quotas without host
+/// filesystem quota support.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct InstanceResources {
+    /// Optional container memory limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional container CPU quota in fractional cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional `/dev/shm` size limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    /// Optional container PID limit (`PidsLimit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
+    /// Optional advisory disk budget in bytes (metadata only; not enforced by rootless Podman).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+}
+
 /// Internal Hermes gateway TCP port exposed inside each instance container.
 pub const HERMES_GATEWAY_PORT: u16 = 9120;
 
@@ -72,18 +194,27 @@ pub struct CreateInstanceRequest {
     pub image: String,
     /// Host TCP port bound on `127.0.0.1` and forwarded to container port `9120`.
     pub host_port: u16,
+    /// Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+    #[serde(default)]
+    pub profile: InstanceProfile,
     /// Optional host data directory (relative to or strictly under the agent data root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
-    /// Optional container memory limit in bytes.
+    /// Optional container memory limit in bytes (overrides profile suggestion when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
-    /// Optional container CPU quota in fractional cores (for example `1.5`).
+    /// Optional container CPU quota in fractional cores (for example `1.5`; overrides profile suggestion when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<f64>,
-    /// Optional `/dev/shm` size limit in bytes.
+    /// Optional `/dev/shm` size limit in bytes (overrides profile suggestion when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_bytes: Option<u64>,
+    /// Optional container PID limit (`PidsLimit`; overrides profile suggestion when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
+    /// Optional advisory disk budget in bytes (validated and stored as metadata only; not enforced by rootless Podman).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
     /// Optional deterministic environment variables injected into the container.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -104,6 +235,9 @@ pub struct InstanceSpec {
     pub image: String,
     /// Validated host TCP port (`1024..=65535`).
     pub host_port: u16,
+    /// Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+    #[serde(default)]
+    pub profile: InstanceProfile,
     /// Optional validated host data directory override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
@@ -116,6 +250,12 @@ pub struct InstanceSpec {
     /// Optional `/dev/shm` size limit in bytes (strictly positive when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_bytes: Option<u64>,
+    /// Optional container PID limit (`PidsLimit`; strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
+    /// Optional advisory disk budget in bytes (metadata only; strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
     /// Validated environment variables injected into the container.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -124,26 +264,18 @@ pub struct InstanceSpec {
 impl InstanceSpec {
     /// Validates and normalizes an [`InstanceSpecInput`] into an [`InstanceSpec`].
     ///
+    /// Explicit resource fields remain authoritative. Omitted `memory_bytes`, `cpus`, `shm_bytes`,
+    /// and `pids_limit` fields are populated from [`InstanceProfile::suggested_resources`];
+    /// `disk_bytes` is never defaulted because rootless Podman cannot enforce per-volume disk
+    /// quotas.
+    ///
     /// # Errors
     /// Returns [`DomainError::InvalidInstanceSpec`] if any field violates domain invariants.
     pub fn from_input(input: InstanceSpecInput) -> Result<Self, DomainError> {
         let name = input.name.trim().to_owned();
         validate_instance_name(&name)?;
 
-        let image = input.image.trim().to_owned();
-        if image.is_empty() {
-            return Err(DomainError::InvalidInstanceSpec {
-                field: "image",
-                reason: "image must not be empty".to_owned(),
-            });
-        }
-        if image.chars().any(char::is_whitespace) || image.contains('\0') {
-            return Err(DomainError::InvalidInstanceSpec {
-                field: "image",
-                reason: "image must not contain whitespace or NUL bytes".to_owned(),
-            });
-        }
-
+        let image = validate_image_reference(&input.image)?;
         validate_host_port(input.host_port)?;
 
         let data_dir = match input.data_dir {
@@ -159,29 +291,13 @@ impl InstanceSpec {
             None => None,
         };
 
-        if input.memory_bytes == Some(0) {
-            return Err(DomainError::InvalidInstanceSpec {
-                field: "memory_bytes",
-                reason: "memory_bytes must be greater than zero".to_owned(),
-            });
-        }
-
-        if input
-            .cpus
-            .is_some_and(|cpus| !cpus.is_finite() || cpus <= 0.0)
-        {
-            return Err(DomainError::InvalidInstanceSpec {
-                field: "cpus",
-                reason: "cpus must be a finite number greater than zero".to_owned(),
-            });
-        }
-
-        if input.shm_bytes == Some(0) {
-            return Err(DomainError::InvalidInstanceSpec {
-                field: "shm_bytes",
-                reason: "shm_bytes must be greater than zero".to_owned(),
-            });
-        }
+        validate_resource_limits(
+            input.memory_bytes,
+            input.cpus,
+            input.shm_bytes,
+            input.pids_limit,
+            input.disk_bytes,
+        )?;
 
         for (key, value) in &input.env {
             if key.trim().is_empty() || key.contains('=') || key.contains('\0') {
@@ -198,15 +314,20 @@ impl InstanceSpec {
             }
         }
 
+        let defaults = input.profile.suggested_resources();
+
         Ok(Self {
             name,
             node_id: input.node_id,
             image,
             host_port: input.host_port,
+            profile: input.profile,
             data_dir,
-            memory_bytes: input.memory_bytes,
-            cpus: input.cpus,
-            shm_bytes: input.shm_bytes,
+            memory_bytes: input.memory_bytes.or(Some(defaults.memory_bytes)),
+            cpus: input.cpus.or(Some(defaults.cpus)),
+            shm_bytes: input.shm_bytes.or(Some(defaults.shm_bytes)),
+            pids_limit: input.pids_limit.or(Some(defaults.pids_limit)),
+            disk_bytes: input.disk_bytes,
             env: input.env,
         })
     }
@@ -221,10 +342,13 @@ impl InstanceSpec {
             node_id: self.node_id,
             image: self.image.clone(),
             host_port: self.host_port,
+            profile: self.profile,
             data_dir: self.data_dir.clone(),
             memory_bytes: self.memory_bytes,
             cpus: self.cpus,
             shm_bytes: self.shm_bytes,
+            pids_limit: self.pids_limit,
+            disk_bytes: self.disk_bytes,
             env: self.env.clone(),
         };
         let _ = Self::from_input(input)?;
@@ -235,6 +359,64 @@ impl InstanceSpec {
     #[must_use]
     pub fn instance_id(&self) -> InstanceId {
         InstanceId::deterministic(self.node_id, &self.name)
+    }
+
+    /// Extracts the persisted resource limits from this specification.
+    #[must_use]
+    pub fn resources(&self) -> InstanceResources {
+        InstanceResources {
+            memory_bytes: self.memory_bytes,
+            cpus: self.cpus,
+            shm_bytes: self.shm_bytes,
+            pids_limit: self.pids_limit,
+            disk_bytes: self.disk_bytes,
+        }
+    }
+
+    /// Returns a cloned specification with patched resource fields validated and applied.
+    ///
+    /// Omitted (`None`) fields in `patch` preserve their existing values in `self`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidInstanceSpec`] if the patch is empty or any resulting field
+    /// violates domain invariants.
+    pub fn with_resources(
+        &self,
+        patch: &UpdateInstanceResourcesRequest,
+    ) -> Result<Self, DomainError> {
+        if patch.is_empty() {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "resources",
+                reason: "at least one resource limit field must be provided".to_owned(),
+            });
+        }
+
+        validate_resource_limits(
+            patch.memory_bytes,
+            patch.cpus,
+            patch.shm_bytes,
+            patch.pids_limit,
+            patch.disk_bytes,
+        )?;
+
+        let mut updated = self.clone();
+        if let Some(memory_bytes) = patch.memory_bytes {
+            updated.memory_bytes = Some(memory_bytes);
+        }
+        if let Some(cpus) = patch.cpus {
+            updated.cpus = Some(cpus);
+        }
+        if let Some(shm_bytes) = patch.shm_bytes {
+            updated.shm_bytes = Some(shm_bytes);
+        }
+        if let Some(pids_limit) = patch.pids_limit {
+            updated.pids_limit = Some(pids_limit);
+        }
+        if let Some(disk_bytes) = patch.disk_bytes {
+            updated.disk_bytes = Some(disk_bytes);
+        }
+        updated.validate()?;
+        Ok(updated)
     }
 }
 
@@ -276,6 +458,120 @@ pub fn validate_instance_name(name: &str) -> Result<(), DomainError> {
         return Err(DomainError::InvalidInstanceSpec {
             field: "name",
             reason: "name may contain only ASCII lowercase letters, digits, and hyphens".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates a container image reference (tag and/or digest syntax).
+///
+/// # Errors
+/// Returns [`DomainError::InvalidInstanceSpec`] if the image reference is empty, overly long,
+/// contains whitespace/control bytes, or has a malformed digest suffix.
+pub fn validate_image_reference(raw: &str) -> Result<String, DomainError> {
+    let image = raw.trim();
+    if image.is_empty() {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "image",
+            reason: "image must not be empty".to_owned(),
+        });
+    }
+    if image.len() > MAX_IMAGE_REF_LEN {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "image",
+            reason: format!("image must be at most {MAX_IMAGE_REF_LEN} bytes"),
+        });
+    }
+    if image
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "image",
+            reason: "image must not contain whitespace, control characters, or NUL bytes"
+                .to_owned(),
+        });
+    }
+    if image.starts_with('/')
+        || image.starts_with('-')
+        || image.starts_with(':')
+        || image.starts_with('@')
+    {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "image",
+            reason: "image must start with a valid repository or registry component".to_owned(),
+        });
+    }
+    if let Some((repo_part, digest_part)) = image.split_once('@') {
+        if repo_part.is_empty() || digest_part.is_empty() {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "image",
+                reason: "image digest reference must contain both name and digest".to_owned(),
+            });
+        }
+        let Some((algo, hex)) = digest_part.split_once(':') else {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "image",
+                reason: "image digest must have '<algorithm>:<hex>' format".to_owned(),
+            });
+        };
+        let algo_ok = !algo.is_empty()
+            && algo.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'+' | b'.' | b'_' | b'-')
+            });
+        let hex_ok = !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        if !algo_ok || !hex_ok {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "image",
+                reason: "image digest contains invalid algorithm or hex characters".to_owned(),
+            });
+        }
+    }
+    Ok(image.to_owned())
+}
+
+fn validate_resource_limits(
+    memory_bytes: Option<u64>,
+    cpus: Option<f64>,
+    shm_bytes: Option<u64>,
+    pids_limit: Option<i64>,
+    disk_bytes: Option<u64>,
+) -> Result<(), DomainError> {
+    if memory_bytes == Some(0) {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "memory_bytes",
+            reason: "memory_bytes must be greater than zero".to_owned(),
+        });
+    }
+
+    if cpus.is_some_and(|c| !c.is_finite() || c <= 0.0) {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "cpus",
+            reason: "cpus must be a finite number greater than zero".to_owned(),
+        });
+    }
+
+    if shm_bytes == Some(0) {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "shm_bytes",
+            reason: "shm_bytes must be greater than zero".to_owned(),
+        });
+    }
+
+    if pids_limit.is_some_and(|p| p <= 0) {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "pids_limit",
+            reason: "pids_limit must be greater than zero".to_owned(),
+        });
+    }
+
+    if disk_bytes == Some(0) {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "disk_bytes",
+            reason: "disk_bytes must be greater than zero".to_owned(),
         });
     }
 
@@ -388,6 +684,9 @@ pub enum JobKind {
     ArchiveInstance,
     /// Create a ZIP archive of an instance's data directory while keeping the container running.
     ExportInstance,
+    /// Recreate a managed container with a new target image (and current spec resources) with
+    /// readiness verification and rollback on failure.
+    UpdateInstance,
 }
 
 impl JobKind {
@@ -402,6 +701,7 @@ impl JobKind {
             Self::DeleteInstance => "delete_instance",
             Self::ArchiveInstance => "archive_instance",
             Self::ExportInstance => "export_instance",
+            Self::UpdateInstance => "update_instance",
         }
     }
 }
@@ -424,6 +724,7 @@ impl FromStr for JobKind {
             "delete_instance" => Ok(Self::DeleteInstance),
             "archive_instance" => Ok(Self::ArchiveInstance),
             "export_instance" => Ok(Self::ExportInstance),
+            "update_instance" => Ok(Self::UpdateInstance),
             _ => Err(DomainError::InvalidJobKind {
                 value: s.to_owned(),
             }),
@@ -587,6 +888,67 @@ pub struct RemoveInstanceResponse {
     pub job: JobSummary,
 }
 
+/// Request body for `POST /api/v1/instances/{id}/update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateInstanceRequest {
+    /// Target container image reference (tag and/or digest) to deploy.
+    pub image: String,
+}
+
+/// Response body returned by `POST /api/v1/instances/{id}/update`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateInstanceResponse {
+    /// Enqueued (or idempotently replayed) `update_instance` job.
+    pub job: JobSummary,
+}
+
+/// Request body for `PATCH /api/v1/instances/{id}/resources`.
+///
+/// Omitted fields preserve their existing stored values. Persisted resource limits take effect on
+/// the next container recreate (such as an instance update). `disk_bytes` is advisory metadata
+/// only and is not enforced by rootless Podman.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateInstanceResourcesRequest {
+    /// Optional updated container memory limit in bytes (strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional updated container CPU quota in fractional cores (finite and strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional updated `/dev/shm` size limit in bytes (strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    /// Optional updated container PID limit (`PidsLimit`; strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
+    /// Optional updated advisory disk budget in bytes (metadata only; strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+}
+
+impl UpdateInstanceResourcesRequest {
+    /// Returns `true` when no resource field was supplied in the patch request.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.memory_bytes.is_none()
+            && self.cpus.is_none()
+            && self.shm_bytes.is_none()
+            && self.pids_limit.is_none()
+            && self.disk_bytes.is_none()
+    }
+}
+
+/// Response body returned by `PATCH /api/v1/instances/{id}/resources`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateInstanceResourcesResponse {
+    /// Updated managed instance summary reflecting the incremented spec revision.
+    pub instance: InstanceSummary,
+    /// Effective persisted resource limits in the updated spec revision.
+    pub resources: InstanceResources,
+    /// Always `true`: updated container resource limits are applied on the next recreate/update.
+    pub applies_on_next_recreate: bool,
+}
+
 /// Structured job result payload reported by the node agent upon completing an `archive_instance`
 /// or `export_instance` job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -674,6 +1036,19 @@ pub struct CreateInstanceJobPayload {
     pub revision: u32,
     /// Validated declarative instance specification.
     pub spec: InstanceSpec,
+}
+
+/// Typed JSON payload serialized in [`AgentJob::payload_json`] for [`JobKind::UpdateInstance`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateInstanceJobPayload {
+    /// Deterministic instance identifier (`<node_id>:<name>`).
+    pub instance_id: InstanceId,
+    /// Previous validated declarative specification before the update.
+    pub old_spec: InstanceSpec,
+    /// Target validated declarative specification to deploy.
+    pub new_spec: InstanceSpec,
+    /// Target spec revision number committed on success.
+    pub target_revision: u32,
 }
 
 /// Typed JSON payload serialized in [`AgentJob::payload_json`] for start/stop/restart/delete,
@@ -764,10 +1139,13 @@ mod tests {
             node_id,
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
             host_port: 19120,
+            profile: InstanceProfile::Headless,
             data_dir: Some("hermes-pilot-1".to_owned()),
             memory_bytes: Some(2 * 1024 * 1024 * 1024),
             cpus: Some(1.5),
             shm_bytes: Some(64 * 1024 * 1024),
+            pids_limit: Some(256),
+            disk_bytes: None,
             env: BTreeMap::from([("HERMES_MODE".to_owned(), "desktop".to_owned())]),
         }
     }
@@ -826,9 +1204,132 @@ mod tests {
         bad_cpus.cpus = Some(f64::NAN);
         assert!(InstanceSpec::from_input(bad_cpus).is_err());
 
+        let mut bad_pids = valid_input(node_id);
+        bad_pids.pids_limit = Some(0);
+        assert!(InstanceSpec::from_input(bad_pids).is_err());
+
+        let mut neg_pids = valid_input(node_id);
+        neg_pids.pids_limit = Some(-10);
+        assert!(InstanceSpec::from_input(neg_pids).is_err());
+
+        let mut bad_disk = valid_input(node_id);
+        bad_disk.disk_bytes = Some(0);
+        assert!(InstanceSpec::from_input(bad_disk).is_err());
+
         let mut bad_env = valid_input(node_id);
         bad_env.env.insert("BAD=KEY".to_owned(), "v".to_owned());
         assert!(InstanceSpec::from_input(bad_env).is_err());
+    }
+
+    #[test]
+    fn profile_defaults_apply_only_when_resource_fields_omitted() {
+        let node_id = Uuid::new_v4();
+
+        let desktop_minimal = CreateInstanceRequest {
+            name: "hermes-desk".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+            host_port: 19121,
+            profile: InstanceProfile::Desktop,
+            data_dir: None,
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+            pids_limit: None,
+            disk_bytes: None,
+            env: BTreeMap::new(),
+        };
+        let desk_spec = InstanceSpec::from_input(desktop_minimal).expect("desktop spec");
+        let desk_defaults = InstanceProfile::Desktop.suggested_resources();
+        assert_eq!(desk_spec.profile, InstanceProfile::Desktop);
+        assert_eq!(desk_spec.memory_bytes, Some(desk_defaults.memory_bytes));
+        assert_eq!(desk_spec.cpus, Some(desk_defaults.cpus));
+        assert_eq!(desk_spec.shm_bytes, Some(desk_defaults.shm_bytes));
+        assert_eq!(desk_spec.pids_limit, Some(desk_defaults.pids_limit));
+        assert_eq!(desk_spec.disk_bytes, None);
+
+        // Explicit values remain authoritative even when smaller than profile suggestions.
+        let desktop_explicit = CreateInstanceRequest {
+            name: "hermes-desk-custom".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+            host_port: 19122,
+            profile: InstanceProfile::Desktop,
+            data_dir: None,
+            memory_bytes: Some(512 * 1024 * 1024),
+            cpus: Some(0.5),
+            shm_bytes: Some(128 * 1024 * 1024),
+            pids_limit: Some(128),
+            disk_bytes: Some(20 * 1024 * 1024 * 1024),
+            env: BTreeMap::new(),
+        };
+        let custom_spec = InstanceSpec::from_input(desktop_explicit).expect("custom desktop spec");
+        assert_eq!(custom_spec.memory_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(custom_spec.cpus, Some(0.5));
+        assert_eq!(custom_spec.shm_bytes, Some(128 * 1024 * 1024));
+        assert_eq!(custom_spec.pids_limit, Some(128));
+        assert_eq!(custom_spec.disk_bytes, Some(20 * 1024 * 1024 * 1024));
+
+        // Deserializing legacy JSON without profile/pids_limit/disk_bytes defaults cleanly.
+        let legacy_json = format!(
+            r#"{{"name":"hermes-old","node_id":"{node_id}","image":"hermes:1","host_port":19120}}"#
+        );
+        let decoded: CreateInstanceRequest =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy create req");
+        assert_eq!(decoded.profile, InstanceProfile::Headless);
+        assert_eq!(decoded.pids_limit, None);
+        assert_eq!(decoded.disk_bytes, None);
+    }
+
+    #[test]
+    fn validates_image_references_and_resource_patches() {
+        assert_eq!(
+            validate_image_reference("  ghcr.io/hermes/hermes-desktop:v1.2.3  ")
+                .expect("valid tagged image"),
+            "ghcr.io/hermes/hermes-desktop:v1.2.3"
+        );
+        assert!(
+            validate_image_reference(
+                "ghcr.io/hermes/hermes-desktop@sha256:0123456789abcdef0123456789abcdef"
+            )
+            .is_ok()
+        );
+        for bad in [
+            "",
+            "   ",
+            "has space:latest",
+            "-leading-dash:1",
+            "/leading-slash:1",
+            "ghcr.io/hermes/app@",
+            "ghcr.io/hermes/app@notadigest",
+            "ghcr.io/hermes/app@sha256:zzzz",
+        ] {
+            assert!(
+                validate_image_reference(bad).is_err(),
+                "image {bad:?} must be rejected"
+            );
+        }
+
+        let node_id = Uuid::new_v4();
+        let spec = InstanceSpec::from_input(valid_input(node_id)).expect("valid spec");
+        assert!(
+            spec.with_resources(&UpdateInstanceResourcesRequest::default())
+                .is_err(),
+            "empty resource patch must be rejected"
+        );
+        let patched = spec
+            .with_resources(&UpdateInstanceResourcesRequest {
+                memory_bytes: Some(3 * 1024 * 1024 * 1024),
+                cpus: None,
+                shm_bytes: None,
+                pids_limit: Some(512),
+                disk_bytes: Some(10 * 1024 * 1024 * 1024),
+            })
+            .expect("valid resource patch");
+        assert_eq!(patched.memory_bytes, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(patched.cpus, Some(1.5));
+        assert_eq!(patched.pids_limit, Some(512));
+        assert_eq!(patched.disk_bytes, Some(10 * 1024 * 1024 * 1024));
     }
 
     #[test]
@@ -855,6 +1356,7 @@ mod tests {
             JobKind::DeleteInstance,
             JobKind::ArchiveInstance,
             JobKind::ExportInstance,
+            JobKind::UpdateInstance,
         ] {
             let parsed: JobKind = kind.as_str().parse().expect("parse JobKind");
             assert_eq!(parsed, kind);
@@ -863,6 +1365,16 @@ mod tests {
                 format!("\"{}\"", kind.as_str())
             );
         }
+
+        for profile in [InstanceProfile::Headless, InstanceProfile::Desktop] {
+            let parsed: InstanceProfile = profile.as_str().parse().expect("parse InstanceProfile");
+            assert_eq!(parsed, profile);
+            assert_eq!(
+                serde_json::to_string(&profile).expect("serialize InstanceProfile"),
+                format!("\"{}\"", profile.as_str())
+            );
+        }
+        assert!("bogus".parse::<InstanceProfile>().is_err());
 
         for (action, expected_kind) in [
             (InstanceAction::Start, JobKind::StartInstance),

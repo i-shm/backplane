@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
 use backplane_control::db::{DEFAULT_STALE_AFTER_SECS, Store};
 use backplane_control::error::StoreError;
 use backplane_domain::{
-    AgentHeartbeat, CreateInstanceRequest, HealthStatus, InstanceAction, InstanceActionJobPayload,
-    InstanceId, InstanceState, JobKind, JobResultRequest, JobResultStatus, JobStatus, NodeFacts,
-    NodeStatus, OsFamily, PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode,
-    ReportedInstance, RuntimeKind, SupportTier,
+    AgentHeartbeat, CreateInstanceRequest, DesktopStatus, HealthStatus, InstanceAction,
+    InstanceActionJobPayload, InstanceId, InstanceProfile, InstanceState, JobKind,
+    JobResultRequest, JobResultStatus, JobStatus, NodeFacts, NodeStatus, OsFamily,
+    PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance,
+    RuntimeKind, SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest,
+    UpdateInstanceResourcesRequest,
 };
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
@@ -58,10 +60,13 @@ fn sample_create_request(node_id: Uuid, name: &str, port: u16) -> CreateInstance
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port: port,
+        profile: InstanceProfile::Headless,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.0),
         shm_bytes: Some(64 * 1024 * 1024),
+        pids_limit: Some(256),
+        disk_bytes: None,
         env: BTreeMap::from([("HERMES_MODE".to_owned(), "desktop".to_owned())]),
     }
 }
@@ -97,6 +102,11 @@ async fn upsert_heartbeat_is_idempotent_and_replaces_removed_instances() {
                     protocol: "tcp".to_owned(),
                 }],
                 url: Some("https://alpha.example.com".to_owned()),
+                version: None,
+                image_digest: None,
+                image_created_at: None,
+                profile: None,
+                desktop_status: None,
             },
             ReportedInstance {
                 name: "hermes-beta".to_owned(),
@@ -106,6 +116,11 @@ async fn upsert_heartbeat_is_idempotent_and_replaces_removed_instances() {
                 health: HealthStatus::Unknown,
                 ports: Vec::new(),
                 url: None,
+                version: None,
+                image_digest: None,
+                image_created_at: None,
+                profile: None,
+                desktop_status: None,
             },
         ],
     );
@@ -152,6 +167,11 @@ async fn upsert_heartbeat_is_idempotent_and_replaces_removed_instances() {
             health: HealthStatus::Healthy,
             ports: Vec::new(),
             url: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
+            profile: None,
+            desktop_status: None,
         }],
     );
 
@@ -192,6 +212,11 @@ async fn marks_stale_nodes_offline_and_degrades_stale_instances() {
             health: HealthStatus::Healthy,
             ports: Vec::new(),
             url: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
+            profile: None,
+            desktop_status: None,
         }],
     );
 
@@ -268,6 +293,11 @@ async fn create_instance_validation_idempotency_and_duplicate_rejection() {
             health: HealthStatus::Healthy,
             ports: Vec::new(),
             url: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
+            profile: None,
+            desktop_status: None,
         }],
     );
     store.upsert_heartbeat(&hb, t0).await.expect("upsert node");
@@ -363,6 +393,11 @@ async fn claim_complete_actions_and_heartbeat_reconciliation_for_managed_instanc
         health: HealthStatus::Healthy,
         ports: Vec::new(),
         url: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
+        profile: None,
+        desktop_status: None,
     };
     store
         .upsert_heartbeat(
@@ -533,6 +568,11 @@ async fn claim_complete_actions_and_heartbeat_reconciliation_for_managed_instanc
                         health: HealthStatus::Healthy,
                         ports: Vec::new(),
                         url: None,
+                        version: None,
+                        image_digest: None,
+                        image_created_at: None,
+                        profile: None,
+                        desktop_status: None,
                     },
                 ],
             ),
@@ -800,6 +840,11 @@ async fn remove_modes_enqueue_idempotency_and_completion_semantics() {
         health: HealthStatus::Healthy,
         ports: Vec::new(),
         url: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
+        profile: None,
+        desktop_status: None,
     };
     store
         .upsert_heartbeat(&sample_heartbeat(node_id, "node-rem", vec![unmanaged]), t0)
@@ -1006,5 +1051,363 @@ async fn remove_modes_enqueue_idempotency_and_completion_semantics() {
             .iter()
             .all(|i| i.name != "hermes-rem"),
         "archived instance must be hidden from fleet like deleted"
+    );
+}
+
+#[tokio::test]
+async fn profile_metadata_update_job_and_resource_patch_persistence() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    // Seed node with an unmanaged container (defaults to headless profile).
+    let unmanaged = ReportedInstance {
+        name: "hermes-unmanaged".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+        state: InstanceState::Running,
+        status_text: Some("Up 10m".to_owned()),
+        health: HealthStatus::Healthy,
+        ports: Vec::new(),
+        url: None,
+        version: Some("0.8.0".to_owned()),
+        image_digest: Some("sha256:aaa111".to_owned()),
+        image_created_at: Some("2026-12-01T00:00:00Z".to_owned()),
+        profile: None,
+        desktop_status: None,
+    };
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(node_id, "node-p3", vec![unmanaged.clone()]),
+            t0,
+        )
+        .await
+        .expect("seed node");
+
+    let snap_init = store
+        .fleet_snapshot(t0, Duration::seconds(DEFAULT_STALE_AFTER_SECS))
+        .await
+        .expect("snapshot init");
+    assert_eq!(snap_init.instances[0].profile, InstanceProfile::Headless);
+    assert_eq!(snap_init.instances[0].version.as_deref(), Some("0.8.0"));
+    assert_eq!(
+        snap_init.instances[0].image_digest.as_deref(),
+        Some("sha256:aaa111")
+    );
+    assert_eq!(
+        snap_init.instances[0].image_created_at.as_deref(),
+        Some("2026-12-01T00:00:00Z")
+    );
+
+    // Unmanaged instance rejects update and resource patch.
+    let unm_id = InstanceId::deterministic(node_id, "hermes-unmanaged");
+    assert!(matches!(
+        store
+            .enqueue_instance_update(
+                unm_id.as_str(),
+                UpdateInstanceRequest {
+                    image: "ghcr.io/hermes/hermes-desktop:v2".to_owned(),
+                },
+                "upd-unm",
+                t0,
+            )
+            .await,
+        Err(StoreError::InstanceUnmanaged { .. })
+    ));
+    assert!(matches!(
+        store
+            .update_instance_resources(
+                unm_id.as_str(),
+                UpdateInstanceResourcesRequest {
+                    memory_bytes: Some(1024 * 1024 * 1024),
+                    ..Default::default()
+                },
+                t0,
+                Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+            )
+            .await,
+        Err(StoreError::InstanceUnmanaged { .. })
+    ));
+
+    // Create desktop profile instance with omitted resource fields -> suggested defaults stored.
+    let create_req = CreateInstanceRequest {
+        name: "hermes-desk".to_owned(),
+        node_id,
+        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+        host_port: 19300,
+        profile: InstanceProfile::Desktop,
+        data_dir: None,
+        memory_bytes: None,
+        cpus: None,
+        shm_bytes: None,
+        pids_limit: None,
+        disk_bytes: Some(50 * 1024 * 1024 * 1024),
+        env: BTreeMap::new(),
+    };
+    let created = store
+        .enqueue_create_instance(create_req, "k-create-desk", t0 + Duration::seconds(1))
+        .await
+        .expect("enqueue desktop create");
+    assert_eq!(created.instance.profile, InstanceProfile::Desktop);
+    assert_eq!(created.instance.revision, 1);
+
+    let claimed_create = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(2))
+        .await
+        .expect("claim create")
+        .expect("create job");
+    store
+        .complete_job(
+            &claimed_create.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(3),
+        )
+        .await
+        .expect("complete create");
+
+    // Heartbeat reports runtime metadata + desktop status.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(
+                node_id,
+                "node-p3",
+                vec![
+                    unmanaged,
+                    ReportedInstance {
+                        name: "hermes-desk".to_owned(),
+                        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+                        state: InstanceState::Running,
+                        status_text: Some("Up 1m".to_owned()),
+                        health: HealthStatus::Healthy,
+                        ports: Vec::new(),
+                        url: None,
+                        version: Some("1.0.0".to_owned()),
+                        image_digest: Some("sha256:111111".to_owned()),
+                        image_created_at: Some("2026-12-20T00:00:00Z".to_owned()),
+                        profile: Some(InstanceProfile::Desktop),
+                        desktop_status: Some(DesktopStatus {
+                            available: true,
+                            computer_use_ready: true,
+                            display: Some(":99".to_owned()),
+                            detail: Some("desktop runtime active".to_owned()),
+                        }),
+                    },
+                ],
+            ),
+            t0 + Duration::seconds(4),
+        )
+        .await
+        .expect("heartbeat with desktop metadata");
+
+    let snap_online = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(5),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("online snapshot");
+    let desk = snap_online
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-desk")
+        .expect("desk present");
+    assert_eq!(desk.profile, InstanceProfile::Desktop);
+    assert_eq!(desk.version.as_deref(), Some("1.0.0"));
+    assert_eq!(desk.image_digest.as_deref(), Some("sha256:111111"));
+    assert!(desk.desktop_status.as_ref().is_some_and(|d| d.available
+        && d.computer_use_ready
+        && d.display.as_deref() == Some(":99")));
+
+    // PATCH resources increments revision to 2 and persists new limits.
+    let patched = store
+        .update_instance_resources(
+            created.instance.id.as_str(),
+            UpdateInstanceResourcesRequest {
+                memory_bytes: Some(6 * 1024 * 1024 * 1024),
+                cpus: Some(3.0),
+                shm_bytes: None,
+                pids_limit: Some(1024),
+                disk_bytes: None,
+            },
+            t0 + Duration::seconds(6),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("patch resources");
+    assert_eq!(patched.instance.revision, 2);
+    assert!(patched.applies_on_next_recreate);
+    assert_eq!(patched.resources.memory_bytes, Some(6 * 1024 * 1024 * 1024));
+    assert_eq!(patched.resources.cpus, Some(3.0));
+    assert_eq!(patched.resources.pids_limit, Some(1024));
+    assert_eq!(patched.resources.disk_bytes, Some(50 * 1024 * 1024 * 1024));
+
+    // Enqueue update job -> carries patched resources + target_revision 3; failure leaves spec/rev unchanged.
+    let failed_upd = store
+        .enqueue_instance_update(
+            created.instance.id.as_str(),
+            UpdateInstanceRequest {
+                image: "ghcr.io/hermes/hermes-desktop:v2-bad".to_owned(),
+            },
+            "k-upd-fail",
+            t0 + Duration::seconds(7),
+        )
+        .await
+        .expect("enqueue failed update");
+    assert_eq!(failed_upd.kind, JobKind::UpdateInstance);
+
+    // Active update job blocks resource patches.
+    assert!(matches!(
+        store
+            .update_instance_resources(
+                created.instance.id.as_str(),
+                UpdateInstanceResourcesRequest {
+                    pids_limit: Some(2048),
+                    ..Default::default()
+                },
+                t0 + Duration::seconds(7),
+                Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+            )
+            .await,
+        Err(StoreError::JobAlreadyInProgress { .. })
+    ));
+
+    let claimed_fail_upd = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(8))
+        .await
+        .expect("claim fail update")
+        .expect("fail update job");
+    let fail_payload: UpdateInstanceJobPayload =
+        serde_json::from_str(&claimed_fail_upd.payload_json).expect("decode update payload");
+    assert_eq!(
+        fail_payload.old_spec.image,
+        "ghcr.io/hermes/hermes-desktop:v1"
+    );
+    assert_eq!(
+        fail_payload.new_spec.image,
+        "ghcr.io/hermes/hermes-desktop:v2-bad"
+    );
+    assert_eq!(fail_payload.new_spec.pids_limit, Some(1024));
+    assert_eq!(fail_payload.target_revision, 3);
+
+    store
+        .complete_job(
+            &claimed_fail_upd.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Failed,
+                result: None,
+                error: Some("readiness failed; rolled back".to_owned()),
+            },
+            t0 + Duration::seconds(9),
+        )
+        .await
+        .expect("complete failed update");
+
+    let snap_after_fail = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(9),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after fail");
+    let desk_fail = snap_after_fail
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-desk")
+        .expect("desk present");
+    assert_eq!(desk_fail.image, "ghcr.io/hermes/hermes-desktop:v1");
+    assert_eq!(desk_fail.revision, 2);
+    assert_eq!(desk_fail.version.as_deref(), Some("1.0.0"));
+
+    // Enqueue succeeding update job -> updates image, revision 3, and refreshes metadata.
+    let ok_upd = store
+        .enqueue_instance_update(
+            created.instance.id.as_str(),
+            UpdateInstanceRequest {
+                image: "ghcr.io/hermes/hermes-desktop:v2".to_owned(),
+            },
+            "k-upd-ok",
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .expect("enqueue ok update");
+    let ok_upd_replay = store
+        .enqueue_instance_update(
+            created.instance.id.as_str(),
+            UpdateInstanceRequest {
+                image: "ghcr.io/hermes/hermes-desktop:v2".to_owned(),
+            },
+            "k-upd-ok",
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .expect("replay ok update");
+    assert_eq!(ok_upd_replay.id, ok_upd.id);
+
+    let claimed_ok_upd = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(11))
+        .await
+        .expect("claim ok update")
+        .expect("ok update job");
+    store
+        .complete_job(
+            &claimed_ok_upd.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: Some(serde_json::json!({
+                    "action": "update",
+                    "image": "ghcr.io/hermes/hermes-desktop:v2",
+                    "version": "2.0.0",
+                    "image_digest": "sha256:222222"
+                })),
+                error: None,
+            },
+            t0 + Duration::seconds(12),
+        )
+        .await
+        .expect("complete ok update");
+
+    let snap_after_ok = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(12),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after ok");
+    let desk_ok = snap_after_ok
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-desk")
+        .expect("desk present");
+    assert_eq!(desk_ok.image, "ghcr.io/hermes/hermes-desktop:v2");
+    assert_eq!(desk_ok.revision, 3);
+    assert_eq!(desk_ok.profile, InstanceProfile::Desktop);
+    assert_eq!(desk_ok.version.as_deref(), Some("2.0.0"));
+    assert_eq!(desk_ok.image_digest.as_deref(), Some("sha256:222222"));
+    assert_eq!(desk_ok.image_created_at, None);
+
+    // When node goes stale, desktop_status.computer_use_ready degrades to false.
+    let snap_stale = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(60),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("stale snapshot");
+    let desk_stale = snap_stale
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-desk")
+        .expect("desk present");
+    assert!(
+        desk_stale
+            .desktop_status
+            .as_ref()
+            .is_some_and(|d| d.available && !d.computer_use_ready)
     );
 }

@@ -9,11 +9,13 @@ use backplane_control::db::Store;
 use backplane_control::{AppState, build_router};
 use backplane_domain::{
     AgentHeartbeat, ApiErrorBody, ArchiveArtifactResult, CreateInstanceRequest,
-    CreateInstanceResponse, FleetSnapshot, HealthStatus, HeartbeatAck, InstanceAction,
-    InstanceActionJobPayload, InstanceActionRequest, InstanceActionResponse, InstanceId,
-    InstanceState, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary, NodeFacts,
-    NodeStatus, OkResponse, OsFamily, PlatformCapabilities, RemoveInstanceRequest,
-    RemoveInstanceResponse, RemoveMode, ReportedInstance, RuntimeKind, SupportTier,
+    CreateInstanceResponse, DesktopStatus, FleetSnapshot, HealthStatus, HeartbeatAck,
+    InstanceAction, InstanceActionJobPayload, InstanceActionRequest, InstanceActionResponse,
+    InstanceId, InstanceProfile, InstanceState, JobKind, JobResultRequest, JobResultStatus,
+    JobStatus, JobSummary, NodeFacts, NodeStatus, OkResponse, OsFamily, PlatformCapabilities,
+    RemoveInstanceRequest, RemoveInstanceResponse, RemoveMode, ReportedInstance, RuntimeKind,
+    SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
+    UpdateInstanceResourcesResponse, UpdateInstanceResponse,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -90,6 +92,11 @@ fn sample_heartbeat(node_id: Uuid, node_name: &str) -> AgentHeartbeat {
             health: HealthStatus::Healthy,
             ports: Vec::new(),
             url: Some("https://one.example.com".to_owned()),
+            version: None,
+            image_digest: None,
+            image_created_at: None,
+            profile: None,
+            desktop_status: None,
         }],
     }
 }
@@ -203,6 +210,8 @@ async fn fleet_and_openapi_require_basic_auth() {
     assert!(paths.contains_key("/api/v1/instances"));
     assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
     assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
+    assert!(paths.contains_key("/api/v1/instances/{id}/update"));
+    assert!(paths.contains_key("/api/v1/instances/{id}/resources"));
     assert!(paths.contains_key("/api/v1/jobs/{id}"));
     assert!(paths.contains_key("/api/v1/jobs/{id}/artifact"));
     assert!(paths.contains_key("/api/v1/agents/heartbeat"));
@@ -318,10 +327,13 @@ async fn lifecycle_create_heartbeat_claim_result_and_actions_flow() {
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port: 19140,
+        profile: InstanceProfile::Headless,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.5),
         shm_bytes: Some(64 * 1024 * 1024),
+        pids_limit: Some(256),
+        disk_bytes: None,
         env: BTreeMap::from([("HERMES_ENV".to_owned(), "test".to_owned())]),
     };
     let create_bytes = serde_json::to_vec(&create_req).expect("encode create req");
@@ -857,10 +869,13 @@ async fn remove_export_archive_and_artifact_download_flow() {
                         node_id,
                         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
                         host_port: 19240,
+                        profile: InstanceProfile::Headless,
                         data_dir: None,
                         memory_bytes: None,
                         cpus: None,
                         shm_bytes: None,
+                        pids_limit: None,
+                        disk_bytes: None,
                         env: BTreeMap::new(),
                     })
                     .expect("encode create"),
@@ -920,6 +935,11 @@ async fn remove_export_archive_and_artifact_download_flow() {
         health: HealthStatus::Healthy,
         ports: Vec::new(),
         url: Some("https://zip.example.com".to_owned()),
+        version: None,
+        image_digest: None,
+        image_created_at: None,
+        profile: None,
+        desktop_status: None,
     });
 
     // Wrong job kind on /artifact returns 400 Bad Request.
@@ -1204,5 +1224,341 @@ async fn remove_export_archive_and_artifact_download_flow() {
             .iter()
             .all(|i| i.name != "hermes-zip"),
         "archived instance must be hidden from fleet"
+    );
+}
+
+#[tokio::test]
+async fn phase3_profile_metadata_update_and_resources_endpoints() {
+    let (_dir, _state, app) = test_app().await;
+    let node_id = Uuid::new_v4();
+    let admin_auth = basic_header("admin-user", "admin-pass-123");
+    let mut hb = sample_heartbeat(node_id, "node-p3-api");
+
+    // 1. Seed node via heartbeat.
+    let init_hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("seed heartbeat");
+    assert_eq!(init_hb.status(), StatusCode::ACCEPTED);
+
+    // 2. Create desktop-profile managed instance.
+    let created_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/instances")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&CreateInstanceRequest {
+                        name: "hermes-desktop-1".to_owned(),
+                        node_id,
+                        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+                        host_port: 19310,
+                        profile: InstanceProfile::Desktop,
+                        data_dir: None,
+                        memory_bytes: None,
+                        cpus: None,
+                        shm_bytes: None,
+                        pids_limit: Some(600),
+                        disk_bytes: Some(30 * 1024 * 1024 * 1024),
+                        env: BTreeMap::new(),
+                    })
+                    .expect("encode create"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("create desktop instance");
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created: CreateInstanceResponse =
+        serde_json::from_slice(&body_bytes(created_resp).await).expect("parse create");
+    assert_eq!(created.instance.profile, InstanceProfile::Desktop);
+
+    // Claim and complete create job.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim create");
+    let done_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/agents/jobs/{}/result", created.job.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::json!({"container_id": "cid-desk-1"})),
+                        error: None,
+                    })
+                    .expect("encode result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete create");
+    assert_eq!(done_create.status(), StatusCode::OK);
+
+    // Report runtime metadata in heartbeat.
+    hb.instances.push(ReportedInstance {
+        name: "hermes-desktop-1".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+        state: InstanceState::Running,
+        status_text: Some("Up 2m".to_owned()),
+        health: HealthStatus::Healthy,
+        ports: Vec::new(),
+        url: None,
+        version: Some("1.4.2".to_owned()),
+        image_digest: Some("sha256:abc123".to_owned()),
+        image_created_at: Some("2026-12-25T00:00:00Z".to_owned()),
+        profile: Some(InstanceProfile::Desktop),
+        desktop_status: Some(DesktopStatus {
+            available: true,
+            computer_use_ready: false,
+            display: Some(":99".to_owned()),
+            detail: Some("desktop profile configured".to_owned()),
+        }),
+    });
+    let meta_hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("metadata heartbeat");
+    assert_eq!(meta_hb.status(), StatusCode::ACCEPTED);
+
+    // 3. PATCH /api/v1/instances/{id}/resources validates and updates spec revision.
+    let bad_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/api/v1/instances/{}/resources",
+                    created.instance.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateInstanceResourcesRequest::default())
+                        .expect("encode empty patch"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("empty patch");
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+    let ok_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/api/v1/instances/{}/resources",
+                    created.instance.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateInstanceResourcesRequest {
+                        memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                        cpus: Some(4.0),
+                        shm_bytes: Some(1024 * 1024 * 1024),
+                        pids_limit: Some(1024),
+                        disk_bytes: None,
+                    })
+                    .expect("encode valid patch"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("valid patch");
+    assert_eq!(ok_patch.status(), StatusCode::OK);
+    let patch_body: UpdateInstanceResourcesResponse =
+        serde_json::from_slice(&body_bytes(ok_patch).await).expect("parse patch resp");
+    assert_eq!(patch_body.instance.revision, 2);
+    assert!(patch_body.applies_on_next_recreate);
+    assert_eq!(patch_body.resources.pids_limit, Some(1024));
+    assert_eq!(
+        patch_body.resources.memory_bytes,
+        Some(8 * 1024 * 1024 * 1024)
+    );
+
+    // 4. POST /api/v1/instances/{id}/update rejects bad image, rejects unmanaged, enqueues managed.
+    let bad_img = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/instances/{}/update", created.instance.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateInstanceRequest {
+                        image: "   ".to_owned(),
+                    })
+                    .expect("encode bad update"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("bad image update");
+    assert_eq!(bad_img.status(), StatusCode::BAD_REQUEST);
+
+    let unm_id = InstanceId::deterministic(node_id, "hermes-one");
+    let unm_upd = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/instances/{unm_id}/update"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateInstanceRequest {
+                        image: "ghcr.io/hermes/hermes-desktop:v2".to_owned(),
+                    })
+                    .expect("encode unm update"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("unmanaged update");
+    assert_eq!(unm_upd.status(), StatusCode::CONFLICT);
+
+    let upd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/instances/{}/update", created.instance.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .header("Idempotency-Key", "upd-api-1")
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateInstanceRequest {
+                        image: "ghcr.io/hermes/hermes-desktop:v2".to_owned(),
+                    })
+                    .expect("encode update"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("enqueue update");
+    assert_eq!(upd_resp.status(), StatusCode::ACCEPTED);
+    let upd_body: UpdateInstanceResponse =
+        serde_json::from_slice(&body_bytes(upd_resp).await).expect("parse update resp");
+    assert_eq!(upd_body.job.kind, JobKind::UpdateInstance);
+
+    // Claim update job and assert patched resources are carried in payload.
+    let claim_upd = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim update");
+    let upd_ack: HeartbeatAck =
+        serde_json::from_slice(&body_bytes(claim_upd).await).expect("parse update ack");
+    assert_eq!(upd_ack.jobs.len(), 1);
+    assert_eq!(upd_ack.jobs[0].kind, JobKind::UpdateInstance);
+    let upd_payload: UpdateInstanceJobPayload =
+        serde_json::from_str(&upd_ack.jobs[0].payload_json).expect("decode update payload");
+    assert_eq!(upd_payload.new_spec.pids_limit, Some(1024));
+    assert_eq!(upd_payload.new_spec.profile, InstanceProfile::Desktop);
+    assert_eq!(upd_payload.target_revision, 3);
+
+    // Complete update job successfully -> fleet exposes updated image, revision 3, refreshed metadata.
+    let done_upd = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/agents/jobs/{}/result", upd_body.job.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::json!({
+                            "action": "update",
+                            "image": "ghcr.io/hermes/hermes-desktop:v2",
+                            "version": "2.0.1",
+                            "image_digest": "sha256:def456"
+                        })),
+                        error: None,
+                    })
+                    .expect("encode update result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete update");
+    assert_eq!(done_upd.status(), StatusCode::OK);
+
+    let fleet_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("get fleet");
+    let fleet: FleetSnapshot =
+        serde_json::from_slice(&body_bytes(fleet_resp).await).expect("parse fleet");
+    let desk = fleet
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-desktop-1")
+        .expect("desktop instance in fleet");
+    assert_eq!(desk.image, "ghcr.io/hermes/hermes-desktop:v2");
+    assert_eq!(desk.revision, 3);
+    assert_eq!(desk.profile, InstanceProfile::Desktop);
+    assert_eq!(desk.version.as_deref(), Some("2.0.1"));
+    assert_eq!(desk.image_digest.as_deref(), Some("sha256:def456"));
+    assert!(
+        desk.desktop_status
+            .as_ref()
+            .is_some_and(|d| d.available && !d.computer_use_ready)
     );
 }

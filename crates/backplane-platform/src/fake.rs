@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use backplane_domain::{
-    HERMES_GATEWAY_PORT, OsFamily, PlatformCapabilities, PortMapping, RuntimeKind, SupportTier,
+    HERMES_GATEWAY_PORT, LABEL_VERSION, OsFamily, PlatformCapabilities, PortMapping, RuntimeKind,
+    SupportTier,
 };
 
 use crate::error::PlatformError;
@@ -50,6 +51,15 @@ pub enum FakeRuntimeCall {
         /// Force-remove flag.
         force: bool,
     },
+    /// Container rename request.
+    Rename {
+        /// Container name or identifier passed to [`ContainerRuntime::rename_container`].
+        target: String,
+        /// Expected `backplane.instance-id` label value.
+        expected_instance_id: String,
+        /// New container name.
+        new_name: String,
+    },
 }
 
 #[derive(Debug)]
@@ -57,8 +67,11 @@ struct FakeRuntimeState {
     version: RuntimeVersion,
     containers: Vec<RuntimeContainer>,
     failure_message: Option<String>,
+    create_failure_message: Option<String>,
     start_failure_message: Option<String>,
+    start_failure_for_image: Option<(String, String)>,
     post_start_state: Option<String>,
+    post_start_state_for_image: Option<(String, String)>,
     post_start_restart_count: Option<u32>,
     calls: Vec<FakeRuntimeCall>,
 }
@@ -82,8 +95,11 @@ impl FakeRuntime {
                 version,
                 containers,
                 failure_message: None,
+                create_failure_message: None,
                 start_failure_message: None,
+                start_failure_for_image: None,
                 post_start_state: None,
+                post_start_state_for_image: None,
                 post_start_restart_count: None,
                 calls: Vec::new(),
             })),
@@ -104,6 +120,14 @@ impl FakeRuntime {
         }
     }
 
+    /// Forces subsequent `create_container` calls to fail with an API error without breaking
+    /// `rename_container` or `start_container` (useful for testing update rollback).
+    pub fn set_create_failure(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.create_failure_message = message;
+        }
+    }
+
     /// Forces subsequent `start_container` calls to return an API error without breaking
     /// `create_container` or `remove_container` (useful for testing rollback).
     pub fn set_start_failure(&self, message: Option<String>) {
@@ -112,11 +136,25 @@ impl FakeRuntime {
         }
     }
 
+    /// Forces `start_container` to fail only for containers whose `image` equals `image`.
+    pub fn set_start_failure_for_image(&self, rule: Option<(String, String)>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.start_failure_for_image = rule;
+        }
+    }
+
     /// Overrides the container state assigned by `start_container` and `restart_container`
     /// (for example `Some("exited".to_owned())` to simulate an immediate container crash).
     pub fn set_post_start_state(&self, state: Option<String>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.post_start_state = state;
+        }
+    }
+
+    /// Overrides the post-start state only for containers whose `image` equals `image`.
+    pub fn set_post_start_state_for_image(&self, rule: Option<(String, String)>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.post_start_state_for_image = rule;
         }
     }
 
@@ -206,6 +244,12 @@ impl ContainerRuntime for FakeRuntime {
                 message: message.clone(),
             });
         }
+        if let Some(message) = &guard.create_failure_message {
+            return Err(PlatformError::RuntimeApiError {
+                status: 500,
+                message: message.clone(),
+            });
+        }
         if guard
             .containers
             .iter()
@@ -218,6 +262,12 @@ impl ContainerRuntime for FakeRuntime {
         }
 
         let container_id = format!("fake-{}", spec.name);
+        let version = spec
+            .labels
+            .get(LABEL_VERSION)
+            .or_else(|| spec.labels.get("hermes.version"))
+            .or_else(|| spec.labels.get("org.opencontainers.image.version"))
+            .cloned();
         guard.containers.push(RuntimeContainer {
             id: container_id.clone(),
             name: spec.name.clone(),
@@ -233,6 +283,9 @@ impl ContainerRuntime for FakeRuntime {
             }],
             labels: spec.labels.clone(),
             restart_count: None,
+            version,
+            image_digest: None,
+            image_created_at: None,
         });
         guard
             .calls
@@ -269,9 +322,30 @@ impl ContainerRuntime for FakeRuntime {
                 message: message.clone(),
             });
         }
-        let next_state = guard
-            .post_start_state
-            .clone()
+        let image_start_failure = guard
+            .start_failure_for_image
+            .as_ref()
+            .filter(|(fail_image, _)| guard.containers[idx].image == *fail_image)
+            .map(|(_, message)| message.clone());
+        if let Some(message) = image_start_failure {
+            return Err(PlatformError::RuntimeApiError {
+                status: 500,
+                message,
+            });
+        }
+        let image_override_state =
+            guard
+                .post_start_state_for_image
+                .as_ref()
+                .and_then(|(img, st)| {
+                    if guard.containers[idx].image == *img {
+                        Some(st.clone())
+                    } else {
+                        None
+                    }
+                });
+        let next_state = image_override_state
+            .or_else(|| guard.post_start_state.clone())
             .unwrap_or_else(|| "running".to_owned());
         let next_restarts = guard.post_start_restart_count;
         guard.containers[idx].state = next_state;
@@ -380,6 +454,62 @@ impl ContainerRuntime for FakeRuntime {
             target: name_or_id.to_owned(),
             expected_instance_id: expected_instance_id.to_owned(),
             force,
+        });
+        Ok(())
+    }
+
+    async fn rename_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        new_name: &str,
+    ) -> Result<(), PlatformError> {
+        let trimmed_new = new_name.trim();
+        if trimmed_new.is_empty()
+            || trimmed_new.contains('/')
+            || trimmed_new.contains('?')
+            || trimmed_new.contains('#')
+            || trimmed_new.contains("..")
+            || trimmed_new.chars().any(char::is_whitespace)
+        {
+            return Err(PlatformError::InvalidSpec {
+                reason: format!("invalid rename target '{new_name}'"),
+            });
+        }
+
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        let normalized = name_or_id.trim().trim_start_matches('/');
+        let idx = guard
+            .containers
+            .iter()
+            .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+            .ok_or_else(|| PlatformError::NotFound {
+                resource: name_or_id.to_owned(),
+            })?;
+        verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+        if guard
+            .containers
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != idx && c.name.trim_start_matches('/') == trimmed_new)
+        {
+            return Err(PlatformError::RuntimeApiError {
+                status: 409,
+                message: format!("container name '{trimmed_new}' is already in use"),
+            });
+        }
+        guard.containers[idx].name = trimmed_new.to_owned();
+        guard.calls.push(FakeRuntimeCall::Rename {
+            target: name_or_id.to_owned(),
+            expected_instance_id: expected_instance_id.to_owned(),
+            new_name: trimmed_new.to_owned(),
         });
         Ok(())
     }
@@ -588,6 +718,9 @@ mod tests {
             ports: Vec::new(),
             labels: BTreeMap::new(),
             restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
         };
 
         let platform = FakePlatform::with_containers(vec![container.clone()]);
@@ -627,6 +760,9 @@ mod tests {
             ports: Vec::new(),
             labels: BTreeMap::new(),
             restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
         };
 
         let platform = FakePlatform::with_containers(vec![unmanaged]);
@@ -656,6 +792,7 @@ mod tests {
             memory_bytes: Some(1024 * 1024 * 1024),
             cpus: Some(1.0),
             shm_bytes: None,
+            pids_limit: Some(256),
         };
 
         let cid = rt
@@ -704,6 +841,20 @@ mod tests {
             "running"
         );
 
+        rt.rename_container("hermes-managed", expected_id, "hermes-managed-backup")
+            .await
+            .expect("rename managed");
+        assert_eq!(
+            rt.inspect_container("hermes-managed-backup")
+                .await
+                .expect("inspect renamed")
+                .id,
+            "fake-hermes-managed"
+        );
+        rt.rename_container("hermes-managed-backup", expected_id, "hermes-managed")
+            .await
+            .expect("rename managed back");
+
         rt.remove_container("hermes-managed", expected_id, true)
             .await
             .expect("remove managed");
@@ -711,6 +862,6 @@ mod tests {
             rt.inspect_container("hermes-managed").await,
             Err(PlatformError::NotFound { .. })
         ));
-        assert_eq!(rt.calls().len(), 5);
+        assert_eq!(rt.calls().len(), 7);
     }
 }

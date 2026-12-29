@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use backplane_domain::{
     AgentJob, CreateInstanceJobPayload, HERMES_GATEWAY_CMD, InstanceActionJobPayload, InstanceId,
-    JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
-    LABEL_MANAGED_TRUE, LABEL_NODE_ID, RemoveMode, validate_host_port, validate_instance_name,
+    InstanceSpec, JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
+    LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, RemoveMode, UpdateInstanceJobPayload,
+    validate_host_port, validate_instance_name,
 };
 use backplane_platform::{
     ContainerRuntime, CreateContainerSpec, PlatformError, remove_dir_all_under_root,
@@ -321,6 +322,7 @@ pub async fn execute_job_with_readiness(
         JobKind::DeleteInstance => execute_delete_instance(runtime, config, job).await,
         JobKind::ArchiveInstance => execute_archive_instance(runtime, config, job).await,
         JobKind::ExportInstance => execute_export_instance(runtime, config, job).await,
+        JobKind::UpdateInstance => execute_update_instance(runtime, config, job, readiness).await,
     };
 
     match outcome {
@@ -500,6 +502,335 @@ async fn rollback_created_container(
     }
 }
 
+fn build_managed_create_spec(
+    spec: &InstanceSpec,
+    expected_instance_id: &InstanceId,
+    node_id: backplane_domain::NodeId,
+    data_dir: PathBuf,
+) -> CreateContainerSpec {
+    let labels = BTreeMap::from([
+        (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+        (
+            LABEL_INSTANCE_ID.to_owned(),
+            expected_instance_id.as_str().to_owned(),
+        ),
+        (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+        (LABEL_PROFILE.to_owned(), spec.profile.as_str().to_owned()),
+    ]);
+
+    CreateContainerSpec {
+        name: spec.name.clone(),
+        image: spec.image.clone(),
+        command: hermes_gateway_command(),
+        labels,
+        env: spec.env.clone(),
+        host_port: spec.host_port,
+        data_dir,
+        memory_bytes: spec.memory_bytes,
+        cpus: spec.cpus,
+        shm_bytes: spec.shm_bytes,
+        pids_limit: spec.pids_limit,
+    }
+}
+
+struct UpdateRollbackContext<'a> {
+    container_name: &'a str,
+    backup_name: &'a str,
+    expected_instance_id: &'a str,
+    remove_new: bool,
+    restore_running: bool,
+}
+
+async fn rollback_updated_container(
+    runtime: &dyn ContainerRuntime,
+    ctx: UpdateRollbackContext<'_>,
+    cause: String,
+) -> String {
+    tracing::warn!(
+        container = %ctx.container_name,
+        backup = %ctx.backup_name,
+        instance_id = %ctx.expected_instance_id,
+        error = %cause,
+        "rolling back failed container update to previous backup container"
+    );
+
+    let mut notes = Vec::new();
+
+    if ctx.remove_new {
+        match runtime
+            .remove_container(ctx.container_name, ctx.expected_instance_id, true)
+            .await
+        {
+            Ok(()) | Err(PlatformError::NotFound { .. }) => {}
+            Err(err) => notes.push(format!("failed removing new container: {err}")),
+        }
+    }
+
+    match runtime
+        .rename_container(
+            ctx.backup_name,
+            ctx.expected_instance_id,
+            ctx.container_name,
+        )
+        .await
+    {
+        Ok(()) if ctx.restore_running => {
+            if let Err(err) = runtime
+                .start_container(ctx.container_name, ctx.expected_instance_id)
+                .await
+            {
+                notes.push(format!(
+                    "failed restarting restored backup container: {err}"
+                ));
+            }
+        }
+        Ok(()) => {}
+        Err(err) => notes.push(format!(
+            "failed renaming backup '{}' back to '{}': {err}",
+            ctx.backup_name, ctx.container_name
+        )),
+    }
+
+    if notes.is_empty() {
+        format!(
+            "{cause}; rolled back container '{}' from backup '{}'",
+            ctx.container_name, ctx.backup_name
+        )
+    } else {
+        format!("{cause}; rollback encountered errors: {}", notes.join("; "))
+    }
+}
+
+fn short_backup_suffix(job_id: &str) -> String {
+    let cleaned: String = job_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .take(8)
+        .collect();
+    if cleaned.is_empty() {
+        "prev".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+async fn execute_update_instance(
+    runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
+    job: &AgentJob,
+    readiness: ReadinessOptions,
+) -> Result<serde_json::Value, String> {
+    let payload: UpdateInstanceJobPayload = serde_json::from_str(&job.payload_json)
+        .map_err(|err| format!("invalid update_instance job payload: {err}"))?;
+
+    payload
+        .old_spec
+        .validate()
+        .map_err(|err| format!("update_instance old_spec validation failed: {err}"))?;
+    payload
+        .new_spec
+        .validate()
+        .map_err(|err| format!("update_instance new_spec validation failed: {err}"))?;
+
+    if payload.new_spec.node_id != config.node_id || payload.old_spec.node_id != config.node_id {
+        return Err(format!(
+            "update_instance spec node_id {} does not match agent node_id {}",
+            payload.new_spec.node_id, config.node_id
+        ));
+    }
+    if payload.old_spec.name != payload.new_spec.name {
+        return Err(format!(
+            "update_instance cannot rename instance from '{}' to '{}'",
+            payload.old_spec.name, payload.new_spec.name
+        ));
+    }
+
+    let expected_instance_id = InstanceId::deterministic(config.node_id, &payload.new_spec.name);
+    if payload.instance_id != expected_instance_id {
+        return Err(format!(
+            "update_instance payload instance_id '{}' does not match expected '{}'",
+            payload.instance_id, expected_instance_id
+        ));
+    }
+    if job
+        .instance_id
+        .as_deref()
+        .is_some_and(|jid| jid != expected_instance_id.as_str())
+    {
+        return Err(format!(
+            "job instance_id {:?} disagrees with payload instance_id '{}'",
+            job.instance_id, expected_instance_id
+        ));
+    }
+
+    let data_dir = resolve_instance_data_dir(
+        &config.data_root,
+        &payload.new_spec.name,
+        payload.new_spec.data_dir.as_deref(),
+    )?;
+
+    let existing = runtime
+        .inspect_container(&payload.new_spec.name)
+        .await
+        .map_err(|err| {
+            format!(
+                "cannot update instance '{}': failed inspecting existing container: {err}",
+                payload.new_spec.name
+            )
+        })?;
+    verify_managed_labels(&existing, expected_instance_id.as_str()).map_err(|err| {
+        format!(
+            "refusing to update unmanaged container '{}': {err}",
+            payload.new_spec.name
+        )
+    })?;
+
+    let was_running = existing.state.eq_ignore_ascii_case("running");
+    let backup_name = format!(
+        "{}-update-backup-{}",
+        payload.new_spec.name,
+        short_backup_suffix(&job.id)
+    );
+
+    runtime
+        .stop_container(&existing.name, expected_instance_id.as_str())
+        .await
+        .map_err(|err| {
+            format!(
+                "failed to stop existing container '{}' before update: {err}",
+                existing.name
+            )
+        })?;
+
+    if let Err(err) = runtime
+        .rename_container(&existing.id, expected_instance_id.as_str(), &backup_name)
+        .await
+    {
+        if was_running {
+            let _ = runtime
+                .start_container(&existing.name, expected_instance_id.as_str())
+                .await;
+        }
+        return Err(format!(
+            "failed to rename container '{}' to backup '{}' before update: {err}",
+            existing.name, backup_name
+        ));
+    }
+
+    let create_spec = build_managed_create_spec(
+        &payload.new_spec,
+        &expected_instance_id,
+        config.node_id,
+        data_dir.clone(),
+    );
+
+    let container_id = match runtime.create_container(&create_spec).await {
+        Ok(id) => id,
+        Err(err) => {
+            let msg = rollback_updated_container(
+                runtime,
+                UpdateRollbackContext {
+                    container_name: &payload.new_spec.name,
+                    backup_name: &backup_name,
+                    expected_instance_id: expected_instance_id.as_str(),
+                    remove_new: false,
+                    restore_running: was_running,
+                },
+                format!(
+                    "failed to create updated container '{}' with image '{}': {err}",
+                    payload.new_spec.name, payload.new_spec.image
+                ),
+            )
+            .await;
+            return Err(msg);
+        }
+    };
+
+    if let Err(err) = runtime
+        .start_container(&create_spec.name, expected_instance_id.as_str())
+        .await
+    {
+        let msg = rollback_updated_container(
+            runtime,
+            UpdateRollbackContext {
+                container_name: &create_spec.name,
+                backup_name: &backup_name,
+                expected_instance_id: expected_instance_id.as_str(),
+                remove_new: true,
+                restore_running: was_running,
+            },
+            format!(
+                "failed to start updated container '{}': {err}",
+                create_spec.name
+            ),
+        )
+        .await;
+        return Err(msg);
+    }
+
+    if let Err(err) = wait_for_instance_ready(
+        runtime,
+        &create_spec.name,
+        Some(payload.new_spec.host_port),
+        readiness,
+    )
+    .await
+    {
+        let msg = rollback_updated_container(
+            runtime,
+            UpdateRollbackContext {
+                container_name: &create_spec.name,
+                backup_name: &backup_name,
+                expected_instance_id: expected_instance_id.as_str(),
+                remove_new: true,
+                restore_running: was_running,
+            },
+            format!("updated container readiness check failed: {err}"),
+        )
+        .await;
+        return Err(msg);
+    }
+
+    let backup_removed = match runtime
+        .remove_container(&backup_name, expected_instance_id.as_str(), true)
+        .await
+    {
+        Ok(()) | Err(PlatformError::NotFound { .. }) => true,
+        Err(err) => {
+            tracing::warn!(
+                backup = %backup_name,
+                error = %err,
+                "updated container is ready, but removing backup container failed"
+            );
+            false
+        }
+    };
+
+    let inspected_new = runtime.inspect_container(&create_spec.name).await.ok();
+    let version = inspected_new.as_ref().and_then(|c| c.version.clone());
+    let image_digest = inspected_new.as_ref().and_then(|c| c.image_digest.clone());
+    let image_created_at = inspected_new
+        .as_ref()
+        .and_then(|c| c.image_created_at.clone());
+
+    Ok(serde_json::json!({
+        "action": "update",
+        "container_id": container_id,
+        "name": create_spec.name,
+        "previous_image": payload.old_spec.image,
+        "image": payload.new_spec.image,
+        "profile": payload.new_spec.profile.as_str(),
+        "target_revision": payload.target_revision,
+        "ready": true,
+        "backup_removed": backup_removed,
+        "data_dir": data_dir.display().to_string(),
+        "version": version,
+        "image_digest": image_digest,
+        "image_created_at": image_created_at,
+    }))
+}
+
 async fn execute_create_instance(
     runtime: &dyn ContainerRuntime,
     config: &AgentConfig,
@@ -576,27 +907,12 @@ async fn execute_create_instance(
         Err(err) => return Err(err.to_string()),
     }
 
-    let labels = BTreeMap::from([
-        (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
-        (
-            LABEL_INSTANCE_ID.to_owned(),
-            expected_instance_id.as_str().to_owned(),
-        ),
-        (LABEL_NODE_ID.to_owned(), config.node_id.to_string()),
-    ]);
-
-    let create_spec = CreateContainerSpec {
-        name: payload.spec.name.clone(),
-        image: payload.spec.image,
-        command: hermes_gateway_command(),
-        labels,
-        env: payload.spec.env,
-        host_port: payload.spec.host_port,
-        data_dir: data_dir.clone(),
-        memory_bytes: payload.spec.memory_bytes,
-        cpus: payload.spec.cpus,
-        shm_bytes: payload.spec.shm_bytes,
-    };
+    let create_spec = build_managed_create_spec(
+        &payload.spec,
+        &expected_instance_id,
+        config.node_id,
+        data_dir.clone(),
+    );
 
     let container_id = runtime
         .create_container(&create_spec)
@@ -888,7 +1204,7 @@ async fn execute_export_instance(
 
 #[cfg(test)]
 mod tests {
-    use backplane_domain::{InstanceSpec, NodeId};
+    use backplane_domain::{InstanceProfile, InstanceSpec, NodeId};
     use backplane_platform::{FakePlatform, FakeRuntimeCall, RuntimeContainer};
     use uuid::Uuid;
 
@@ -1003,6 +1319,9 @@ mod tests {
                 (LABEL_NODE_ID.to_owned(), node_id.to_string()),
             ]),
             restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
         }]);
         let rt = platform.fake_runtime();
 
@@ -1052,10 +1371,13 @@ mod tests {
             node_id,
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
             host_port: 19250,
+            profile: InstanceProfile::Headless,
             data_dir: None,
             memory_bytes: None,
             cpus: None,
             shm_bytes: None,
+            pids_limit: None,
+            disk_bytes: None,
             env: BTreeMap::new(),
         };
         let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
@@ -1115,10 +1437,13 @@ mod tests {
             node_id,
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
             host_port: 19251,
+            profile: InstanceProfile::Headless,
             data_dir: None,
             memory_bytes: None,
             cpus: None,
             shm_bytes: None,
+            pids_limit: None,
+            disk_bytes: None,
             env: BTreeMap::new(),
         };
         let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
@@ -1181,6 +1506,9 @@ mod tests {
                 (LABEL_NODE_ID.to_owned(), node_id.to_string()),
             ]),
             restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
         };
 
         let platform = FakePlatform::with_containers(vec![managed_container]);
@@ -1335,6 +1663,9 @@ mod tests {
             ports: Vec::new(),
             labels: BTreeMap::new(),
             restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
         }]);
         let rt = platform.fake_runtime();
 
@@ -1377,5 +1708,168 @@ mod tests {
             "data dir must remain intact"
         );
         assert!(!archive_root.exists(), "no archive should be created");
+    }
+
+    #[tokio::test]
+    async fn update_instance_rolls_back_on_create_start_and_readiness_failure() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let data_root = temp.path().join("instances");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-upd");
+        let cfg = test_config(node_id, data_root);
+
+        let old_spec = InstanceSpec {
+            name: "hermes-upd".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+            host_port: 19260,
+            profile: InstanceProfile::Desktop,
+            data_dir: None,
+            memory_bytes: Some(4 * 1024 * 1024 * 1024),
+            cpus: Some(2.0),
+            shm_bytes: Some(512 * 1024 * 1024),
+            pids_limit: Some(512),
+            disk_bytes: None,
+            env: BTreeMap::new(),
+        };
+        let mut new_spec = old_spec.clone();
+        new_spec.image = "ghcr.io/hermes/hermes-desktop:v2".to_owned();
+
+        let job = AgentJob {
+            id: "job-upd-rollback-1".to_owned(),
+            kind: JobKind::UpdateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&UpdateInstanceJobPayload {
+                instance_id: instance_id.clone(),
+                old_spec,
+                new_spec,
+                target_revision: 2,
+            })
+            .expect("serialize update payload"),
+        };
+
+        // Case 1: create_container fails -> backup renamed back & restarted.
+        let base_container = RuntimeContainer {
+            id: "cid-v1".to_owned(),
+            name: "hermes-upd".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+            state: "running".to_owned(),
+            status_text: Some("Up 10m".to_owned()),
+            health: None,
+            ports: Vec::new(),
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                (
+                    LABEL_INSTANCE_ID.to_owned(),
+                    instance_id.as_str().to_owned(),
+                ),
+                (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+                (LABEL_PROFILE.to_owned(), "desktop".to_owned()),
+            ]),
+            restart_count: None,
+            version: Some("1.0.0".to_owned()),
+            image_digest: None,
+            image_created_at: None,
+        };
+
+        let platform_create_fail = FakePlatform::with_containers(vec![base_container.clone()]);
+        let rt1 = platform_create_fail.fake_runtime();
+        rt1.set_create_failure(Some("image pull failed".to_owned()));
+
+        let res1 = execute_job_with_readiness(rt1.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(res1.status, JobResultStatus::Failed);
+        assert!(res1.error.as_deref().unwrap_or("").contains("rolled back"));
+        let restored1 = rt1
+            .inspect_container("hermes-upd")
+            .await
+            .expect("old container restored");
+        assert_eq!(restored1.image, "ghcr.io/hermes/hermes-desktop:v1");
+        assert_eq!(restored1.state, "running");
+
+        // Case 2: new image exits immediately on start -> new removed, backup renamed back & restarted.
+        let platform_ready_fail = FakePlatform::with_containers(vec![base_container]);
+        let rt2 = platform_ready_fail.fake_runtime();
+        rt2.set_post_start_state_for_image(Some((
+            "ghcr.io/hermes/hermes-desktop:v2".to_owned(),
+            "exited".to_owned(),
+        )));
+
+        let res2 = execute_job_with_readiness(rt2.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(res2.status, JobResultStatus::Failed);
+        let err2 = res2.error.as_deref().unwrap_or("");
+        assert!(err2.contains("not running"), "unexpected err: {err2}");
+        assert!(err2.contains("rolled back"), "unexpected err: {err2}");
+        let restored2 = rt2
+            .inspect_container("hermes-upd")
+            .await
+            .expect("old container restored after readiness failure");
+        assert_eq!(restored2.image, "ghcr.io/hermes/hermes-desktop:v1");
+        assert_eq!(restored2.state, "running");
+        assert_eq!(
+            rt2.list_containers().await.expect("list").len(),
+            1,
+            "no leftover backup or broken new container"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_instance_rejects_unmanaged_container() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-dai");
+        let cfg = test_config(node_id, temp.path().join("instances"));
+
+        let platform = FakePlatform::with_containers(vec![RuntimeContainer {
+            id: "cid-unm".to_owned(),
+            name: "hermes-dai".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+            state: "running".to_owned(),
+            status_text: Some("Up 1h".to_owned()),
+            health: None,
+            ports: Vec::new(),
+            labels: BTreeMap::new(),
+            restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
+        }]);
+        let rt = platform.fake_runtime();
+
+        let old_spec = InstanceSpec {
+            name: "hermes-dai".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+            host_port: 19261,
+            profile: InstanceProfile::Headless,
+            data_dir: None,
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+            pids_limit: None,
+            disk_bytes: None,
+            env: BTreeMap::new(),
+        };
+        let mut new_spec = old_spec.clone();
+        new_spec.image = "ghcr.io/hermes/hermes-desktop:v2".to_owned();
+
+        let job = AgentJob {
+            id: "job-upd-unm".to_owned(),
+            kind: JobKind::UpdateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&UpdateInstanceJobPayload {
+                instance_id,
+                old_spec,
+                new_spec,
+                target_revision: 2,
+            })
+            .expect("serialize update payload"),
+        };
+
+        let res = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(res.status, JobResultStatus::Failed);
+        assert!(res.error.as_deref().unwrap_or("").contains("not managed"));
+        assert!(rt.calls().is_empty());
     }
 }

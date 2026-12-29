@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
+	import CircleArrowUpIcon from '@lucide/svelte/icons/circle-arrow-up';
 	import LockIcon from '@lucide/svelte/icons/lock';
 	import PlayIcon from '@lucide/svelte/icons/play';
 	import RotateCwIcon from '@lucide/svelte/icons/rotate-cw';
+	import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal';
 	import SquareIcon from '@lucide/svelte/icons/square';
 	import TrashIcon from '@lucide/svelte/icons/trash';
 	import { toast } from 'svelte-sonner';
@@ -14,15 +16,19 @@
 	} from '$lib/api/generated/@tanstack/svelte-query.gen';
 	import type {
 		InstanceAction,
+		InstanceResources,
 		InstanceSummary,
-		JobSummary
+		JobSummary,
+		UpdateInstanceResourcesResponse
 	} from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Button from '$lib/components/app/button.svelte';
 	import Panel from '$lib/components/app/panel.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
+	import EditResourcesDialog from '$lib/components/patterns/edit-resources-dialog.svelte';
 	import RemoveInstanceDialog from '$lib/components/patterns/remove-instance-dialog.svelte';
+	import UpdateInstanceDialog from '$lib/components/patterns/update-instance-dialog.svelte';
 	import {
 		formatDesiredState,
 		formatInstanceAction,
@@ -34,17 +40,23 @@
 		instance,
 		hostNodeOffline = false,
 		busy = false,
-		onJobEnqueued
+		savedResources = null,
+		onJobEnqueued,
+		onResourcesUpdated
 	}: {
 		instance: InstanceSummary;
 		hostNodeOffline?: boolean;
 		busy?: boolean;
+		savedResources?: InstanceResources | null;
 		onJobEnqueued?: (job: JobSummary) => void;
+		onResourcesUpdated?: (response: UpdateInstanceResourcesResponse) => void;
 	} = $props();
 
 	const queryClient = useQueryClient();
 
 	let removeDialogOpen = $state(false);
+	let updateDialogOpen = $state(false);
+	let resourcesDialogOpen = $state(false);
 	let pendingAction = $state<InstanceAction | null>(null);
 	let rawActionError = $state<unknown>(null);
 	const actionError = $derived(rawActionError !== null ? formatApiError(rawActionError) : null);
@@ -170,6 +182,28 @@
 				</Button>
 
 				<Button
+					variant="outline"
+					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					disabled={isBusy}
+					onclick={() => (updateDialogOpen = true)}
+				>
+					<CircleArrowUpIcon class="size-3" />
+					<span>{t('actions.updateHermes')}</span>
+				</Button>
+
+				<Button
+					variant="outline"
+					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					disabled={isBusy}
+					onclick={() => (resourcesDialogOpen = true)}
+				>
+					<SlidersHorizontalIcon class="size-3" />
+					<span>{t('actions.editResources')}</span>
+				</Button>
+
+				<Button
 					variant="destructive"
 					size="sm"
 					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
@@ -220,6 +254,25 @@
 		onSubmitted={(job) => {
 			rawActionError = null;
 			onJobEnqueued?.(job);
+		}}
+	/>
+
+	<UpdateInstanceDialog
+		bind:open={updateDialogOpen}
+		{instance}
+		onSubmitted={(job) => {
+			rawActionError = null;
+			onJobEnqueued?.(job);
+		}}
+	/>
+
+	<EditResourcesDialog
+		bind:open={resourcesDialogOpen}
+		{instance}
+		{savedResources}
+		onUpdated={(response) => {
+			rawActionError = null;
+			onResourcesUpdated?.(response);
 		}}
 	/>
 {:else}
