@@ -30,6 +30,13 @@ pub const LABEL_URL: &str = "backplane.url";
 /// Internal Hermes gateway TCP port exposed inside each instance container.
 pub const HERMES_GATEWAY_PORT: u16 = 9120;
 
+/// Explicit container command for Backplane-managed Hermes gateway instances.
+///
+/// Hermes images default to the interactive `hermes` CLI when no `Cmd` is passed, which exits
+/// immediately in non-TTY containers. The agent passes this command explicitly in
+/// `CreateContainerSpec` so the headless gateway starts on [`HERMES_GATEWAY_PORT`].
+pub const HERMES_GATEWAY_CMD: &[&str] = &["gateway", "run"];
+
 /// Minimum allowed host port for managed Hermes instances (non-privileged TCP ports).
 pub const MIN_HOST_PORT: u16 = 1024;
 
@@ -570,6 +577,10 @@ pub struct InstanceActionJobPayload {
     pub instance_id: InstanceId,
     /// Container name on the hosting node.
     pub name: String,
+    /// Host TCP port bound on `127.0.0.1` from the stored [`InstanceSpec`], used for post-start
+    /// readiness probing. Optional for backwards-compatible deserialization of legacy job payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
 }
 
 /// Terminal execution status reported by a node agent in [`JobResultRequest`].
@@ -754,5 +765,26 @@ mod tests {
             serde_json::from_str(r#"{"ok":true}"#).expect("deserialize legacy ok ack");
         assert!(ack.ok);
         assert!(ack.jobs.is_empty());
+    }
+
+    #[test]
+    fn action_job_payload_deserializes_with_and_without_host_port() {
+        let legacy: InstanceActionJobPayload = serde_json::from_str(
+            r#"{"instance_id":"11111111-2222-3333-4444-555555555555:hermes-a","name":"hermes-a"}"#,
+        )
+        .expect("deserialize legacy action payload");
+        assert_eq!(legacy.name, "hermes-a");
+        assert_eq!(legacy.host_port, None);
+
+        let with_port = InstanceActionJobPayload {
+            instance_id: InstanceId::new("11111111-2222-3333-4444-555555555555:hermes-a"),
+            name: "hermes-a".to_owned(),
+            host_port: Some(19125),
+        };
+        let encoded = serde_json::to_string(&with_port).expect("serialize action payload");
+        let decoded: InstanceActionJobPayload =
+            serde_json::from_str(&encoded).expect("deserialize action payload with host_port");
+        assert_eq!(decoded, with_port);
+        assert_eq!(HERMES_GATEWAY_CMD, &["gateway", "run"]);
     }
 }

@@ -57,6 +57,9 @@ struct FakeRuntimeState {
     version: RuntimeVersion,
     containers: Vec<RuntimeContainer>,
     failure_message: Option<String>,
+    start_failure_message: Option<String>,
+    post_start_state: Option<String>,
+    post_start_restart_count: Option<u32>,
     calls: Vec<FakeRuntimeCall>,
 }
 
@@ -79,6 +82,9 @@ impl FakeRuntime {
                 version,
                 containers,
                 failure_message: None,
+                start_failure_message: None,
+                post_start_state: None,
+                post_start_restart_count: None,
                 calls: Vec::new(),
             })),
         }
@@ -95,6 +101,29 @@ impl FakeRuntime {
     pub fn set_failure(&self, message: Option<String>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.failure_message = message;
+        }
+    }
+
+    /// Forces subsequent `start_container` calls to return an API error without breaking
+    /// `create_container` or `remove_container` (useful for testing rollback).
+    pub fn set_start_failure(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.start_failure_message = message;
+        }
+    }
+
+    /// Overrides the container state assigned by `start_container` and `restart_container`
+    /// (for example `Some("exited".to_owned())` to simulate an immediate container crash).
+    pub fn set_post_start_state(&self, state: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.post_start_state = state;
+        }
+    }
+
+    /// Overrides the `restart_count` assigned by `start_container` and `restart_container`.
+    pub fn set_post_start_restart_count(&self, restart_count: Option<u32>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.post_start_restart_count = restart_count;
         }
     }
 
@@ -203,6 +232,7 @@ impl ContainerRuntime for FakeRuntime {
                 protocol: "tcp".to_owned(),
             }],
             labels: spec.labels.clone(),
+            restart_count: None,
         });
         guard
             .calls
@@ -233,8 +263,20 @@ impl ContainerRuntime for FakeRuntime {
                 resource: name_or_id.to_owned(),
             })?;
         verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
-        guard.containers[idx].state = "running".to_owned();
+        if let Some(message) = &guard.start_failure_message {
+            return Err(PlatformError::RuntimeApiError {
+                status: 500,
+                message: message.clone(),
+            });
+        }
+        let next_state = guard
+            .post_start_state
+            .clone()
+            .unwrap_or_else(|| "running".to_owned());
+        let next_restarts = guard.post_start_restart_count;
+        guard.containers[idx].state = next_state;
         guard.containers[idx].status_text = Some("Up 1s".to_owned());
+        guard.containers[idx].restart_count = next_restarts;
         guard.calls.push(FakeRuntimeCall::Start {
             target: name_or_id.to_owned(),
             expected_instance_id: expected_instance_id.to_owned(),
@@ -295,8 +337,14 @@ impl ContainerRuntime for FakeRuntime {
                 resource: name_or_id.to_owned(),
             })?;
         verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
-        guard.containers[idx].state = "running".to_owned();
+        let next_state = guard
+            .post_start_state
+            .clone()
+            .unwrap_or_else(|| "running".to_owned());
+        let next_restarts = guard.post_start_restart_count;
+        guard.containers[idx].state = next_state;
         guard.containers[idx].status_text = Some("Up 1s (restarted)".to_owned());
+        guard.containers[idx].restart_count = next_restarts;
         guard.calls.push(FakeRuntimeCall::Restart {
             target: name_or_id.to_owned(),
             expected_instance_id: expected_instance_id.to_owned(),
@@ -539,6 +587,7 @@ mod tests {
             health: Some(HealthStatus::Healthy),
             ports: Vec::new(),
             labels: BTreeMap::new(),
+            restart_count: None,
         };
 
         let platform = FakePlatform::with_containers(vec![container.clone()]);
@@ -577,6 +626,7 @@ mod tests {
             health: Some(HealthStatus::Healthy),
             ports: Vec::new(),
             labels: BTreeMap::new(),
+            restart_count: None,
         };
 
         let platform = FakePlatform::with_containers(vec![unmanaged]);
@@ -594,6 +644,7 @@ mod tests {
         let spec = CreateContainerSpec {
             name: "hermes-managed".to_owned(),
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            command: vec!["gateway".to_owned(), "run".to_owned()],
             labels: BTreeMap::from([
                 (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
                 (LABEL_INSTANCE_ID.to_owned(), expected_id.to_owned()),

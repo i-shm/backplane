@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use backplane_control::db::{DEFAULT_STALE_AFTER_SECS, Store};
 use backplane_control::error::StoreError;
 use backplane_domain::{
-    AgentHeartbeat, CreateInstanceRequest, HealthStatus, InstanceAction, InstanceId, InstanceState,
-    JobKind, JobResultRequest, JobResultStatus, JobStatus, NodeFacts, NodeStatus, OsFamily,
-    PlatformCapabilities, PortMapping, ReportedInstance, RuntimeKind, SupportTier,
+    AgentHeartbeat, CreateInstanceRequest, HealthStatus, InstanceAction, InstanceActionJobPayload,
+    InstanceId, InstanceState, JobKind, JobResultRequest, JobResultStatus, JobStatus, NodeFacts,
+    NodeStatus, OsFamily, PlatformCapabilities, PortMapping, ReportedInstance, RuntimeKind,
+    SupportTier,
 };
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
@@ -703,4 +704,84 @@ async fn claim_complete_actions_and_heartbeat_reconciliation_for_managed_instanc
         .expect("recreate deleted name");
     assert_eq!(recreated.instance.revision, 1);
     assert!(recreated.instance.managed);
+}
+
+#[tokio::test]
+async fn action_job_payload_includes_host_port_from_stored_spec() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    store
+        .upsert_heartbeat(&sample_heartbeat(node_id, "node-ports", Vec::new()), t0)
+        .await
+        .expect("seed node");
+
+    let created = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-probed", 19222),
+            "k-create-probed",
+            t0 + Duration::seconds(1),
+        )
+        .await
+        .expect("enqueue create");
+
+    let claimed_create = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(2))
+        .await
+        .expect("claim create")
+        .expect("create job");
+    store
+        .complete_job(
+            &claimed_create.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(3),
+        )
+        .await
+        .expect("complete create");
+
+    for (idx, action) in [InstanceAction::Start, InstanceAction::Restart]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = i64::try_from(idx).unwrap_or(0) * 3;
+        let _ = store
+            .enqueue_instance_action(
+                created.instance.id.as_str(),
+                action,
+                &format!("k-action-{}", action.as_str()),
+                t0 + Duration::seconds(4 + offset),
+            )
+            .await
+            .expect("enqueue action");
+        let claimed = store
+            .claim_next_job_for_node(node_id, t0 + Duration::seconds(5 + offset))
+            .await
+            .expect("claim action")
+            .expect("action job");
+        let payload: InstanceActionJobPayload =
+            serde_json::from_str(&claimed.payload_json).expect("decode action payload");
+        assert_eq!(payload.instance_id, created.instance.id);
+        assert_eq!(payload.name, "hermes-probed");
+        assert_eq!(payload.host_port, Some(19222));
+
+        store
+            .complete_job(
+                &claimed.id,
+                &JobResultRequest {
+                    node_id,
+                    status: JobResultStatus::Succeeded,
+                    result: None,
+                    error: None,
+                },
+                t0 + Duration::seconds(6 + offset),
+            )
+            .await
+            .expect("complete action");
+    }
 }

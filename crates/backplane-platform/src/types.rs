@@ -128,19 +128,23 @@ pub struct RuntimeContainer {
     /// Container labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Number of runtime-triggered restarts reported on container inspect, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
 }
 
-/// Typed specification for creating a Backplane-managed Hermes gateway container.
+/// Typed specification for creating a Backplane-managed container.
 ///
-/// Backplane currently provisions Hermes gateway containers only, so runtime adapters explicitly
-/// pass [`crate::podman::HERMES_GATEWAY_CMD`] (`["gateway", "run"]`) as part of the creation
-/// contract rather than accepting arbitrary user-supplied commands or relying on image defaults.
+/// Callers must supply an explicit non-empty [`Self::command`] vector so container runtimes
+/// serialize `"Cmd"` explicitly instead of relying on image defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateContainerSpec {
     /// Container name (`[a-z0-9][a-z0-9-]{0,30}`).
     pub name: String,
     /// Container image reference.
     pub image: String,
+    /// Explicit container command arguments serialized into Podman's `"Cmd"` field.
+    pub command: Vec<String>,
     /// Container labels (must include `backplane.managed=true`, `backplane.instance-id`, and `backplane.node-id`).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
@@ -196,10 +200,32 @@ pub fn verify_managed_labels(
     Ok(())
 }
 
+/// Validates that a container command slice is non-empty and contains only valid arguments.
+///
+/// # Errors
+/// Returns [`PlatformError::InvalidSpec`] when `command` is empty or contains a blank or
+/// NUL-containing argument.
+pub(crate) fn validate_container_command(command: &[String]) -> Result<(), PlatformError> {
+    if command.is_empty() {
+        return Err(PlatformError::InvalidSpec {
+            reason: "command must not be empty".to_owned(),
+        });
+    }
+    if command
+        .iter()
+        .any(|arg| arg.trim().is_empty() || arg.contains('\0'))
+    {
+        return Err(PlatformError::InvalidSpec {
+            reason: "command arguments must be non-empty and contain no NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Validates a [`CreateContainerSpec`] before sending it to a container runtime.
 ///
 /// # Errors
-/// Returns [`PlatformError::InvalidSpec`] when required labels, ports, limits, or paths are invalid.
+/// Returns [`PlatformError::InvalidSpec`] when required command, labels, ports, limits, or paths are invalid.
 pub fn validate_create_container_spec(spec: &CreateContainerSpec) -> Result<(), PlatformError> {
     validate_instance_name(&spec.name).map_err(|err| PlatformError::InvalidSpec {
         reason: err.to_string(),
@@ -210,6 +236,8 @@ pub fn validate_create_container_spec(spec: &CreateContainerSpec) -> Result<(), 
             reason: "image must be non-empty and contain no whitespace".to_owned(),
         });
     }
+
+    validate_container_command(&spec.command)?;
 
     validate_host_port(spec.host_port).map_err(|err| PlatformError::InvalidSpec {
         reason: err.to_string(),
@@ -578,5 +606,46 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize RuntimeEndpoint");
             assert_eq!(decoded, endpoint);
         }
+    }
+
+    #[test]
+    fn validate_create_container_spec_rejects_empty_or_blank_command() {
+        let base_labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+            (LABEL_INSTANCE_ID.to_owned(), "node-1:hermes-a".to_owned()),
+            (LABEL_NODE_ID.to_owned(), "node-1".to_owned()),
+        ]);
+
+        let mut spec = CreateContainerSpec {
+            name: "hermes-a".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            command: vec!["gateway".to_owned(), "run".to_owned()],
+            labels: base_labels,
+            env: BTreeMap::new(),
+            host_port: 19125,
+            data_dir: PathBuf::from("/var/lib/backplane/instances/hermes-a"),
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+        };
+        assert!(validate_create_container_spec(&spec).is_ok());
+
+        spec.command = Vec::new();
+        assert!(matches!(
+            validate_create_container_spec(&spec),
+            Err(PlatformError::InvalidSpec { .. })
+        ));
+
+        spec.command = vec!["gateway".to_owned(), "   ".to_owned()];
+        assert!(matches!(
+            validate_create_container_spec(&spec),
+            Err(PlatformError::InvalidSpec { .. })
+        ));
+
+        spec.command = vec!["gateway\0run".to_owned()];
+        assert!(matches!(
+            validate_create_container_spec(&spec),
+            Err(PlatformError::InvalidSpec { .. })
+        ));
     }
 }

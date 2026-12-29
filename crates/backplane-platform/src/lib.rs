@@ -23,7 +23,7 @@ pub use fake::{
 pub use freebsd::FreebsdPlatform;
 pub use linux::LinuxPlatform;
 pub use macos::MacosPlatform;
-pub use podman::{HERMES_GATEWAY_CMD, PodmanRuntime};
+pub use podman::PodmanRuntime;
 pub use types::{
     CreateContainerSpec, HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities,
     RuntimeContainer, RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
@@ -85,11 +85,10 @@ pub trait ContainerRuntime: fmt::Debug + Send + Sync {
     /// Returns [`PlatformError`] if the container is missing or the runtime fails.
     async fn inspect_container(&self, id: &str) -> Result<RuntimeContainer, PlatformError>;
 
-    /// Creates a new Backplane-managed Hermes gateway container and returns its runtime container identifier.
+    /// Creates a new Backplane-managed container and returns its runtime container identifier.
     ///
-    /// Backplane currently creates Hermes gateway containers only; runtime adapters explicitly pass
-    /// [`HERMES_GATEWAY_CMD`] (`["gateway", "run"]`) as the container command rather than accepting
-    /// arbitrary user-supplied commands or relying on image defaults. Implementations must also
+    /// Implementations must validate that `spec.command` is non-empty and serialize it explicitly
+    /// as the container command rather than relying on image defaults. Implementations must also
     /// require `backplane.managed=true`, `backplane.instance-id`, and `backplane.node-id` in
     /// `spec.labels`.
     ///

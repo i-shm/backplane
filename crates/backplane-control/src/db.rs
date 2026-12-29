@@ -530,7 +530,7 @@ impl Store {
 
         let inst_row = sqlx::query(
             r#"
-            SELECT id, node_id, name, managed, desired_state
+            SELECT id, node_id, name, managed, desired_state, spec_json, ports_json
             FROM instances
             WHERE id = ?1
             "#,
@@ -558,6 +558,9 @@ impl Store {
         let node_id_raw: String = inst_row.try_get("node_id")?;
         let node_id = parse_uuid(&node_id_raw, "instance.node_id")?;
         let name: String = inst_row.try_get("name")?;
+        let spec_raw: Option<String> = inst_row.try_get("spec_json")?;
+        let ports_raw: String = inst_row.try_get("ports_json")?;
+        let host_port = resolve_instance_host_port(spec_raw.as_deref(), &ports_raw)?;
 
         // Check idempotency key first so replays return the original job even if it is still active.
         if let Some(existing_row) = sqlx::query(
@@ -611,6 +614,7 @@ impl Store {
         let payload = InstanceActionJobPayload {
             instance_id: InstanceId::new(instance_id),
             name,
+            host_port,
         };
         let payload_json = serde_json::to_string(&payload)?;
 
@@ -1316,6 +1320,29 @@ fn decode_job_summary(row: &SqliteRow) -> Result<JobSummary, StoreError> {
         started_at,
         finished_at,
     })
+}
+
+fn resolve_instance_host_port(
+    spec_raw: Option<&str>,
+    ports_raw: &str,
+) -> Result<Option<u16>, StoreError> {
+    if let Some(raw) = spec_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let spec: InstanceSpec = serde_json::from_str(raw)?;
+        return Ok(Some(spec.host_port));
+    }
+
+    if !ports_raw.trim().is_empty() {
+        let ports: Vec<PortMapping> = serde_json::from_str(ports_raw)?;
+        if let Some(port) = ports
+            .iter()
+            .find(|p| p.container_port == HERMES_GATEWAY_PORT)
+            .and_then(|p| p.host_port)
+        {
+            return Ok(Some(port));
+        }
+    }
+
+    Ok(None)
 }
 
 fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, StoreError> {

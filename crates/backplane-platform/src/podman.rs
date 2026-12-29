@@ -11,7 +11,7 @@ use crate::ContainerRuntime;
 use crate::error::PlatformError;
 use crate::types::{
     CreateContainerSpec, RuntimeCapabilities, RuntimeContainer, RuntimeEndpoint, RuntimeVersion,
-    validate_create_container_spec, verify_managed_labels,
+    validate_container_command, validate_create_container_spec, verify_managed_labels,
 };
 
 const PODMAN_VERSION_PATH: &str = "/v4.0.0/libpod/version";
@@ -20,13 +20,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ERROR_BODY_LEN: usize = 256;
 const MAX_CPUS: f64 = 1024.0;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
-
-/// Explicit container command for Backplane-managed Hermes gateway containers.
-///
-/// Hermes images default to the interactive `hermes` CLI when no `Cmd` is passed, which exits
-/// immediately in non-TTY containers. Passing `["gateway", "run"]` explicitly avoids relying on
-/// image defaults and starts the headless gateway on [`HERMES_GATEWAY_PORT`].
-pub const HERMES_GATEWAY_CMD: &[&str] = &["gateway", "run"];
 
 /// Podman container runtime client communicating over a [`RuntimeEndpoint`].
 #[derive(Debug, Clone)]
@@ -382,7 +375,7 @@ struct CompatCreateContainerRequest {
     #[serde(rename = "Image")]
     image: String,
     #[serde(rename = "Cmd")]
-    cmd: &'static [&'static str],
+    cmd: Vec<String>,
     #[serde(rename = "Env")]
     env: Vec<String>,
     #[serde(rename = "ExposedPorts")]
@@ -428,11 +421,13 @@ fn cpus_to_nano_cpus(cpus: Option<f64>) -> Result<Option<u64>, PlatformError> {
 
 /// Builds the Docker-compatible `/v4.0.0/containers/create` JSON body from [`CreateContainerSpec`].
 ///
-/// Explicitly serializes `"Cmd"` as [`HERMES_GATEWAY_CMD`] (`["gateway", "run"]`) because
-/// Backplane creates Hermes gateway containers and must not rely on image defaults.
+/// Explicitly validates and serializes [`CreateContainerSpec::command`] into `"Cmd"` so the
+/// transport never falls back to image defaults or hardcodes an application command.
 pub(crate) fn build_create_container_body(
     spec: &CreateContainerSpec,
 ) -> Result<Vec<u8>, PlatformError> {
+    validate_container_command(&spec.command)?;
+
     let port_key = format!("{HERMES_GATEWAY_PORT}/tcp");
     let env = spec
         .env
@@ -452,7 +447,7 @@ pub(crate) fn build_create_container_body(
 
     let body = CompatCreateContainerRequest {
         image: spec.image.clone(),
-        cmd: HERMES_GATEWAY_CMD,
+        cmd: spec.command.clone(),
         env,
         exposed_ports,
         labels: spec.labels.clone(),
@@ -591,6 +586,8 @@ struct RawInspectState {
     status: Option<String>,
     #[serde(rename = "Health", alias = "health", default)]
     health: Option<RawInspectHealth>,
+    #[serde(rename = "RestartCount", alias = "restart_count", default)]
+    restart_count: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -609,6 +606,8 @@ struct RawPodmanInspect {
     name: Option<String>,
     #[serde(rename = "ImageName", alias = "image_name", default)]
     image_name: Option<String>,
+    #[serde(rename = "RestartCount", alias = "restart_count", default)]
+    restart_count: Option<u32>,
     #[serde(rename = "State", alias = "state", default)]
     state: Option<RawInspectState>,
     #[serde(rename = "Config", alias = "config", default)]
@@ -676,6 +675,7 @@ pub(crate) fn parse_containers_response(
                 health,
                 ports,
                 labels: raw.labels.unwrap_or_default(),
+                restart_count: None,
             }
         })
         .collect();
@@ -695,12 +695,13 @@ pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, Pl
         .map(|n| n.trim().trim_start_matches('/').to_owned())
         .unwrap_or_else(|| raw.id.clone());
 
-    let (state_str, health_str) = match raw.state {
+    let (state_str, health_str, state_restart_count) = match raw.state {
         Some(state) => (
             state.status.unwrap_or_else(|| "unknown".to_owned()),
             state.health.and_then(|h| h.status),
+            state.restart_count,
         ),
-        None => ("unknown".to_owned(), None),
+        None => ("unknown".to_owned(), None, None),
     };
 
     let (config_image, labels) = match raw.config {
@@ -710,6 +711,7 @@ pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, Pl
 
     let image = raw.image_name.or(config_image).unwrap_or_default();
     let health = parse_health(health_str.as_deref(), None);
+    let restart_count = raw.restart_count.or(state_restart_count);
 
     Ok(RuntimeContainer {
         id: raw.id,
@@ -720,6 +722,7 @@ pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, Pl
         health,
         ports: Vec::new(),
         labels,
+        restart_count,
     })
 }
 
@@ -758,6 +761,7 @@ mod tests {
         CreateContainerSpec {
             name: "hermes-pilot".to_owned(),
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            command: vec!["gateway".to_owned(), "run".to_owned()],
             labels: BTreeMap::from([
                 (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
                 (
@@ -811,10 +815,11 @@ mod tests {
     }
 
     #[test]
-    fn create_payload_always_explicitly_sets_hermes_gateway_cmd() {
-        let minimal_spec = CreateContainerSpec {
+    fn create_payload_serializes_spec_command_and_rejects_empty_command() {
+        let mut minimal_spec = CreateContainerSpec {
             name: "hermes-minimal".to_owned(),
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            command: vec!["custom-bin".to_owned(), "--serve".to_owned()],
             labels: BTreeMap::from([
                 (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
                 (
@@ -840,8 +845,8 @@ mod tests {
             .as_object()
             .expect("create payload must serialize as a JSON object");
 
-        // Regression guard: Hermes images default to interactive `hermes` when Cmd is omitted,
-        // which exits immediately in non-TTY containers. Cmd must be explicit and exact.
+        // Regression guard: Cmd must serialize explicitly from CreateContainerSpec.command
+        // without hardcoding an application command inside the Podman transport.
         let cmd = obj
             .get("Cmd")
             .expect("create payload must explicitly include the \"Cmd\" key");
@@ -851,13 +856,36 @@ mod tests {
             .iter()
             .map(|value| value.as_str().expect("each \"Cmd\" entry must be a string"))
             .collect();
-        let expected: &[&str] = &["gateway", "run"];
-        assert_eq!(
-            args.as_slice(),
-            expected,
-            "Backplane-managed Hermes containers must run `gateway run`, got {args:?}"
-        );
-        assert_eq!(HERMES_GATEWAY_CMD, expected);
+        assert_eq!(args.as_slice(), &["custom-bin", "--serve"]);
+
+        minimal_spec.command = Vec::new();
+        let empty_err =
+            build_create_container_body(&minimal_spec).expect_err("empty command must be rejected");
+        assert!(matches!(empty_err, PlatformError::InvalidSpec { .. }));
+    }
+
+    #[test]
+    fn parses_inspect_restart_count() {
+        let with_top_level = br#"{
+            "Id": "cid-1",
+            "Name": "/hermes-a",
+            "ImageName": "ghcr.io/hermes/hermes-desktop:latest",
+            "RestartCount": 2,
+            "State": {"Status": "running"},
+            "Config": {"Labels": {}}
+        }"#;
+        let parsed = parse_inspect_response(with_top_level).expect("parse inspect");
+        assert_eq!(parsed.restart_count, Some(2));
+        assert_eq!(parsed.state, "running");
+
+        let without_restarts = br#"{
+            "Id": "cid-2",
+            "Name": "/hermes-b",
+            "State": {"Status": "running"},
+            "Config": {"Labels": {}}
+        }"#;
+        let parsed_none = parse_inspect_response(without_restarts).expect("parse inspect");
+        assert_eq!(parsed_none.restart_count, None);
     }
 
     #[test]
