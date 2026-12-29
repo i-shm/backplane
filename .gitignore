@@ -1,0 +1,30 @@
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Node / SvelteKit
+node_modules/
+.pnpm-store/
+web/.svelte-kit/
+web/build/*
+!web/build/.gitkeep
+web/build-embed/
+
+# Local env and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Generated/local runtime
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+coverage/
+test-results/
+playwright-report/
