@@ -22,11 +22,11 @@
 
 ## Installed component inventory (62 / 62)
 
-| # | Component | Installed path | App / Pattern wrapper | Primary product surface (Phase 1) | Catalog anchor | Status |
+| # | Component | Installed path | App / Pattern wrapper | Primary product surface (Phase 1–2) | Catalog anchor | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `accordion` | `web/src/lib/components/ui/accordion` | — | Catalog (Phase 2+ settings/docs) | `/system/components#component-accordion` | `catalog-rendered` |
 | 2 | `alert` | `web/src/lib/components/ui/alert` | `app/alert.svelte` | `/`, `/instances/[id]` (API errors, stale node warning, platform limitations) | `/system/components#component-alert` | `active-product` |
-| 3 | `alert-dialog` | `web/src/lib/components/ui/alert-dialog` | — | Catalog (Phase 2 destructive confirmations) | `/system/components#component-alert-dialog` | `catalog-rendered` |
+| 3 | `alert-dialog` | `web/src/lib/components/ui/alert-dialog` | `patterns/delete-instance-dialog.svelte` | `/`, `/instances/[id]` (managed instance delete confirmation) | `/system/components#component-alert-dialog` | `active-product` |
 | 4 | `aspect-ratio` | `web/src/lib/components/ui/aspect-ratio` | — | Catalog | `/system/components#component-aspect-ratio` | `catalog-rendered` |
 | 5 | `attachment` | `web/src/lib/components/ui/attachment` | — | Catalog (Phase 2+ bundles/artifacts) | `/system/components#component-attachment` | `catalog-rendered` |
 | 6 | `avatar` | `web/src/lib/components/ui/avatar` | — | Catalog (Phase 3 user/org identity) | `/system/components#component-avatar` | `catalog-rendered` |
@@ -44,18 +44,18 @@
 | 18 | `collapsible` | `web/src/lib/components/ui/collapsible` | — | Catalog | `/system/components#component-collapsible` | `catalog-rendered` |
 | 19 | `command` | `web/src/lib/components/ui/command` | — | Catalog (Phase 2+ global command palette & comboboxes) | `/system/components#component-command` | `catalog-rendered` |
 | 20 | `context-menu` | `web/src/lib/components/ui/context-menu` | — | Catalog | `/system/components#component-context-menu` | `catalog-rendered` |
-| 21 | `dialog` | `web/src/lib/components/ui/dialog` | — | Catalog (Phase 2 create/edit modals) | `/system/components#component-dialog` | `catalog-rendered` |
+| 21 | `dialog` | `web/src/lib/components/ui/dialog` | `patterns/create-instance-dialog.svelte` | `/` (create managed instance modal) | `/system/components#component-dialog` | `active-product` |
 | 22 | `drawer` | `web/src/lib/components/ui/drawer` | — | Catalog (mobile overlays) | `/system/components#component-drawer` | `catalog-rendered` |
-| 23 | `dropdown-menu` | `web/src/lib/components/ui/dropdown-menu` | — | Catalog (Phase 2 row/account actions) | `/system/components#component-dropdown-menu` | `catalog-rendered` |
-| 24 | `empty` | `web/src/lib/components/ui/empty` | `app/empty-state.svelte` | `/`, `/instances/[id]` (empty nodes/instances, not-found instance, no ports) | `/system/components#component-empty` | `active-product` |
-| 25 | `field` | `web/src/lib/components/ui/field` | — | Catalog (Phase 2 Superforms/Formsnap forms) | `/system/components#component-field` | `catalog-rendered` |
+| 23 | `dropdown-menu` | `web/src/lib/components/ui/dropdown-menu` | `patterns/instances-table.svelte` | `/` (managed instance row quick actions) | `/system/components#component-dropdown-menu` | `active-product` |
+| 24 | `empty` | `web/src/lib/components/ui/empty` | `app/empty-state.svelte` | `/`, `/instances/[id]` (empty nodes/instances, not-found/deleted instance, no ports) | `/system/components#component-empty` | `active-product` |
+| 25 | `field` | `web/src/lib/components/ui/field` | `patterns/create-instance-dialog.svelte` | `/` (Superforms + Formsnap create-instance fields & errors) | `/system/components#component-field` | `active-product` |
 | 26 | `hover-card` | `web/src/lib/components/ui/hover-card` | — | Catalog | `/system/components#component-hover-card` | `catalog-rendered` |
 | 27 | `input` | `web/src/lib/components/ui/input` | `app/input.svelte` | `/` (node & instance search filters) | `/system/components#component-input` | `active-product` |
 | 28 | `input-group` | `web/src/lib/components/ui/input-group` | — | Catalog | `/system/components#component-input-group` | `catalog-rendered` |
 | 29 | `input-otp` | `web/src/lib/components/ui/input-otp` | — | Catalog (Phase 3 verification/enrollment codes) | `/system/components#component-input-otp` | `catalog-rendered` |
 | 30 | `item` | `web/src/lib/components/ui/item` | — | Catalog | `/system/components#component-item` | `catalog-rendered` |
 | 31 | `kbd` | `web/src/lib/components/ui/kbd` | — | Catalog | `/system/components#component-kbd` | `catalog-rendered` |
-| 32 | `label` | `web/src/lib/components/ui/label` | — | Catalog (Phase 2 forms) | `/system/components#component-label` | `catalog-rendered` |
+| 32 | `label` | `web/src/lib/components/ui/label` | Indirect via `Field.Label` in `patterns/create-instance-dialog.svelte` | `/` (create managed instance form labels) | `/system/components#component-label` | `active-product` |
 | 33 | `marker` | `web/src/lib/components/ui/marker` | — | Catalog (Phase 2+ timeline/audit dividers) | `/system/components#component-marker` | `catalog-rendered` |
 | 34 | `menubar` | `web/src/lib/components/ui/menubar` | — | Catalog | `/system/components#component-menubar` | `catalog-rendered` |
 | 35 | `message` | `web/src/lib/components/ui/message` | — | Catalog | `/system/components#component-message` | `catalog-rendered` |
@@ -64,13 +64,13 @@
 | 38 | `navigation-menu` | `web/src/lib/components/ui/navigation-menu` | — | Catalog | `/system/components#component-navigation-menu` | `catalog-rendered` |
 | 39 | `pagination` | `web/src/lib/components/ui/pagination` | — | Catalog (Phase 2+ paginated tables/audit) | `/system/components#component-pagination` | `catalog-rendered` |
 | 40 | `popover` | `web/src/lib/components/ui/popover` | — | Catalog (Phase 2+ searchable comboboxes) | `/system/components#component-popover` | `catalog-rendered` |
-| 41 | `progress` | `web/src/lib/components/ui/progress` | — | Catalog (Phase 2+ job/provisioning progress) | `/system/components#component-progress` | `catalog-rendered` |
+| 41 | `progress` | `web/src/lib/components/ui/progress` | `patterns/job-status-panel.svelte` | `/`, `/instances/[id]` (active lifecycle job progress indicator) | `/system/components#component-progress` | `active-product` |
 | 42 | `questionnaire` | `web/src/lib/components/ui/questionnaire` | — | Catalog (Phase 3 onboarding wizards) | `/system/components#component-questionnaire` | `catalog-rendered` |
 | 43 | `radio-group` | `web/src/lib/components/ui/radio-group` | — | Catalog (Phase 2+ policy/mode selectors) | `/system/components#component-radio-group` | `catalog-rendered` |
 | 44 | `range-calendar` | `web/src/lib/components/ui/range-calendar` | — | Catalog (Phase 3 audit/usage date ranges) | `/system/components#component-range-calendar` | `catalog-rendered` |
 | 45 | `resizable` | `web/src/lib/components/ui/resizable` | — | Catalog (Phase 2+ split log/detail panes) | `/system/components#component-resizable` | `catalog-rendered` |
 | 46 | `scroll-area` | `web/src/lib/components/ui/scroll-area` | — | Catalog (Phase 2+ log viewports) | `/system/components#component-scroll-area` | `catalog-rendered` |
-| 47 | `select` | `web/src/lib/components/ui/select` | `app/select-filter.svelte` | `/` (node status filter, instance state filter) | `/system/components#component-select` | `active-product` |
+| 47 | `select` | `web/src/lib/components/ui/select` | `app/select-filter.svelte`, `patterns/create-instance-dialog.svelte` | `/` (node status filter, instance state filter, create-instance target node selector) | `/system/components#component-select` | `active-product` |
 | 48 | `separator` | `web/src/lib/components/ui/separator` | `app/separator.svelte`, `patterns/app-shell.svelte` | Global shell header | `/system/components#component-separator` | `active-product` |
 | 49 | `sheet` | `web/src/lib/components/ui/sheet` | Indirect via `Sidebar` on mobile | Mobile sidebar drawer (`patterns/app-shell.svelte`) | `/system/components#component-sheet` | `active-product` |
 | 50 | `sidebar` | `web/src/lib/components/ui/sidebar` | `patterns/app-shell.svelte` | Global navigation rail across all routes | `/system/components#component-sidebar` | `active-product` |
@@ -78,10 +78,10 @@
 | 52 | `slider` | `web/src/lib/components/ui/slider` | — | Catalog (Phase 2+ CPU/memory limit controls) | `/system/components#component-slider` | `catalog-rendered` |
 | 53 | `sonner` | `web/src/lib/components/ui/sonner` | `app/toaster.svelte` | Global `+layout.svelte` toast host | `/system/components#component-sonner` | `active-product` |
 | 54 | `spinner` | `web/src/lib/components/ui/spinner` | `app/spinner.svelte` | `/`, `/instances/[id]` refresh indicator | `/system/components#component-spinner` | `active-product` |
-| 55 | `switch` | `web/src/lib/components/ui/switch` | — | Catalog (Phase 2+ feature/policy toggles) | `/system/components#component-switch` | `catalog-rendered` |
+| 55 | `switch` | `web/src/lib/components/ui/switch` | `patterns/create-instance-dialog.svelte` | `/` (optional resource limits & environment toggle) | `/system/components#component-switch` | `active-product` |
 | 56 | `table` | `web/src/lib/components/ui/table` | `app/data-table.svelte` | `/` (Nodes table, Instances table), `/instances/[id]` (Ports table) | `/system/components#component-table` | `active-product` |
 | 57 | `tabs` | `web/src/lib/components/ui/tabs` | `app/tabs/*` | `/instances/[id]` (Overview / Host & Platform / Network & Ports) | `/system/components#component-tabs` | `active-product` |
-| 58 | `textarea` | `web/src/lib/components/ui/textarea` | — | Catalog (Phase 2+ config/notes forms) | `/system/components#component-textarea` | `catalog-rendered` |
+| 58 | `textarea` | `web/src/lib/components/ui/textarea` | `app/textarea.svelte`, `patterns/create-instance-dialog.svelte` | `/` (create-instance environment variables `KEY=VALUE` input) | `/system/components#component-textarea` | `active-product` |
 | 59 | `toggle` | `web/src/lib/components/ui/toggle` | — | Catalog | `/system/components#component-toggle` | `catalog-rendered` |
 | 60 | `toggle-group` | `web/src/lib/components/ui/toggle-group` | — | Catalog | `/system/components#component-toggle-group` | `catalog-rendered` |
 | 61 | `tooltip` | `web/src/lib/components/ui/tooltip` | Indirect via `Sidebar.Provider` / `Sidebar.MenuButton` | Collapsed sidebar icon tooltips (`patterns/app-shell.svelte`) | `/system/components#component-tooltip` | `active-product` |

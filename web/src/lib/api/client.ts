@@ -1,5 +1,5 @@
 import { client } from '$lib/api/generated/client.gen';
-import type { ApiErrorBody } from '$lib/api/generated/types.gen';
+import type { ApiErrorBody, JobStatus } from '$lib/api/generated/types.gen';
 
 let configured = false;
 
@@ -15,6 +15,25 @@ export function configureApiClient(): void {
 		credentials: 'same-origin'
 	});
 	configured = true;
+}
+
+/**
+ * Generates an ASCII non-control `Idempotency-Key` header value (max 128 chars)
+ * for safe mutation retries against control-plane endpoints.
+ */
+export function createIdempotencyKey(prefix: string): string {
+	const suffix =
+		typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+			? crypto.randomUUID()
+			: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+	return `${prefix}-${suffix}`.slice(0, 128);
+}
+
+/**
+ * Returns `true` when a lifecycle job has reached a terminal state (`succeeded` or `failed`).
+ */
+export function isTerminalJobStatus(status: JobStatus | null | undefined): boolean {
+	return status === 'succeeded' || status === 'failed';
 }
 
 export interface FormattedApiError {
@@ -60,6 +79,6 @@ export function formatApiError(error: unknown): FormattedApiError {
 		};
 	}
 	return {
-		message: 'Failed to load fleet data from control plane.'
+		message: 'Request to control plane failed.'
 	};
 }

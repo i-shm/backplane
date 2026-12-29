@@ -3,16 +3,34 @@
 import { type DefaultError, type MutationOptions, queryOptions } from '@tanstack/svelte-query';
 
 import { client } from '../client.gen';
-import { getFleet, getHealthz, getOpenApi, type Options, postAgentHeartbeat } from '../sdk.gen';
-import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetOpenApiData, GetOpenApiError, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse } from '../types.gen';
+import { getFleet, getHealthz, getJob, getOpenApi, type Options, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction } from '../sdk.gen';
+import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceResponse } from '../types.gen';
 
 /**
- * Accepts a node agent heartbeat and idempotently upserts node and instance inventory.
+ * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
+ * claims at most one pending lifecycle job for the reporting node.
  */
 export const postAgentHeartbeatMutation = (options?: Partial<Options<PostAgentHeartbeatData>>): MutationOptions<PostAgentHeartbeatResponse, PostAgentHeartbeatError, Options<PostAgentHeartbeatData>> => {
     const mutationOptions: MutationOptions<PostAgentHeartbeatResponse, PostAgentHeartbeatError, Options<PostAgentHeartbeatData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await postAgentHeartbeat({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Records the terminal execution result of a `running` job reported by a node agent.
+ */
+export const postAgentJobResultMutation = (options?: Partial<Options<PostAgentJobResultData>>): MutationOptions<PostAgentJobResultResponse, PostAgentJobResultError, Options<PostAgentJobResultData>> => {
+    const mutationOptions: MutationOptions<PostAgentJobResultResponse, PostAgentJobResultError, Options<PostAgentJobResultData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postAgentJobResult({
                 ...options,
                 ...fnOptions,
                 throwOnError: true
@@ -72,6 +90,67 @@ export const getFleetOptions = (options?: Options<GetFleetData>) => queryOptions
         return data;
     },
     queryKey: getFleetQueryKey(options)
+});
+
+/**
+ * Enqueues creation of a new Backplane-managed Hermes instance.
+ *
+ * Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane
+ * derives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns
+ * the existing instance and job without creating duplicates.
+ */
+export const postInstanceMutation = (options?: Partial<Options<PostInstanceData>>): MutationOptions<PostInstanceResponse, PostInstanceError, Options<PostInstanceData>> => {
+    const mutationOptions: MutationOptions<PostInstanceResponse, PostInstanceError, Options<PostInstanceData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postInstance({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Enqueues a lifecycle action (`start`, `stop`, `restart`, or `delete`) for a Backplane-managed
+ * instance.
+ *
+ * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+ * Clients may supply an `Idempotency-Key` header for safe retries; if omitted, a unique key is
+ * generated per request while still enforcing at most one active job per instance.
+ */
+export const postInstanceActionMutation = (options?: Partial<Options<PostInstanceActionData>>): MutationOptions<PostInstanceActionResponse, PostInstanceActionError, Options<PostInstanceActionData>> => {
+    const mutationOptions: MutationOptions<PostInstanceActionResponse, PostInstanceActionError, Options<PostInstanceActionData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postInstanceAction({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+export const getJobQueryKey = (options: Options<GetJobData>) => createQueryKey('getJob', options);
+
+/**
+ * Returns the current status, attempts, error, and result payload of a lifecycle job.
+ */
+export const getJobOptions = (options: Options<GetJobData>) => queryOptions<GetJobResponse, GetJobError, GetJobResponse, ReturnType<typeof getJobQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await getJob({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: getJobQueryKey(options)
 });
 
 export const getOpenApiQueryKey = (options?: Options<GetOpenApiData>) => createQueryKey('getOpenApi', options);

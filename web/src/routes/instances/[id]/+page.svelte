@@ -1,16 +1,23 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { createColumnHelper, renderSnippet } from '@tanstack/svelte-table';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
 	import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left';
+	import CircleCheckIcon from '@lucide/svelte/icons/circle-check';
 	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import SearchXIcon from '@lucide/svelte/icons/search-x';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
-	import { formatApiError } from '$lib/api/client';
+	import { toast } from 'svelte-sonner';
+	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
-	import type { PortMapping } from '$lib/api/generated/types.gen';
+	import type {
+		InstanceAction,
+		JobSummary,
+		PortMapping
+	} from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Badge from '$lib/components/app/badge.svelte';
 	import Button from '$lib/components/app/button.svelte';
@@ -24,8 +31,11 @@
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import * as Tabs from '$lib/components/app/tabs/index.js';
+	import InstanceActionsBar from '$lib/components/patterns/instance-actions-bar.svelte';
+	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import {
 		formatBytes,
+		formatJobKind,
 		formatOsFamily,
 		formatPortMapping,
 		formatRelativeTime,
@@ -57,6 +67,62 @@
 	);
 
 	let activeTab = $state('overview');
+	let trackedJob = $state<JobSummary | null>(null);
+	let trackedForInstanceId = $state<string | null>(null);
+	let deletedInstanceName = $state<string | null>(null);
+
+	$effect(() => {
+		if (trackedForInstanceId !== instanceId) {
+			trackedForInstanceId = instanceId;
+			trackedJob = null;
+			deletedInstanceName = null;
+		}
+	});
+
+	const effectiveJobId = $derived(
+		trackedJob?.id ?? (instance?.managed === true ? (instance.last_job_id ?? null) : null)
+	);
+
+	const isTrackedJobActive = $derived(
+		trackedJob !== null && !isTerminalJobStatus(trackedJob.status)
+	);
+
+	function handleJobEnqueued(action: InstanceAction, job: JobSummary) {
+		trackedJob = job;
+		if (action === 'delete') {
+			deletedInstanceName = instance?.name ?? instanceId;
+		}
+	}
+
+	function handleJobChange(job: JobSummary) {
+		if (trackedJob && trackedJob.id === job.id) {
+			trackedJob = job;
+		}
+	}
+
+	function handleJobTerminal(job: JobSummary) {
+		if (trackedJob && trackedJob.id === job.id) {
+			trackedJob = job;
+		}
+		if (job.status === 'succeeded') {
+			if (job.kind === 'delete_instance') {
+				const targetName = instance?.name ?? instanceId;
+				deletedInstanceName = targetName;
+				toast.success(`Deleted instance "${targetName}"`, {
+					description: `Job ${job.id} completed`
+				});
+				void goto('/');
+				return;
+			}
+			toast.success(`${formatJobKind(job.kind)} succeeded`, {
+				description: `Job ${job.id} completed`
+			});
+		} else if (job.status === 'failed') {
+			toast.error(`${formatJobKind(job.kind)} failed`, {
+				description: job.error ?? `Job ${job.id} failed on node agent.`
+			});
+		}
+	}
 
 	const portColumnHelper = createColumnHelper<BackplaneTableFeatures, PortMapping>();
 	const portColumns = [
@@ -90,6 +156,25 @@
 		return [
 			{ label: 'Instance ID', value: instance.id, mono: true },
 			{ label: 'Container Name', value: instance.name, mono: true },
+			{
+				label: 'Management',
+				value: instance.managed === true ? 'Managed by Backplane' : 'Unmanaged (read-only)'
+			},
+			{
+				label: 'Desired State',
+				value: instance.desired_state ?? '—',
+				mono: Boolean(instance.desired_state)
+			},
+			{
+				label: 'Spec Revision',
+				value: instance.managed === true ? `r${instance.revision ?? 0}` : '0 (unmanaged)',
+				mono: true
+			},
+			{
+				label: 'Last Job ID',
+				value: instance.last_job_id ?? '—',
+				mono: Boolean(instance.last_job_id)
+			},
 			{ label: 'Container Image', value: instance.image, mono: true },
 			{ label: 'Host Node ID', value: instance.node_id, mono: true },
 			{
@@ -184,6 +269,7 @@
 			{#if instance}
 				<div class="flex flex-wrap items-center gap-2">
 					<h1 class="text-sm font-semibold tracking-tight text-foreground">{instance.name}</h1>
+					<StatusBadge kind="managed" value={Boolean(instance.managed)} />
 					<StatusBadge kind="instance" value={instance.state} />
 					<StatusBadge kind="health" value={instance.health} />
 				</div>
@@ -248,20 +334,49 @@
 			{/snippet}
 		</Alert>
 	{:else if !instance}
-		<EmptyState
-			title="Instance not found"
-			description={`No instance with ID "${instanceId}" is present in the current fleet snapshot.`}
-		>
-			{#snippet icon()}
-				<SearchXIcon />
-			{/snippet}
-			{#snippet actions()}
-				<Button variant="outline" size="sm" href="/">
-					<ArrowLeftIcon class="size-3" />
-					<span>Back to Fleet</span>
-				</Button>
-			{/snippet}
-		</EmptyState>
+		{#if deletedInstanceName || trackedJob?.kind === 'delete_instance'}
+			<div class="flex flex-col gap-4">
+				{#if trackedJob && !isTerminalJobStatus(trackedJob.status)}
+					<JobStatusPanel
+						jobId={trackedJob.id}
+						initialJob={trackedJob}
+						title="Active Lifecycle Job"
+						notifyOnTerminal={true}
+						onJobChange={handleJobChange}
+						onTerminal={handleJobTerminal}
+					/>
+				{/if}
+				<EmptyState
+					title="Instance deleted"
+					description={`Managed instance "${deletedInstanceName ?? instanceId}" has been removed from the fleet.`}
+				>
+					{#snippet icon()}
+						<CircleCheckIcon />
+					{/snippet}
+					{#snippet actions()}
+						<Button variant="outline" size="sm" href="/">
+							<ArrowLeftIcon class="size-3" />
+							<span>Back to Fleet</span>
+						</Button>
+					{/snippet}
+				</EmptyState>
+			</div>
+		{:else}
+			<EmptyState
+				title="Instance not found"
+				description={`No instance with ID "${instanceId}" is present in the current fleet snapshot.`}
+			>
+				{#snippet icon()}
+					<SearchXIcon />
+				{/snippet}
+				{#snippet actions()}
+					<Button variant="outline" size="sm" href="/">
+						<ArrowLeftIcon class="size-3" />
+						<span>Back to Fleet</span>
+					</Button>
+				{/snippet}
+			</EmptyState>
+		{/if}
 	{:else}
 		{#if hostNode?.status === 'offline'}
 			<Alert
@@ -273,6 +388,24 @@
 					<TriangleAlertIcon />
 				{/snippet}
 			</Alert>
+		{/if}
+
+		<InstanceActionsBar
+			{instance}
+			hostNodeOffline={hostNode?.status === 'offline'}
+			busy={isTrackedJobActive}
+			onJobEnqueued={handleJobEnqueued}
+		/>
+
+		{#if effectiveJobId}
+			<JobStatusPanel
+				jobId={effectiveJobId}
+				initialJob={trackedJob}
+				title={trackedJob ? 'Active Lifecycle Job' : 'Latest Lifecycle Job'}
+				notifyOnTerminal={trackedJob !== null && trackedJob.id === effectiveJobId}
+				onJobChange={handleJobChange}
+				onTerminal={handleJobTerminal}
+			/>
 		{/if}
 
 		<Tabs.Root bind:value={activeTab}>
@@ -287,7 +420,9 @@
 			<Tabs.Content value="overview">
 				<Panel
 					title="Instance Metadata"
-					description="Read-only container state derived from the hosting node agent heartbeat."
+					description={instance.managed === true
+						? 'Backplane-managed container specification and latest heartbeat status.'
+						: 'Read-only container state derived from the hosting node agent heartbeat.'}
 				>
 					<MetadataGrid items={instanceMetadata} />
 				</Panel>

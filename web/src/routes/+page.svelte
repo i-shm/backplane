@@ -1,21 +1,54 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
+	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+	import { toast } from 'svelte-sonner';
 	import { formatApiError } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
+	import type { CreateInstanceResponse, JobSummary } from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Button from '$lib/components/app/button.svelte';
 	import FleetSummary from '$lib/components/app/fleet-summary.svelte';
 	import Panel from '$lib/components/app/panel.svelte';
 	import Skeleton from '$lib/components/app/skeleton.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
+	import CreateInstanceDialog from '$lib/components/patterns/create-instance-dialog.svelte';
 	import InstancesTable from '$lib/components/patterns/instances-table.svelte';
+	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import NodesTable from '$lib/components/patterns/nodes-table.svelte';
-	import { formatRelativeTime, formatTimestamp } from '$lib/format';
+	import { formatJobKind, formatRelativeTime, formatTimestamp } from '$lib/format';
 
 	const fleetQuery = createQuery(() => getFleetOptions());
 	const formattedError = $derived(fleetQuery.isError ? formatApiError(fleetQuery.error) : null);
+
+	let createDialogOpen = $state(false);
+	let activeJob = $state<{ job: JobSummary; instanceName: string } | null>(null);
+
+	function handleInstanceCreated(response: CreateInstanceResponse) {
+		activeJob = {
+			job: response.job,
+			instanceName: response.instance.name
+		};
+	}
+
+	function handleRowJobStarted(job: JobSummary, instanceName: string) {
+		activeJob = { job, instanceName };
+	}
+
+	function handleJobTerminal(job: JobSummary) {
+		if (job.status === 'succeeded') {
+			toast.success(`${formatJobKind(job.kind)} succeeded`, {
+				description: activeJob?.instanceName
+					? `${activeJob.instanceName} (${job.id})`
+					: `Job ${job.id}`
+			});
+		} else if (job.status === 'failed') {
+			toast.error(`${formatJobKind(job.kind)} failed`, {
+				description: job.error ?? `Job ${job.id} failed on node agent.`
+			});
+		}
+	}
 </script>
 
 <svelte:head>
@@ -34,12 +67,21 @@
 				{:else if fleetQuery.isPending}
 					Loading control-plane snapshot...
 				{:else}
-					Read-only fleet inventory from GET /api/v1/fleet
+					Fleet inventory from GET /api/v1/fleet
 				{/if}
 			</p>
 		</div>
 
 		<div class="flex items-center gap-2">
+			<Button
+				variant="default"
+				size="sm"
+				disabled={!fleetQuery.data || fleetQuery.data.nodes.length === 0}
+				onclick={() => (createDialogOpen = true)}
+			>
+				<PlusIcon class="size-3" />
+				<span>Create Instance</span>
+			</Button>
 			<Button
 				variant="outline"
 				size="sm"
@@ -55,6 +97,18 @@
 			</Button>
 		</div>
 	</div>
+
+	{#if activeJob}
+		<JobStatusPanel
+			jobId={activeJob.job.id}
+			initialJob={activeJob.job}
+			instanceName={activeJob.instanceName}
+			showInstanceLink={true}
+			notifyOnTerminal={true}
+			onTerminal={handleJobTerminal}
+			onDismiss={() => (activeJob = null)}
+		/>
+	{/if}
 
 	{#if fleetQuery.isPending}
 		<FleetSummary loading />
@@ -101,8 +155,15 @@
 		<InstancesTable
 			instances={fleetQuery.data.instances}
 			nodes={fleetQuery.data.nodes}
+			onJobStarted={handleRowJobStarted}
 		/>
 
 		<NodesTable nodes={fleetQuery.data.nodes} />
 	{/if}
 </div>
+
+<CreateInstanceDialog
+	bind:open={createDialogOpen}
+	nodes={fleetQuery.data?.nodes ?? []}
+	onCreated={handleInstanceCreated}
+/>

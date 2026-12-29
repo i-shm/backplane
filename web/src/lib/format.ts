@@ -1,4 +1,6 @@
 import type {
+	InstanceAction,
+	JobKind,
 	OsFamily,
 	PortMapping,
 	RuntimeKind,
@@ -96,4 +98,34 @@ export function formatPortMapping(port: PortMapping): string {
 			? `${port.host_ip ? `${port.host_ip}:` : ''}${port.host_port}->`
 			: '';
 	return `${hostPart}${port.container_port}/${port.protocol}`;
+}
+
+export function formatJobKind(kind: JobKind | null | undefined): string {
+	switch (kind) {
+		case 'create_instance':
+			return 'Create instance';
+		case 'start_instance':
+			return 'Start instance';
+		case 'stop_instance':
+			return 'Stop instance';
+		case 'restart_instance':
+			return 'Restart instance';
+		case 'delete_instance':
+			return 'Delete instance';
+		default:
+			return 'Lifecycle job';
+	}
+}
+
+export function formatInstanceAction(action: InstanceAction): string {
+	switch (action) {
+		case 'start':
+			return 'Start';
+		case 'stop':
+			return 'Stop';
+		case 'restart':
+			return 'Restart';
+		case 'delete':
+			return 'Delete';
+	}
 }

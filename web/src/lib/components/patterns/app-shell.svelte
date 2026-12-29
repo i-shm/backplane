@@ -1,4 +1,4 @@
-<!-- Global navigation shell for the Phase 1 console: Fleet, read-only instance detail, and the admin component catalog. -->
+<!-- Global navigation shell for the Backplane console: Fleet, managed instance lifecycle detail, and the admin component catalog. -->
 <script lang="ts">
 	import { page } from '$app/state';
 	import ComponentIcon from '@lucide/svelte/icons/component';
@@ -116,8 +116,8 @@
 
 		<Sidebar.Footer class="border-t border-border p-2.5 group-data-[collapsible=icon]:hidden">
 			<div class="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-				<span>Phase 1</span>
-				<Badge variant="outline" class="h-4 rounded-none px-1.5 text-[10px]">Read-Only</Badge>
+				<span>Phase 2</span>
+				<Badge variant="outline" class="h-4 rounded-none px-1.5 text-[10px]">Lifecycle</Badge>
 			</div>
 		</Sidebar.Footer>
 		<Sidebar.Rail />
@@ -154,7 +154,7 @@
 
 			<div class="flex shrink-0 items-center gap-2">
 				<Badge variant="outline" class="h-5 rounded-none px-1.5 text-[10px] text-muted-foreground">
-					Phase 1 · Read-Only
+					Phase 2 · Lifecycle
 				</Badge>
 			</div>
 		</header>

@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses } from './types.gen';
+import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -19,11 +19,25 @@ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends 
 };
 
 /**
- * Accepts a node agent heartbeat and idempotently upserts node and instance inventory.
+ * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
+ * claims at most one pending lifecycle job for the reporting node.
  */
 export const postAgentHeartbeat = <ThrowOnError extends boolean = false>(options: Options<PostAgentHeartbeatData, ThrowOnError>): RequestResult<PostAgentHeartbeatResponses, PostAgentHeartbeatErrors, ThrowOnError> => (options.client ?? client).post<PostAgentHeartbeatResponses, PostAgentHeartbeatErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/agents/heartbeat',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Records the terminal execution result of a `running` job reported by a node agent.
+ */
+export const postAgentJobResult = <ThrowOnError extends boolean = false>(options: Options<PostAgentJobResultData, ThrowOnError>): RequestResult<PostAgentJobResultResponses, PostAgentJobResultErrors, ThrowOnError> => (options.client ?? client).post<PostAgentJobResultResponses, PostAgentJobResultErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/agents/jobs/{job_id}/result',
     ...options,
     headers: {
         'Content-Type': 'application/json',
@@ -37,6 +51,50 @@ export const postAgentHeartbeat = <ThrowOnError extends boolean = false>(options
 export const getFleet = <ThrowOnError extends boolean = false>(options?: Options<GetFleetData, ThrowOnError>): RequestResult<GetFleetResponses, GetFleetErrors, ThrowOnError> => (options?.client ?? client).get<GetFleetResponses, GetFleetErrors, ThrowOnError>({
     security: [{ scheme: 'basic', type: 'http' }],
     url: '/api/v1/fleet',
+    ...options
+});
+
+/**
+ * Enqueues creation of a new Backplane-managed Hermes instance.
+ *
+ * Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane
+ * derives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns
+ * the existing instance and job without creating duplicates.
+ */
+export const postInstance = <ThrowOnError extends boolean = false>(options: Options<PostInstanceData, ThrowOnError>): RequestResult<PostInstanceResponses, PostInstanceErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceResponses, PostInstanceErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/instances',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Enqueues a lifecycle action (`start`, `stop`, `restart`, or `delete`) for a Backplane-managed
+ * instance.
+ *
+ * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+ * Clients may supply an `Idempotency-Key` header for safe retries; if omitted, a unique key is
+ * generated per request while still enforcing at most one active job per instance.
+ */
+export const postInstanceAction = <ThrowOnError extends boolean = false>(options: Options<PostInstanceActionData, ThrowOnError>): RequestResult<PostInstanceActionResponses, PostInstanceActionErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceActionResponses, PostInstanceActionErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/instances/{id}/actions',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Returns the current status, attempts, error, and result payload of a lifecycle job.
+ */
+export const getJob = <ThrowOnError extends boolean = false>(options: Options<GetJobData, ThrowOnError>): RequestResult<GetJobResponses, GetJobErrors, ThrowOnError> => (options.client ?? client).get<GetJobResponses, GetJobErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/jobs/{id}',
     ...options
 });
 

@@ -3,6 +3,7 @@
 	import type {
 		HealthStatus,
 		InstanceState,
+		JobStatus,
 		NodeStatus,
 		SupportTier
 	} from '$lib/api/generated/types.gen';
@@ -12,7 +13,9 @@
 		| { kind: 'node'; value: NodeStatus; class?: string }
 		| { kind: 'instance'; value: InstanceState; class?: string }
 		| { kind: 'health'; value: HealthStatus; class?: string }
-		| { kind: 'tier'; value: SupportTier; class?: string };
+		| { kind: 'tier'; value: SupportTier; class?: string }
+		| { kind: 'job'; value: JobStatus; class?: string }
+		| { kind: 'managed'; value: boolean; class?: string };
 
 	let props: StatusProps = $props();
 
@@ -64,6 +67,21 @@
 					case 'unsupported':
 						return { label: 'Unsupported', tone: 'error' };
 				}
+			case 'job':
+				switch (props.value) {
+					case 'pending':
+						return { label: 'pending', tone: 'muted' };
+					case 'running':
+						return { label: 'running', tone: 'warn' };
+					case 'succeeded':
+						return { label: 'succeeded', tone: 'ok' };
+					case 'failed':
+						return { label: 'failed', tone: 'error' };
+				}
+			case 'managed':
+				return props.value
+					? { label: 'managed', tone: 'ok' }
+					: { label: 'unmanaged', tone: 'muted' };
 		}
 	});
 

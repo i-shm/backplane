@@ -31,6 +31,32 @@ export type AgentHeartbeat = {
 };
 
 /**
+ * Typed job dispatched to a node agent inside [`HeartbeatAck`].
+ */
+export type AgentJob = {
+    /**
+     * Unique job identifier.
+     */
+    id: string;
+    /**
+     * Target deterministic instance identifier, if applicable.
+     */
+    instance_id?: string | null;
+    /**
+     * Typed lifecycle operation kind.
+     */
+    kind: JobKind;
+    /**
+     * Target node UUID.
+     */
+    node_id: string;
+    /**
+     * Serialized JSON payload matching [`Self::kind`].
+     */
+    payload_json: string;
+};
+
+/**
  * Stable JSON error response envelope returned by all control-plane API errors.
  */
 export type ApiErrorBody = {
@@ -56,6 +82,64 @@ export type ApiErrorDetail = {
      * Human-readable error summary.
      */
     message: string;
+};
+
+/**
+ * Request payload for `POST /api/v1/instances` describing a new managed Hermes instance.
+ */
+export type CreateInstanceRequest = {
+    /**
+     * Optional container CPU quota in fractional cores (for example `1.5`).
+     */
+    cpus?: number | null;
+    /**
+     * Optional host data directory (relative to or strictly under the agent data root).
+     */
+    data_dir?: string | null;
+    /**
+     * Optional deterministic environment variables injected into the container.
+     */
+    env?: {
+        [key: string]: string;
+    };
+    /**
+     * Host TCP port bound on `127.0.0.1` and forwarded to container port `9120`.
+     */
+    host_port: number;
+    /**
+     * Container image reference to run.
+     */
+    image: string;
+    /**
+     * Optional container memory limit in bytes.
+     */
+    memory_bytes?: number | null;
+    /**
+     * Container and instance name (`[a-z0-9][a-z0-9-]{0,30}`).
+     */
+    name: string;
+    /**
+     * Target node UUID that will host the container.
+     */
+    node_id: string;
+    /**
+     * Optional `/dev/shm` size limit in bytes.
+     */
+    shm_bytes?: number | null;
+};
+
+/**
+ * Response body returned by `POST /api/v1/instances`.
+ */
+export type CreateInstanceResponse = {
+    /**
+     * Newly registered managed instance summary.
+     */
+    instance: InstanceSummary;
+    /**
+     * Enqueued (or idempotently replayed) `create_instance` job.
+     */
+    job: JobSummary;
 };
 
 /**
@@ -116,6 +200,45 @@ export type FleetSummary = {
 export type HealthStatus = 'healthy' | 'unhealthy' | 'unknown';
 
 /**
+ * Acknowledgement body returned by `POST /api/v1/agents/heartbeat`.
+ */
+export type HeartbeatAck = {
+    /**
+     * Zero or more claimed jobs assigned to this node for sequential execution.
+     */
+    jobs?: Array<AgentJob>;
+    /**
+     * Indicates the heartbeat was accepted.
+     */
+    ok: boolean;
+};
+
+/**
+ * Lifecycle action requested via `POST /api/v1/instances/{id}/actions`.
+ */
+export type InstanceAction = 'start' | 'stop' | 'restart' | 'delete';
+
+/**
+ * Request body for `POST /api/v1/instances/{id}/actions`.
+ */
+export type InstanceActionRequest = {
+    /**
+     * Lifecycle action to perform on the managed instance.
+     */
+    action: InstanceAction;
+};
+
+/**
+ * Response body returned by `POST /api/v1/instances/{id}/actions`.
+ */
+export type InstanceActionResponse = {
+    /**
+     * Enqueued (or idempotently replayed) lifecycle job.
+     */
+    job: JobSummary;
+};
+
+/**
  * Deterministic opaque identifier for a Hermes instance.
  */
 export type InstanceId = string;
@@ -130,6 +253,10 @@ export type InstanceState = 'pending' | 'provisioning' | 'running' | 'degraded' 
  */
 export type InstanceSummary = {
     /**
+     * Target lifecycle state requested by the control plane, if managed.
+     */
+    desired_state?: string | null;
+    /**
      * Current health status (`unknown` if the hosting node is offline).
      */
     health: HealthStatus;
@@ -142,6 +269,14 @@ export type InstanceSummary = {
      */
     image: string;
     /**
+     * Most recent lifecycle job identifier affecting this instance, if any.
+     */
+    last_job_id?: string | null;
+    /**
+     * Whether Backplane owns and may mutate this instance.
+     */
+    managed?: boolean;
+    /**
      * Container/instance name on the hosting node.
      */
     name: string;
@@ -153,6 +288,10 @@ export type InstanceSummary = {
      * Published container ports.
      */
     ports?: Array<PortMapping>;
+    /**
+     * Monotonic declarative spec revision number (`0` for unmanaged containers).
+     */
+    revision?: number;
     /**
      * Current lifecycle state.
      */
@@ -169,6 +308,98 @@ export type InstanceSummary = {
      * Optional external HTTPS URL.
      */
     url?: string | null;
+};
+
+/**
+ * Typed operation performed by a node agent job.
+ */
+export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance';
+
+/**
+ * Request body posted by a node agent to `POST /api/v1/agents/jobs/{job_id}/result`.
+ */
+export type JobResultRequest = {
+    /**
+     * Human-readable error detail when `status` is `failed`.
+     */
+    error?: string | null;
+    /**
+     * Node UUID reporting the outcome (must match the job's target node).
+     */
+    node_id: string;
+    /**
+     * Optional structured execution output (for example container ID).
+     */
+    result?: {
+        [key: string]: unknown;
+    } | null;
+    /**
+     * Terminal execution status (`succeeded` or `failed`).
+     */
+    status: JobResultStatus;
+};
+
+/**
+ * Terminal execution status reported by a node agent in [`JobResultRequest`].
+ */
+export type JobResultStatus = 'succeeded' | 'failed';
+
+/**
+ * Durable execution state of a lifecycle job.
+ */
+export type JobStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+
+/**
+ * Public representation of a lifecycle job returned by `GET /api/v1/jobs/{id}` and mutation routes.
+ */
+export type JobSummary = {
+    /**
+     * Number of times a node agent has claimed this job.
+     */
+    attempts: number;
+    /**
+     * UTC timestamp when the job was created.
+     */
+    created_at: string;
+    /**
+     * Human-readable error message when `status` is `failed`.
+     */
+    error?: string | null;
+    /**
+     * UTC timestamp when the job reached a terminal state.
+     */
+    finished_at?: string | null;
+    /**
+     * Unique job identifier.
+     */
+    id: string;
+    /**
+     * Per-node idempotency key associated with this job.
+     */
+    idempotency_key: string;
+    instance_id?: null | InstanceId;
+    /**
+     * Typed lifecycle operation kind.
+     */
+    kind: JobKind;
+    /**
+     * Target node UUID executing this job.
+     */
+    node_id: string;
+    /**
+     * Structured result payload reported on completion.
+     */
+    result?: {
+        [key: string]: unknown;
+    } | null;
+    /**
+     * UTC timestamp when the job was last claimed by a node agent.
+     */
+    started_at?: string | null;
+    /**
+     * Current durable job status.
+     */
+    status: JobStatus;
 };
 
 /**
@@ -413,12 +644,58 @@ export type PostAgentHeartbeatError = PostAgentHeartbeatErrors[keyof PostAgentHe
 
 export type PostAgentHeartbeatResponses = {
     /**
-     * Heartbeat accepted
+     * Heartbeat accepted with zero or one claimed job
      */
-    202: OkResponse;
+    202: HeartbeatAck;
 };
 
 export type PostAgentHeartbeatResponse = PostAgentHeartbeatResponses[keyof PostAgentHeartbeatResponses];
+
+export type PostAgentJobResultData = {
+    body: JobResultRequest;
+    path: {
+        /**
+         * Claimed job identifier
+         */
+        job_id: string;
+    };
+    query?: never;
+    url: '/api/v1/agents/jobs/{job_id}/result';
+};
+
+export type PostAgentJobResultErrors = {
+    /**
+     * Invalid job result payload
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Bearer token
+     */
+    401: ApiErrorBody;
+    /**
+     * Job not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Job belongs to another node or is not running
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostAgentJobResultError = PostAgentJobResultErrors[keyof PostAgentJobResultErrors];
+
+export type PostAgentJobResultResponses = {
+    /**
+     * Job result recorded
+     */
+    200: JobSummary;
+};
+
+export type PostAgentJobResultResponse = PostAgentJobResultResponses[keyof PostAgentJobResultResponses];
 
 export type GetFleetData = {
     body?: never;
@@ -448,6 +725,143 @@ export type GetFleetResponses = {
 };
 
 export type GetFleetResponse = GetFleetResponses[keyof GetFleetResponses];
+
+export type PostInstanceData = {
+    body: CreateInstanceRequest;
+    headers?: {
+        /**
+         * Optional client idempotency key (defaults to create:<node_id>:<name>)
+         */
+        'Idempotency-Key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/instances';
+};
+
+export type PostInstanceErrors = {
+    /**
+     * Invalid instance specification or header
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Target node not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Duplicate instance name or idempotency conflict
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostInstanceError = PostInstanceErrors[keyof PostInstanceErrors];
+
+export type PostInstanceResponses = {
+    /**
+     * Managed instance create job enqueued (or existing job returned on replay)
+     */
+    201: CreateInstanceResponse;
+};
+
+export type PostInstanceResponse = PostInstanceResponses[keyof PostInstanceResponses];
+
+export type PostInstanceActionData = {
+    body: InstanceActionRequest;
+    headers?: {
+        /**
+         * Optional client idempotency key for safe retries
+         */
+        'Idempotency-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Deterministic instance identifier (<node_id>:<name>)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/instances/{id}/actions';
+};
+
+export type PostInstanceActionErrors = {
+    /**
+     * Invalid action payload or header
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Instance not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Instance is unmanaged, busy, or idempotency key conflicted
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostInstanceActionError = PostInstanceActionErrors[keyof PostInstanceActionErrors];
+
+export type PostInstanceActionResponses = {
+    /**
+     * Lifecycle action job enqueued (or existing job returned on replay)
+     */
+    202: InstanceActionResponse;
+};
+
+export type PostInstanceActionResponse = PostInstanceActionResponses[keyof PostInstanceActionResponses];
+
+export type GetJobData = {
+    body?: never;
+    path: {
+        /**
+         * Lifecycle job identifier
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/jobs/{id}';
+};
+
+export type GetJobErrors = {
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Job not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type GetJobError = GetJobErrors[keyof GetJobErrors];
+
+export type GetJobResponses = {
+    /**
+     * Job status and execution metadata
+     */
+    200: JobSummary;
+};
+
+export type GetJobResponse = GetJobResponses[keyof GetJobResponses];
 
 export type GetOpenApiData = {
     body?: never;

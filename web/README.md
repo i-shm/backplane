@@ -4,8 +4,8 @@ Svelte 5 + SvelteKit static SPA for the Backplane fleet console. The production 
 
 ## Pages
 
-- `/` — fleet overview (nodes and Hermes instances from `GET /api/v1/fleet`).
-- `/instances/[id]` — read-only instance detail.
+- `/` — fleet overview with Create Instance dialog and actions for managed instances.
+- `/instances/[id]` — instance detail with read-only metadata and lifecycle controls/job status for managed instances.
 - `/system/components` — admin design-system and regression catalog rendering all 62 installed shadcn-svelte components.
 
 ## Prerequisites

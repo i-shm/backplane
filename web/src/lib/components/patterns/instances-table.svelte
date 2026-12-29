@@ -1,11 +1,25 @@
 <script lang="ts">
+	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { createColumnHelper, renderSnippet } from '@tanstack/svelte-table';
 	import BoxIcon from '@lucide/svelte/icons/box';
+	import EllipsisIcon from '@lucide/svelte/icons/ellipsis';
 	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
+	import PlayIcon from '@lucide/svelte/icons/play';
+	import RotateCwIcon from '@lucide/svelte/icons/rotate-cw';
+	import SquareIcon from '@lucide/svelte/icons/square';
+	import TrashIcon from '@lucide/svelte/icons/trash';
+	import { toast } from 'svelte-sonner';
+	import { createIdempotencyKey, formatApiError } from '$lib/api/client';
+	import {
+		getFleetQueryKey,
+		postInstanceActionMutation
+	} from '$lib/api/generated/@tanstack/svelte-query.gen';
 	import type {
 		HealthStatus,
+		InstanceAction,
 		InstanceState,
 		InstanceSummary,
+		JobSummary,
 		NodeSummary
 	} from '$lib/api/generated/types.gen';
 	import Button from '$lib/components/app/button.svelte';
@@ -18,19 +32,69 @@
 	import SelectFilter, {
 		type SelectOption
 	} from '$lib/components/app/select-filter.svelte';
+	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
-	import { formatRelativeTime, formatTimestamp } from '$lib/format';
+	import DeleteInstanceDialog from '$lib/components/patterns/delete-instance-dialog.svelte';
+	import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.js';
+	import { formatInstanceAction, formatRelativeTime, formatTimestamp } from '$lib/format';
 
 	let {
 		instances,
-		nodes
+		nodes,
+		onJobStarted
 	}: {
 		instances: InstanceSummary[];
 		nodes: NodeSummary[];
+		onJobStarted?: (job: JobSummary, instanceName: string) => void;
 	} = $props();
+
+	const queryClient = useQueryClient();
 
 	let search = $state('');
 	let stateFilter = $state<string>('all');
+	let pendingInstanceId = $state<string | null>(null);
+	let deleteTarget = $state<InstanceSummary | null>(null);
+	let deleteDialogOpen = $state(false);
+
+	const actionMutation = createMutation(() => ({
+		...postInstanceActionMutation()
+	}));
+
+	async function triggerRowAction(instance: InstanceSummary, action: InstanceAction) {
+		if (instance.managed !== true || actionMutation.isPending) return;
+		pendingInstanceId = instance.id;
+		try {
+			const response = await actionMutation.mutateAsync({
+				path: { id: instance.id },
+				body: { action },
+				headers: {
+					'Idempotency-Key': createIdempotencyKey(`web-${action}`)
+				}
+			});
+			toast.success(`${formatInstanceAction(action)} queued for ${instance.name}`, {
+				description: `Job ${response.job.id} (${response.job.status})`
+			});
+			void queryClient.invalidateQueries({ queryKey: getFleetQueryKey() });
+			onJobStarted?.(response.job, instance.name);
+		} catch (error) {
+			const formatted = formatApiError(error);
+			toast.error(
+				formatted.code
+					? `${formatInstanceAction(action)} failed (${formatted.code})`
+					: `${formatInstanceAction(action)} failed`,
+				{
+					description: formatted.message
+				}
+			);
+		} finally {
+			pendingInstanceId = null;
+		}
+	}
+
+	function requestDelete(instance: InstanceSummary) {
+		deleteTarget = instance;
+		deleteDialogOpen = true;
+	}
 
 	const stateOptions: ReadonlyArray<SelectOption> = [
 		{ value: 'all', label: 'All states' },
@@ -63,6 +127,7 @@
 				instance.name,
 				instance.id,
 				nodeName,
+				instance.managed ? 'managed' : 'unmanaged',
 				instance.state,
 				instance.health,
 				instance.image,
@@ -93,6 +158,12 @@
 			header: 'Node',
 			cell: (info) => renderSnippet(instanceNodeCell, { nodeId: info.row.original.node_id })
 		}),
+		columnHelper.accessor((row) => (row.managed ? 'managed' : 'unmanaged'), {
+			id: 'managed',
+			header: 'Ownership',
+			cell: (info) =>
+				renderSnippet(instanceManagedCell, { managed: Boolean(info.row.original.managed) })
+		}),
 		columnHelper.accessor('state', {
 			header: 'State',
 			cell: (info) => renderSnippet(instanceStateCell, { state: info.getValue() })
@@ -113,6 +184,12 @@
 		columnHelper.accessor('updated_at', {
 			header: 'Updated',
 			cell: (info) => renderSnippet(instanceUpdatedCell, { iso: info.getValue() })
+		}),
+		columnHelper.display({
+			id: 'actions',
+			header: 'Actions',
+			enableSorting: false,
+			cell: (info) => renderSnippet(instanceActionsCell, { instance: info.row.original })
 		})
 	]);
 </script>
@@ -141,6 +218,10 @@
 	{:else}
 		<span class="font-mono text-[11px] text-muted-foreground">{nodeId}</span>
 	{/if}
+{/snippet}
+
+{#snippet instanceManagedCell({ managed }: { managed: boolean })}
+	<StatusBadge kind="managed" value={managed} />
 {/snippet}
 
 {#snippet instanceStateCell({ state }: { state: InstanceState })}
@@ -180,9 +261,81 @@
 	</span>
 {/snippet}
 
+{#snippet instanceActionsCell({ instance }: { instance: InstanceSummary })}
+	{#if instance.managed === true}
+		{@const isRowBusy =
+			pendingInstanceId === instance.id ||
+			actionMutation.isPending ||
+			instance.state === 'deleting'}
+		<DropdownMenu.Root>
+			<DropdownMenu.Trigger>
+				{#snippet child({ props })}
+					<Button
+						variant="ghost"
+						size="xs"
+						class="size-6 p-0"
+						disabled={isRowBusy}
+						aria-label={`Actions for ${instance.name}`}
+						{...props}
+					>
+						{#if pendingInstanceId === instance.id}
+							<Spinner class="size-3" />
+						{:else}
+							<EllipsisIcon class="size-3.5" />
+						{/if}
+					</Button>
+				{/snippet}
+			</DropdownMenu.Trigger>
+			<DropdownMenu.Content
+				align="end"
+				class="w-36 rounded-none border border-border ring-0 shadow-none"
+			>
+				<DropdownMenu.Item
+					class="rounded-none text-xs"
+					disabled={isRowBusy || instance.state === 'running'}
+					onSelect={() => void triggerRowAction(instance, 'start')}
+				>
+					<PlayIcon class="size-3" />
+					<span>Start</span>
+				</DropdownMenu.Item>
+				<DropdownMenu.Item
+					class="rounded-none text-xs"
+					disabled={isRowBusy || instance.state === 'stopped'}
+					onSelect={() => void triggerRowAction(instance, 'stop')}
+				>
+					<SquareIcon class="size-3" />
+					<span>Stop</span>
+				</DropdownMenu.Item>
+				<DropdownMenu.Item
+					class="rounded-none text-xs"
+					disabled={isRowBusy}
+					onSelect={() => void triggerRowAction(instance, 'restart')}
+				>
+					<RotateCwIcon class="size-3" />
+					<span>Restart</span>
+				</DropdownMenu.Item>
+				<DropdownMenu.Separator />
+				<DropdownMenu.Item
+					variant="destructive"
+					class="rounded-none text-xs"
+					disabled={isRowBusy}
+					onSelect={() => requestDelete(instance)}
+				>
+					<TrashIcon class="size-3" />
+					<span>Delete</span>
+				</DropdownMenu.Item>
+			</DropdownMenu.Content>
+		</DropdownMenu.Root>
+	{:else}
+		<span class="text-[11px] text-muted-foreground" title="Unmanaged container (read-only)">
+			—
+		</span>
+	{/if}
+{/snippet}
+
 <Panel
 	title="Instances ({filteredInstances.length}/{instances.length})"
-	description="Discovered Hermes containers across managed nodes. Read-only view in Phase 1."
+	description="Backplane-managed and discovered Hermes containers across registered nodes."
 	noPadding
 >
 	{#snippet actions()}
@@ -231,3 +384,10 @@
 		</DataTable>
 	{/if}
 </Panel>
+
+<DeleteInstanceDialog
+	bind:open={deleteDialogOpen}
+	instance={deleteTarget}
+	pending={actionMutation.isPending}
+	onConfirm={(target) => void triggerRowAction(target, 'delete')}
+/>
