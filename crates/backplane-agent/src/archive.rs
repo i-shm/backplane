@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use backplane_domain::{ArchiveArtifactResult, RemoveMode, validate_instance_name};
 use chrono::{DateTime, Utc};
@@ -140,7 +141,16 @@ pub(crate) fn create_instance_archive_at(
     let temp_path = canonical_archive_root.join(format!(".{file_name}.part"));
 
     let build_outcome = (|| -> Result<(u64, String), String> {
-        write_zip_from_dir(data_dir, &temp_path)?;
+        if let Err(err) = write_zip_from_dir(data_dir, &temp_path) {
+            // Rootless Podman maps container-owned files to subuid UIDs; the agent's host user
+            // cannot read them directly. Fall back to a short-lived rootless user namespace
+            // where those UIDs are readable, and let zip skip sockets/FIFOs it cannot open.
+            if !err.contains("Permission denied") {
+                return Err(err);
+            }
+            let _ = fs::remove_file(&temp_path);
+            write_zip_with_unshare_zip(data_dir, &temp_path)?;
+        }
         sha256_file(&temp_path).map_err(|err| {
             format!(
                 "failed to hash temporary archive '{}': {err}",
@@ -188,6 +198,24 @@ pub(crate) fn create_instance_archive_at(
         sha256,
         mode,
     })
+}
+
+fn write_zip_with_unshare_zip(data_dir: &Path, zip_path: &Path) -> Result<(), String> {
+    let output = Command::new("podman")
+        .args(["unshare", "zip", "-r", "-q"])
+        .arg(zip_path)
+        .arg(".")
+        .current_dir(data_dir)
+        .output()
+        .map_err(|err| format!("failed to launch rootless archive helper: {err}"))?;
+    let valid = fs::metadata(zip_path).is_ok_and(|meta| meta.len() > 0);
+    if valid || output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "rootless archive helper failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
 
 fn write_zip_from_dir(data_dir: &Path, zip_path: &Path) -> Result<(), String> {
