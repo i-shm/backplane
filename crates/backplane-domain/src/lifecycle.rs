@@ -1,0 +1,758 @@
+//! Declarative managed-instance specifications, lifecycle actions, and durable job contracts.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Component, Path};
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::error::DomainError;
+use crate::model::{InstanceId, InstanceSummary, NodeId};
+
+/// Container label key marking a container as owned and mutable by Backplane.
+pub const LABEL_MANAGED: &str = "backplane.managed";
+
+/// Expected value of [`LABEL_MANAGED`] for Backplane-managed containers.
+pub const LABEL_MANAGED_TRUE: &str = "true";
+
+/// Container label key storing the deterministic Backplane instance ID (`<node_id>:<name>`).
+pub const LABEL_INSTANCE_ID: &str = "backplane.instance-id";
+
+/// Container label key storing the owning node UUID.
+pub const LABEL_NODE_ID: &str = "backplane.node-id";
+
+/// Container label key storing an optional external HTTPS URL for the instance.
+pub const LABEL_URL: &str = "backplane.url";
+
+/// Internal Hermes gateway TCP port exposed inside each instance container.
+pub const HERMES_GATEWAY_PORT: u16 = 9120;
+
+/// Minimum allowed host port for managed Hermes instances (non-privileged TCP ports).
+pub const MIN_HOST_PORT: u16 = 1024;
+
+/// Maximum allowed length of a managed instance name (`[a-z0-9][a-z0-9-]{0,30}`).
+pub const MAX_INSTANCE_NAME_LEN: usize = 31;
+
+/// Managed lifecycle metadata attached to a Backplane-managed instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+pub struct InstanceManagedFields {
+    /// Whether Backplane owns and may mutate this container.
+    #[serde(default)]
+    pub managed: bool,
+    /// Target lifecycle state requested by the control plane (for example `running`, `stopped`, `deleted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state: Option<String>,
+    /// Monotonic declarative spec revision number (`0` for unmanaged discovered containers).
+    #[serde(default)]
+    pub revision: u32,
+    /// Identifier of the most recent lifecycle job affecting this instance, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_job_id: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/instances` describing a new managed Hermes instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CreateInstanceRequest {
+    /// Container and instance name (`[a-z0-9][a-z0-9-]{0,30}`).
+    pub name: String,
+    /// Target node UUID that will host the container.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Container image reference to run.
+    pub image: String,
+    /// Host TCP port bound on `127.0.0.1` and forwarded to container port `9120`.
+    pub host_port: u16,
+    /// Optional host data directory (relative to or strictly under the agent data root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    /// Optional container memory limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional container CPU quota in fractional cores (for example `1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional `/dev/shm` size limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    /// Optional deterministic environment variables injected into the container.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Input alias for constructing a validated [`InstanceSpec`].
+pub type InstanceSpecInput = CreateInstanceRequest;
+
+/// Validated, normalized declarative specification stored for a managed instance revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct InstanceSpec {
+    /// Validated container and instance name (`[a-z0-9][a-z0-9-]{0,30}`).
+    pub name: String,
+    /// Target node UUID that hosts the container.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Validated container image reference.
+    pub image: String,
+    /// Validated host TCP port (`1024..=65535`).
+    pub host_port: u16,
+    /// Optional validated host data directory override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    /// Optional container memory limit in bytes (strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional container CPU quota in fractional cores (finite and strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional `/dev/shm` size limit in bytes (strictly positive when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    /// Validated environment variables injected into the container.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl InstanceSpec {
+    /// Validates and normalizes an [`InstanceSpecInput`] into an [`InstanceSpec`].
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidInstanceSpec`] if any field violates domain invariants.
+    pub fn from_input(input: InstanceSpecInput) -> Result<Self, DomainError> {
+        let name = input.name.trim().to_owned();
+        validate_instance_name(&name)?;
+
+        let image = input.image.trim().to_owned();
+        if image.is_empty() {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "image",
+                reason: "image must not be empty".to_owned(),
+            });
+        }
+        if image.chars().any(char::is_whitespace) || image.contains('\0') {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "image",
+                reason: "image must not contain whitespace or NUL bytes".to_owned(),
+            });
+        }
+
+        validate_host_port(input.host_port)?;
+
+        let data_dir = match input.data_dir {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    validate_data_dir_syntax(&trimmed)?;
+                    Some(trimmed)
+                }
+            }
+            None => None,
+        };
+
+        if input.memory_bytes == Some(0) {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "memory_bytes",
+                reason: "memory_bytes must be greater than zero".to_owned(),
+            });
+        }
+
+        if input
+            .cpus
+            .is_some_and(|cpus| !cpus.is_finite() || cpus <= 0.0)
+        {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "cpus",
+                reason: "cpus must be a finite number greater than zero".to_owned(),
+            });
+        }
+
+        if input.shm_bytes == Some(0) {
+            return Err(DomainError::InvalidInstanceSpec {
+                field: "shm_bytes",
+                reason: "shm_bytes must be greater than zero".to_owned(),
+            });
+        }
+
+        for (key, value) in &input.env {
+            if key.trim().is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(DomainError::InvalidInstanceSpec {
+                    field: "env",
+                    reason: format!("invalid environment variable name: {key:?}"),
+                });
+            }
+            if value.contains('\0') {
+                return Err(DomainError::InvalidInstanceSpec {
+                    field: "env",
+                    reason: format!("environment variable '{key}' value contains a NUL byte"),
+                });
+            }
+        }
+
+        Ok(Self {
+            name,
+            node_id: input.node_id,
+            image,
+            host_port: input.host_port,
+            data_dir,
+            memory_bytes: input.memory_bytes,
+            cpus: input.cpus,
+            shm_bytes: input.shm_bytes,
+            env: input.env,
+        })
+    }
+
+    /// Re-validates an existing [`InstanceSpec`] (for example after deserializing a job payload).
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidInstanceSpec`] if any field is invalid.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let input = InstanceSpecInput {
+            name: self.name.clone(),
+            node_id: self.node_id,
+            image: self.image.clone(),
+            host_port: self.host_port,
+            data_dir: self.data_dir.clone(),
+            memory_bytes: self.memory_bytes,
+            cpus: self.cpus,
+            shm_bytes: self.shm_bytes,
+            env: self.env.clone(),
+        };
+        let _ = Self::from_input(input)?;
+        Ok(())
+    }
+
+    /// Computes the deterministic [`InstanceId`] for this specification.
+    #[must_use]
+    pub fn instance_id(&self) -> InstanceId {
+        InstanceId::deterministic(self.node_id, &self.name)
+    }
+}
+
+impl TryFrom<InstanceSpecInput> for InstanceSpec {
+    type Error = DomainError;
+
+    fn try_from(value: InstanceSpecInput) -> Result<Self, Self::Error> {
+        Self::from_input(value)
+    }
+}
+
+/// Validates a managed instance name against `[a-z0-9][a-z0-9-]{0,30}`.
+///
+/// # Errors
+/// Returns [`DomainError::InvalidInstanceSpec`] if the name does not match the pattern.
+pub fn validate_instance_name(name: &str) -> Result<(), DomainError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_INSTANCE_NAME_LEN {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "name",
+            reason: format!(
+                "name must be between 1 and {MAX_INSTANCE_NAME_LEN} ASCII lowercase alphanumeric/hyphen characters"
+            ),
+        });
+    }
+
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "name",
+            reason: "name must start with an ASCII lowercase letter or digit".to_owned(),
+        });
+    }
+
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "name",
+            reason: "name may contain only ASCII lowercase letters, digits, and hyphens".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates a managed instance host port is within `1024..=65535`.
+///
+/// # Errors
+/// Returns [`DomainError::InvalidInstanceSpec`] if `host_port` is below `1024`.
+pub fn validate_host_port(host_port: u16) -> Result<(), DomainError> {
+    if host_port < MIN_HOST_PORT {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "host_port",
+            reason: format!("host_port must be within {MIN_HOST_PORT}..=65535, got {host_port}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_data_dir_syntax(raw: &str) -> Result<(), DomainError> {
+    if raw.contains('\0') {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "data_dir",
+            reason: "data_dir must not contain NUL bytes".to_owned(),
+        });
+    }
+    if Path::new(raw)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "data_dir",
+            reason: "data_dir must not contain parent directory ('..') traversal".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Durable execution state of a lifecycle job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// Queued and waiting to be claimed by the target node agent.
+    Pending,
+    /// Claimed by the target node agent and currently executing.
+    Running,
+    /// Completed successfully.
+    Succeeded,
+    /// Terminated with an error.
+    Failed,
+}
+
+impl JobStatus {
+    /// Returns the canonical snake_case wire and storage representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Returns `true` when the job has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed)
+    }
+}
+
+impl fmt::Display for JobStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobStatus {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            _ => Err(DomainError::InvalidJobStatus {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Typed operation performed by a node agent job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    /// Create and start a new Backplane-managed Hermes container.
+    CreateInstance,
+    /// Start an existing Backplane-managed container.
+    StartInstance,
+    /// Stop an existing Backplane-managed container.
+    StopInstance,
+    /// Restart an existing Backplane-managed container.
+    RestartInstance,
+    /// Remove an existing Backplane-managed container.
+    DeleteInstance,
+}
+
+impl JobKind {
+    /// Returns the canonical snake_case wire and storage representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateInstance => "create_instance",
+            Self::StartInstance => "start_instance",
+            Self::StopInstance => "stop_instance",
+            Self::RestartInstance => "restart_instance",
+            Self::DeleteInstance => "delete_instance",
+        }
+    }
+}
+
+impl fmt::Display for JobKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobKind {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "create_instance" => Ok(Self::CreateInstance),
+            "start_instance" => Ok(Self::StartInstance),
+            "stop_instance" => Ok(Self::StopInstance),
+            "restart_instance" => Ok(Self::RestartInstance),
+            "delete_instance" => Ok(Self::DeleteInstance),
+            _ => Err(DomainError::InvalidJobKind {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Lifecycle action requested via `POST /api/v1/instances/{id}/actions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceAction {
+    /// Start a managed instance.
+    Start,
+    /// Stop a managed instance.
+    Stop,
+    /// Restart a managed instance.
+    Restart,
+    /// Delete a managed instance container.
+    Delete,
+}
+
+impl InstanceAction {
+    /// Returns the canonical snake_case wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Delete => "delete",
+        }
+    }
+
+    /// Maps the requested action to its corresponding [`JobKind`].
+    #[must_use]
+    pub const fn into_job_kind(self) -> JobKind {
+        match self {
+            Self::Start => JobKind::StartInstance,
+            Self::Stop => JobKind::StopInstance,
+            Self::Restart => JobKind::RestartInstance,
+            Self::Delete => JobKind::DeleteInstance,
+        }
+    }
+}
+
+impl fmt::Display for InstanceAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InstanceAction {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "start" => Ok(Self::Start),
+            "stop" => Ok(Self::Stop),
+            "restart" => Ok(Self::Restart),
+            "delete" => Ok(Self::Delete),
+            _ => Err(DomainError::InvalidInstanceAction {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Request body for `POST /api/v1/instances/{id}/actions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InstanceActionRequest {
+    /// Lifecycle action to perform on the managed instance.
+    pub action: InstanceAction,
+}
+
+/// Response body returned by `POST /api/v1/instances/{id}/actions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct InstanceActionResponse {
+    /// Enqueued (or idempotently replayed) lifecycle job.
+    pub job: JobSummary,
+}
+
+/// Response body returned by `POST /api/v1/instances`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CreateInstanceResponse {
+    /// Newly registered managed instance summary.
+    pub instance: InstanceSummary,
+    /// Enqueued (or idempotently replayed) `create_instance` job.
+    pub job: JobSummary,
+}
+
+/// Public representation of a lifecycle job returned by `GET /api/v1/jobs/{id}` and mutation routes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct JobSummary {
+    /// Unique job identifier.
+    pub id: String,
+    /// Typed lifecycle operation kind.
+    pub kind: JobKind,
+    /// Target node UUID executing this job.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Target deterministic instance identifier, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<InstanceId>,
+    /// Current durable job status.
+    pub status: JobStatus,
+    /// Per-node idempotency key associated with this job.
+    pub idempotency_key: String,
+    /// Number of times a node agent has claimed this job.
+    pub attempts: u32,
+    /// Human-readable error message when `status` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Structured result payload reported on completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<serde_json::Value>,
+    /// UTC timestamp when the job was created.
+    pub created_at: DateTime<Utc>,
+    /// UTC timestamp when the job was last claimed by a node agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// UTC timestamp when the job reached a terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Typed job dispatched to a node agent inside [`HeartbeatAck`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentJob {
+    /// Unique job identifier.
+    pub id: String,
+    /// Typed lifecycle operation kind.
+    pub kind: JobKind,
+    /// Target node UUID.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Target deterministic instance identifier, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Serialized JSON payload matching [`Self::kind`].
+    pub payload_json: String,
+}
+
+/// Typed JSON payload serialized in [`AgentJob::payload_json`] for [`JobKind::CreateInstance`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CreateInstanceJobPayload {
+    /// Deterministic instance identifier (`<node_id>:<name>`).
+    pub instance_id: InstanceId,
+    /// Spec revision number being provisioned.
+    pub revision: u32,
+    /// Validated declarative instance specification.
+    pub spec: InstanceSpec,
+}
+
+/// Typed JSON payload serialized in [`AgentJob::payload_json`] for start/stop/restart/delete jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InstanceActionJobPayload {
+    /// Deterministic instance identifier (`<node_id>:<name>`).
+    pub instance_id: InstanceId,
+    /// Container name on the hosting node.
+    pub name: String,
+}
+
+/// Terminal execution status reported by a node agent in [`JobResultRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobResultStatus {
+    /// Job completed successfully.
+    Succeeded,
+    /// Job failed with an error.
+    Failed,
+}
+
+impl From<JobResultStatus> for JobStatus {
+    fn from(value: JobResultStatus) -> Self {
+        match value {
+            JobResultStatus::Succeeded => Self::Succeeded,
+            JobResultStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Request body posted by a node agent to `POST /api/v1/agents/jobs/{job_id}/result`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct JobResultRequest {
+    /// Node UUID reporting the outcome (must match the job's target node).
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Terminal execution status (`succeeded` or `failed`).
+    pub status: JobResultStatus,
+    /// Optional structured execution output (for example container ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<serde_json::Value>,
+    /// Human-readable error detail when `status` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Acknowledgement body returned by `POST /api/v1/agents/heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HeartbeatAck {
+    /// Indicates the heartbeat was accepted.
+    pub ok: bool,
+    /// Zero or more claimed jobs assigned to this node for sequential execution.
+    #[serde(default)]
+    pub jobs: Vec<AgentJob>,
+}
+
+impl HeartbeatAck {
+    /// Constructs a successful [`HeartbeatAck`] with the given claimed jobs.
+    #[must_use]
+    pub const fn ok(jobs: Vec<AgentJob>) -> Self {
+        Self { ok: true, jobs }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn valid_input(node_id: NodeId) -> CreateInstanceRequest {
+        CreateInstanceRequest {
+            name: "hermes-pilot-1".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            host_port: 19120,
+            data_dir: Some("hermes-pilot-1".to_owned()),
+            memory_bytes: Some(2 * 1024 * 1024 * 1024),
+            cpus: Some(1.5),
+            shm_bytes: Some(64 * 1024 * 1024),
+            env: BTreeMap::from([("HERMES_MODE".to_owned(), "desktop".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn validates_instance_name_and_port_bounds() {
+        assert!(validate_instance_name("a").is_ok());
+        assert!(validate_instance_name("hermes-01").is_ok());
+        assert!(validate_instance_name(&"a".repeat(31)).is_ok());
+
+        for bad in [
+            "",
+            "-leading-hyphen",
+            "UpperCase",
+            "has_underscore",
+            "has space",
+            "has/slash",
+            &"a".repeat(32),
+        ] {
+            assert!(
+                validate_instance_name(bad).is_err(),
+                "name {bad:?} must be rejected"
+            );
+        }
+
+        assert!(validate_host_port(1024).is_ok());
+        assert!(validate_host_port(65535).is_ok());
+        assert!(validate_host_port(0).is_err());
+        assert!(validate_host_port(80).is_err());
+        assert!(validate_host_port(1023).is_err());
+    }
+
+    #[test]
+    fn instance_spec_validates_fields_and_rejects_bad_values() {
+        let node_id = Uuid::new_v4();
+        let spec = InstanceSpec::from_input(valid_input(node_id)).expect("valid spec");
+        assert_eq!(spec.name, "hermes-pilot-1");
+        assert_eq!(
+            spec.instance_id(),
+            InstanceId::deterministic(node_id, "hermes-pilot-1")
+        );
+
+        let mut bad_image = valid_input(node_id);
+        bad_image.image = "  ".to_owned();
+        assert!(InstanceSpec::from_input(bad_image).is_err());
+
+        let mut bad_dir = valid_input(node_id);
+        bad_dir.data_dir = Some("../escape".to_owned());
+        assert!(InstanceSpec::from_input(bad_dir).is_err());
+
+        let mut bad_mem = valid_input(node_id);
+        bad_mem.memory_bytes = Some(0);
+        assert!(InstanceSpec::from_input(bad_mem).is_err());
+
+        let mut bad_cpus = valid_input(node_id);
+        bad_cpus.cpus = Some(f64::NAN);
+        assert!(InstanceSpec::from_input(bad_cpus).is_err());
+
+        let mut bad_env = valid_input(node_id);
+        bad_env.env.insert("BAD=KEY".to_owned(), "v".to_owned());
+        assert!(InstanceSpec::from_input(bad_env).is_err());
+    }
+
+    #[test]
+    fn job_and_action_enums_roundtrip_snake_case() {
+        for status in [
+            JobStatus::Pending,
+            JobStatus::Running,
+            JobStatus::Succeeded,
+            JobStatus::Failed,
+        ] {
+            let parsed: JobStatus = status.as_str().parse().expect("parse JobStatus");
+            assert_eq!(parsed, status);
+            assert_eq!(
+                serde_json::to_string(&status).expect("serialize JobStatus"),
+                format!("\"{}\"", status.as_str())
+            );
+        }
+
+        for kind in [
+            JobKind::CreateInstance,
+            JobKind::StartInstance,
+            JobKind::StopInstance,
+            JobKind::RestartInstance,
+            JobKind::DeleteInstance,
+        ] {
+            let parsed: JobKind = kind.as_str().parse().expect("parse JobKind");
+            assert_eq!(parsed, kind);
+            assert_eq!(
+                serde_json::to_string(&kind).expect("serialize JobKind"),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
+
+        for (action, expected_kind) in [
+            (InstanceAction::Start, JobKind::StartInstance),
+            (InstanceAction::Stop, JobKind::StopInstance),
+            (InstanceAction::Restart, JobKind::RestartInstance),
+            (InstanceAction::Delete, JobKind::DeleteInstance),
+        ] {
+            assert_eq!(action.into_job_kind(), expected_kind);
+            let parsed: InstanceAction = action.as_str().parse().expect("parse InstanceAction");
+            assert_eq!(parsed, action);
+        }
+    }
+
+    #[test]
+    fn heartbeat_ack_defaults_empty_jobs_when_omitted() {
+        let ack: HeartbeatAck =
+            serde_json::from_str(r#"{"ok":true}"#).expect("deserialize legacy ok ack");
+        assert!(ack.ok);
+        assert!(ack.jobs.is_empty());
+    }
+}

@@ -1,7 +1,7 @@
 //! CLI arguments and environment configuration for `backplane-agent`.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use clap::Parser;
 use uuid::Uuid;
@@ -14,19 +14,22 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 10;
 /// Maximum exponential backoff delay between failed heartbeat attempts in seconds.
 pub const MAX_BACKOFF_SECS: u64 = 60;
 
+/// Default root directory under which Backplane-managed instance volumes are created.
+pub const DEFAULT_DATA_ROOT: &str = "/home/somhairle/backplane/data/instances";
+
 /// Configuration parsed from CLI flags and `BACKPLANE_*` environment variables.
 #[derive(Clone, Parser)]
 #[command(
     name = "backplane-agent",
     version,
-    about = "Backplane node agent: discovers local Hermes containers and reports heartbeats"
+    about = "Backplane node agent: discovers local Hermes containers, reports heartbeats, and executes typed lifecycle jobs"
 )]
 pub struct AgentConfig {
     /// Base URL of the Backplane control plane (for example `http://127.0.0.1:8080`).
     #[arg(long, env = "BACKPLANE_CONTROL_URL")]
     pub control_url: String,
 
-    /// Bearer token used to authenticate heartbeat requests to the control plane.
+    /// Bearer token used to authenticate heartbeat and job-result requests to the control plane.
     #[arg(long, env = "BACKPLANE_AGENT_TOKEN")]
     pub agent_token: String,
 
@@ -42,11 +45,15 @@ pub struct AgentConfig {
     #[arg(long, env = "BACKPLANE_PODMAN_SOCKET")]
     pub podman_socket: Option<PathBuf>,
 
+    /// Root directory under which managed instance data volumes are allowed.
+    #[arg(long, env = "BACKPLANE_DATA_ROOT", default_value = DEFAULT_DATA_ROOT)]
+    pub data_root: PathBuf,
+
     /// Interval in seconds between consecutive heartbeats.
     #[arg(long, env = "BACKPLANE_INTERVAL_SECS", default_value_t = DEFAULT_INTERVAL_SECS)]
     pub interval_secs: u64,
 
-    /// Send a single heartbeat and exit (non-zero on failure).
+    /// Send a single heartbeat, execute any returned jobs, report results, and exit (non-zero on failure).
     #[arg(long, default_value_t = false)]
     pub once: bool,
 }
@@ -59,6 +66,7 @@ impl fmt::Debug for AgentConfig {
             .field("node_id", &self.node_id)
             .field("node_name", &self.node_name)
             .field("podman_socket", &self.podman_socket)
+            .field("data_root", &self.data_root)
             .field("interval_secs", &self.interval_secs)
             .field("once", &self.once)
             .finish()
@@ -97,6 +105,20 @@ impl AgentConfig {
             });
         }
 
+        if !self.data_root.is_absolute()
+            || self
+                .data_root
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(AgentError::InvalidConfig {
+                message: format!(
+                    "data_root '{}' must be an absolute path without '..' components",
+                    self.data_root.display()
+                ),
+            });
+        }
+
         if self.interval_secs == 0 {
             return Err(AgentError::InvalidConfig {
                 message: "interval_secs must be at least 1".to_owned(),
@@ -118,6 +140,7 @@ mod tests {
             node_id: Uuid::nil(),
             node_name: "node-01".to_owned(),
             podman_socket: None,
+            data_root: PathBuf::from(DEFAULT_DATA_ROOT),
             interval_secs: 10,
             once: true,
         }
@@ -134,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_url_empty_token_empty_name_or_zero_interval() {
+    fn rejects_invalid_url_empty_token_empty_name_bad_data_root_or_zero_interval() {
         let mut bad_url = valid_config();
         bad_url.control_url = "ftp://example.com".to_owned();
         assert!(bad_url.validate().is_err());
@@ -146,6 +169,14 @@ mod tests {
         let mut empty_name = valid_config();
         empty_name.node_name = String::new();
         assert!(empty_name.validate().is_err());
+
+        let mut rel_root = valid_config();
+        rel_root.data_root = PathBuf::from("relative/instances");
+        assert!(rel_root.validate().is_err());
+
+        let mut parent_root = valid_config();
+        parent_root.data_root = PathBuf::from("/var/lib/backplane/../escape");
+        assert!(parent_root.validate().is_err());
 
         let mut zero_interval = valid_config();
         zero_interval.interval_secs = 0;

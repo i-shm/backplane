@@ -138,6 +138,7 @@ impl HostPlatform for LinuxPlatform {
                 "systemd_user".to_owned(),
                 "quadlet".to_owned(),
                 "container_discovery".to_owned(),
+                "container_lifecycle".to_owned(),
             ],
             limitations: Vec::new(),
         }

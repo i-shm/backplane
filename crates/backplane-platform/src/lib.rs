@@ -17,14 +17,17 @@ use std::sync::Arc;
 
 pub use backplane_domain::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
 pub use error::PlatformError;
-pub use fake::{FakeIngressConnector, FakePlatform, FakeRuntime, FakeServiceManager};
+pub use fake::{
+    FakeIngressConnector, FakePlatform, FakeRuntime, FakeRuntimeCall, FakeServiceManager,
+};
 pub use freebsd::FreebsdPlatform;
 pub use linux::LinuxPlatform;
 pub use macos::MacosPlatform;
 pub use podman::PodmanRuntime;
 pub use types::{
-    HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities, RuntimeContainer,
-    RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
+    CreateContainerSpec, HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities,
+    RuntimeContainer, RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
+    validate_create_container_spec, verify_managed_labels,
 };
 pub use windows::WindowsPlatform;
 
@@ -81,6 +84,64 @@ pub trait ContainerRuntime: fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns [`PlatformError`] if the container is missing or the runtime fails.
     async fn inspect_container(&self, id: &str) -> Result<RuntimeContainer, PlatformError>;
+
+    /// Creates a new Backplane-managed container and returns its runtime container identifier.
+    ///
+    /// Implementations must require `backplane.managed=true`, `backplane.instance-id`,
+    /// and `backplane.node-id` in `spec.labels`.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if validation fails or container creation is rejected.
+    async fn create_container(&self, spec: &CreateContainerSpec) -> Result<String, PlatformError>;
+
+    /// Starts a Backplane-managed container after verifying its ownership labels.
+    ///
+    /// Starting an already-running managed container succeeds idempotently.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, or transport/API errors.
+    async fn start_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+    ) -> Result<(), PlatformError>;
+
+    /// Stops a Backplane-managed container after verifying its ownership labels.
+    ///
+    /// Stopping an already-stopped managed container succeeds idempotently.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, or transport/API errors.
+    async fn stop_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+    ) -> Result<(), PlatformError>;
+
+    /// Restarts a Backplane-managed container after verifying its ownership labels.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, or transport/API errors.
+    async fn restart_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+    ) -> Result<(), PlatformError>;
+
+    /// Removes a Backplane-managed container after verifying its ownership labels.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, or transport/API errors.
+    async fn remove_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        force: bool,
+    ) -> Result<(), PlatformError>;
 }
 
 /// Host service supervision abstraction (`systemd`, `launchd`, Windows SCM, `rc.d`).

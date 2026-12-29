@@ -3,4 +3,6 @@
 pub mod fleet;
 pub mod health;
 pub mod heartbeat;
+pub mod instances;
+pub mod jobs;
 pub mod openapi;

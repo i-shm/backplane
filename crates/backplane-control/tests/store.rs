@@ -1,11 +1,12 @@
-//! Integration tests for SQLite heartbeat upserts, stale-node degradation, and name conflicts.
+//! Integration tests for SQLite heartbeat upserts, stale-node degradation, lifecycle jobs, and managed reconciliation.
 
 use std::collections::BTreeMap;
 
 use backplane_control::db::{DEFAULT_STALE_AFTER_SECS, Store};
 use backplane_control::error::StoreError;
 use backplane_domain::{
-    AgentHeartbeat, HealthStatus, InstanceId, InstanceState, NodeFacts, NodeStatus, OsFamily,
+    AgentHeartbeat, CreateInstanceRequest, HealthStatus, InstanceAction, InstanceId, InstanceState,
+    JobKind, JobResultRequest, JobResultStatus, JobStatus, NodeFacts, NodeStatus, OsFamily,
     PlatformCapabilities, PortMapping, ReportedInstance, RuntimeKind, SupportTier,
 };
 use chrono::{Duration, Utc};
@@ -47,6 +48,20 @@ fn sample_heartbeat(
         },
         platform: sample_platform(),
         instances,
+    }
+}
+
+fn sample_create_request(node_id: Uuid, name: &str, port: u16) -> CreateInstanceRequest {
+    CreateInstanceRequest {
+        name: name.to_owned(),
+        node_id,
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        host_port: port,
+        data_dir: None,
+        memory_bytes: Some(2 * 1024 * 1024 * 1024),
+        cpus: Some(1.0),
+        shm_bytes: Some(64 * 1024 * 1024),
+        env: BTreeMap::from([("HERMES_MODE".to_owned(), "desktop".to_owned())]),
     }
 }
 
@@ -116,6 +131,8 @@ async fn upsert_heartbeat_is_idempotent_and_replaces_removed_instances() {
         snap1.instances[0].id,
         InstanceId::deterministic(node_id, "hermes-alpha")
     );
+    assert!(!snap1.instances[0].managed);
+    assert_eq!(snap1.instances[0].revision, 0);
     assert_eq!(snap1.instances[0].ports.len(), 1);
     assert_eq!(
         snap1.nodes[0].platform.as_ref().map(|p| p.tier),
@@ -220,4 +237,470 @@ async fn rejects_duplicate_node_name_for_different_node_id() {
         .await
         .expect_err("second node with same name must fail");
     assert!(matches!(err, StoreError::NodeNameConflict { .. }));
+}
+
+#[tokio::test]
+async fn create_instance_validation_idempotency_and_duplicate_rejection() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    // Missing node must fail.
+    let missing_node = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-new", 19120),
+            "key-missing-node",
+            t0,
+        )
+        .await;
+    assert!(matches!(missing_node, Err(StoreError::NodeNotFound { .. })));
+
+    // Register node with an unmanaged discovered container.
+    let hb = sample_heartbeat(
+        node_id,
+        "node-lifecycle",
+        vec![ReportedInstance {
+            name: "hermes-dai".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            state: InstanceState::Running,
+            status_text: Some("Up 1h".to_owned()),
+            health: HealthStatus::Healthy,
+            ports: Vec::new(),
+            url: None,
+        }],
+    );
+    store.upsert_heartbeat(&hb, t0).await.expect("upsert node");
+
+    // Bad name and low port rejected.
+    assert!(matches!(
+        store
+            .enqueue_create_instance(
+                sample_create_request(node_id, "Bad_Name", 19120),
+                "k-bad-name",
+                t0,
+            )
+            .await,
+        Err(StoreError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        store
+            .enqueue_create_instance(
+                sample_create_request(node_id, "hermes-low-port", 80),
+                "k-low-port",
+                t0,
+            )
+            .await,
+        Err(StoreError::InvalidSpec(_))
+    ));
+
+    // Colliding with existing unmanaged container name rejected.
+    assert!(matches!(
+        store
+            .enqueue_create_instance(
+                sample_create_request(node_id, "hermes-dai", 19121),
+                "k-dup-unmanaged",
+                t0,
+            )
+            .await,
+        Err(StoreError::InstanceAlreadyExists { .. })
+    ));
+
+    // Valid create enqueues job and sets managed metadata.
+    let created = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-pilot", 19122),
+            "create-key-1",
+            t0,
+        )
+        .await
+        .expect("enqueue create");
+    assert!(created.instance.managed);
+    assert_eq!(created.instance.revision, 1);
+    assert_eq!(created.instance.desired_state.as_deref(), Some("running"));
+    assert_eq!(
+        created.instance.last_job_id.as_deref(),
+        Some(created.job.id.as_str())
+    );
+    assert_eq!(created.job.kind, JobKind::CreateInstance);
+    assert_eq!(created.job.status, JobStatus::Pending);
+
+    // Replaying same idempotency key returns identical job without duplicate.
+    let replayed = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-pilot", 19122),
+            "create-key-1",
+            t0 + Duration::seconds(1),
+        )
+        .await
+        .expect("idempotent replay");
+    assert_eq!(replayed.job.id, created.job.id);
+    assert_eq!(replayed.instance.id, created.instance.id);
+
+    // Different idempotency key with same name rejected as duplicate.
+    let dup = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-pilot", 19123),
+            "create-key-2",
+            t0 + Duration::seconds(2),
+        )
+        .await;
+    assert!(matches!(dup, Err(StoreError::InstanceAlreadyExists { .. })));
+}
+
+#[tokio::test]
+async fn claim_complete_actions_and_heartbeat_reconciliation_for_managed_instances() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let other_node = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    let unmanaged = ReportedInstance {
+        name: "hermes-legacy".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        state: InstanceState::Running,
+        status_text: Some("Up 1h".to_owned()),
+        health: HealthStatus::Healthy,
+        ports: Vec::new(),
+        url: None,
+    };
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(node_id, "node-1", vec![unmanaged.clone()]),
+            t0,
+        )
+        .await
+        .expect("seed node");
+
+    // Actions on unmanaged container must fail.
+    let unmanaged_id = InstanceId::deterministic(node_id, "hermes-legacy");
+    let unmanaged_err = store
+        .enqueue_instance_action(unmanaged_id.as_str(), InstanceAction::Stop, "act-unm", t0)
+        .await;
+    assert!(matches!(
+        unmanaged_err,
+        Err(StoreError::InstanceUnmanaged { .. })
+    ));
+
+    // Enqueue two creates to test FIFO claim order.
+    let c1 = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-first", 19130),
+            "k-c1",
+            t0 + Duration::seconds(1),
+        )
+        .await
+        .expect("create first");
+    let c2 = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-second", 19131),
+            "k-c2",
+            t0 + Duration::seconds(2),
+        )
+        .await
+        .expect("create second");
+
+    // Heartbeat without managed containers yet must preserve pending managed rows.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(node_id, "node-1", vec![unmanaged.clone()]),
+            t0 + Duration::seconds(3),
+        )
+        .await
+        .expect("heartbeat while pending");
+
+    let snap_pending = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(3),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot pending");
+    assert_eq!(snap_pending.instances.len(), 3);
+
+    // Claim oldest pending job first.
+    let claimed1 = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(4))
+        .await
+        .expect("claim 1")
+        .expect("job 1 claimed");
+    assert_eq!(claimed1.id, c1.job.id);
+    assert_eq!(claimed1.kind, JobKind::CreateInstance);
+
+    let job1_running = store
+        .get_job(&claimed1.id)
+        .await
+        .expect("get job 1")
+        .expect("job 1 exists");
+    assert_eq!(job1_running.status, JobStatus::Running);
+    assert_eq!(job1_running.attempts, 1);
+    assert!(job1_running.started_at.is_some());
+
+    // Wrong node cannot complete job.
+    let wrong_node_err = store
+        .complete_job(
+            &claimed1.id,
+            &JobResultRequest {
+                node_id: other_node,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(5),
+        )
+        .await;
+    assert!(matches!(
+        wrong_node_err,
+        Err(StoreError::JobNodeMismatch { .. })
+    ));
+
+    // Complete job 1 succeeded.
+    let done1 = store
+        .complete_job(
+            &claimed1.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: Some(serde_json::json!({"container_id": "cid-first"})),
+                error: None,
+            },
+            t0 + Duration::seconds(5),
+        )
+        .await
+        .expect("complete job 1");
+    assert_eq!(done1.status, JobStatus::Succeeded);
+    assert!(done1.finished_at.is_some());
+
+    // Completing an already succeeded job is rejected.
+    let repeat_err = store
+        .complete_job(
+            &claimed1.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(6),
+        )
+        .await;
+    assert!(matches!(repeat_err, Err(StoreError::JobNotRunning { .. })));
+
+    // Claim and fail job 2.
+    let claimed2 = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(6))
+        .await
+        .expect("claim 2")
+        .expect("job 2 claimed");
+    assert_eq!(claimed2.id, c2.job.id);
+    assert!(
+        store
+            .claim_next_job_for_node(node_id, t0 + Duration::seconds(6))
+            .await
+            .expect("claim empty")
+            .is_none()
+    );
+
+    let done2 = store
+        .complete_job(
+            &claimed2.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Failed,
+                result: None,
+                error: Some("image pull failed".to_owned()),
+            },
+            t0 + Duration::seconds(7),
+        )
+        .await
+        .expect("fail job 2");
+    assert_eq!(done2.status, JobStatus::Failed);
+    assert_eq!(done2.error.as_deref(), Some("image pull failed"));
+
+    // Heartbeat reporting hermes-first preserves managed metadata while updating actual health.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(
+                node_id,
+                "node-1",
+                vec![
+                    unmanaged.clone(),
+                    ReportedInstance {
+                        name: "hermes-first".to_owned(),
+                        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+                        state: InstanceState::Running,
+                        status_text: Some("Up 10s (healthy)".to_owned()),
+                        health: HealthStatus::Healthy,
+                        ports: Vec::new(),
+                        url: None,
+                    },
+                ],
+            ),
+            t0 + Duration::seconds(8),
+        )
+        .await
+        .expect("heartbeat with managed container");
+
+    let snap_after_hb = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(8),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after hb");
+    let first = snap_after_hb
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-first")
+        .expect("hermes-first present");
+    assert!(first.managed);
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.desired_state.as_deref(), Some("running"));
+    assert_eq!(first.health, HealthStatus::Healthy);
+
+    // Heartbeat omitting hermes-first marks it degraded without wiping managed metadata.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(node_id, "node-1", vec![unmanaged.clone()]),
+            t0 + Duration::seconds(9),
+        )
+        .await
+        .expect("heartbeat missing managed container");
+    let snap_missing = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(9),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot missing managed");
+    let missing_first = snap_missing
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-first")
+        .expect("managed row preserved");
+    assert!(missing_first.managed);
+    assert_eq!(missing_first.state, InstanceState::Degraded);
+    assert_eq!(missing_first.health, HealthStatus::Unknown);
+
+    // Action concurrency & idempotency + delete hiding from fleet.
+    let stop_job = store
+        .enqueue_instance_action(
+            c1.instance.id.as_str(),
+            InstanceAction::Stop,
+            "stop-key-1",
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .expect("enqueue stop");
+    let stop_replay = store
+        .enqueue_instance_action(
+            c1.instance.id.as_str(),
+            InstanceAction::Stop,
+            "stop-key-1",
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .expect("replay stop");
+    assert_eq!(stop_replay.id, stop_job.id);
+
+    let concurrent = store
+        .enqueue_instance_action(
+            c1.instance.id.as_str(),
+            InstanceAction::Restart,
+            "restart-key-concurrent",
+            t0 + Duration::seconds(10),
+        )
+        .await;
+    assert!(matches!(
+        concurrent,
+        Err(StoreError::JobAlreadyInProgress { .. })
+    ));
+
+    let claimed_stop = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(11))
+        .await
+        .expect("claim stop")
+        .expect("stop job");
+    store
+        .complete_job(
+            &claimed_stop.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(12),
+        )
+        .await
+        .expect("complete stop");
+
+    let del_job = store
+        .enqueue_instance_action(
+            c1.instance.id.as_str(),
+            InstanceAction::Delete,
+            "del-key-1",
+            t0 + Duration::seconds(13),
+        )
+        .await
+        .expect("enqueue delete");
+    let claimed_del = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(14))
+        .await
+        .expect("claim delete")
+        .expect("delete job");
+    assert_eq!(claimed_del.id, del_job.id);
+    store
+        .complete_job(
+            &claimed_del.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(15),
+        )
+        .await
+        .expect("complete delete");
+
+    let snap_deleted = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(15),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after delete");
+    assert!(
+        snap_deleted
+            .instances
+            .iter()
+            .all(|i| i.name != "hermes-first"),
+        "deleted managed instance must be hidden from fleet"
+    );
+
+    // Actions on deleted instance return InstanceNotFound.
+    let post_del_action = store
+        .enqueue_instance_action(
+            c1.instance.id.as_str(),
+            InstanceAction::Start,
+            "start-after-del",
+            t0 + Duration::seconds(16),
+        )
+        .await;
+    assert!(matches!(
+        post_del_action,
+        Err(StoreError::InstanceNotFound { .. })
+    ));
+
+    // Re-creating the same name after deletion succeeds cleanly.
+    let recreated = store
+        .enqueue_create_instance(
+            sample_create_request(node_id, "hermes-first", 19135),
+            "k-recreate",
+            t0 + Duration::seconds(17),
+        )
+        .await
+        .expect("recreate deleted name");
+    assert_eq!(recreated.instance.revision, 1);
+    assert!(recreated.instance.managed);
 }

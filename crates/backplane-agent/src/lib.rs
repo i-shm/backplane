@@ -1,22 +1,35 @@
-//! Backplane node agent library: platform discovery, heartbeat construction, and run loop.
+//! Backplane node agent library: platform discovery, heartbeat construction, job execution, and run loop.
 
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod jobs;
 pub mod report;
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use backplane_domain::AgentHeartbeat;
+use backplane_domain::{AgentHeartbeat, JobResultStatus};
 use backplane_platform::{HostPlatform, detect_platform_with_socket};
 use chrono::Utc;
 
 use crate::client::HeartbeatClient;
 use crate::config::{AgentConfig, MAX_BACKOFF_SECS};
 use crate::error::AgentError;
+use crate::jobs::execute_job;
 use crate::report::{HeartbeatContext, build_heartbeat, next_backoff};
+
+/// Outcome of a single heartbeat delivery and sequential job execution cycle.
+#[derive(Debug, Clone)]
+pub struct HeartbeatCycleReport {
+    /// Heartbeat payload delivered to the control plane.
+    pub heartbeat: AgentHeartbeat,
+    /// Number of claimed jobs received and processed during this cycle.
+    pub jobs_processed: usize,
+    /// Pairs of `(job_id, error_message)` for jobs that failed execution (after reporting failure).
+    pub failed_jobs: Vec<(String, String)>,
+}
 
 /// Constructs the runtime [`HostPlatform`] for the current host, honoring any socket override.
 #[must_use]
@@ -24,15 +37,18 @@ pub fn build_platform(config: &AgentConfig) -> Arc<dyn HostPlatform> {
     detect_platform_with_socket(config.podman_socket.clone())
 }
 
-/// Probes host facts and container runtime state once and delivers one heartbeat.
+/// Probes host facts and container runtime state once, delivers one heartbeat, executes any
+/// returned jobs sequentially, and posts each terminal job result back to the control plane.
 ///
 /// # Errors
-/// Returns [`AgentError`] if host probing, container discovery, or HTTP delivery fails.
+/// Returns [`AgentError`] if host probing, container discovery, heartbeat delivery, or job result
+/// reporting fails. Individual job execution failures are reported to the control plane and
+/// recorded in [`HeartbeatCycleReport::failed_jobs`].
 pub async fn collect_and_send_once(
     platform: &dyn HostPlatform,
     client: &HeartbeatClient,
     config: &AgentConfig,
-) -> Result<AgentHeartbeat, AgentError> {
+) -> Result<HeartbeatCycleReport, AgentError> {
     let facts = platform.probe()?;
     let runtime = platform.runtime();
     let runtime_version = runtime.version().await?;
@@ -53,17 +69,60 @@ pub async fn collect_and_send_once(
         &containers,
     );
 
-    client.send_heartbeat(&heartbeat).await?;
-    Ok(heartbeat)
+    let ack = client.send_heartbeat(&heartbeat).await?;
+    let jobs_processed = ack.jobs.len();
+    let mut failed_jobs = Vec::new();
+
+    for job in &ack.jobs {
+        tracing::info!(
+            job_id = %job.id,
+            kind = %job.kind,
+            instance_id = ?job.instance_id,
+            "executing claimed lifecycle job"
+        );
+
+        let result = execute_job(runtime.as_ref(), config, job).await;
+        if result.status == JobResultStatus::Failed {
+            let reason = result
+                .error
+                .clone()
+                .unwrap_or_else(|| "job failed".to_owned());
+            tracing::warn!(
+                job_id = %job.id,
+                kind = %job.kind,
+                error = %reason,
+                "lifecycle job execution failed; reporting failure to control plane"
+            );
+            failed_jobs.push((job.id.clone(), reason));
+        } else {
+            tracing::info!(
+                job_id = %job.id,
+                kind = %job.kind,
+                "lifecycle job succeeded; reporting completion to control plane"
+            );
+        }
+
+        client.post_job_result(&job.id, &result).await?;
+    }
+
+    Ok(HeartbeatCycleReport {
+        heartbeat,
+        jobs_processed,
+        failed_jobs,
+    })
 }
 
-/// Runs the agent heartbeat loop until `shutdown` completes (or once if `config.once` is set).
+/// Runs the agent heartbeat and job loop until `shutdown` completes (or once if `config.once` is set).
 ///
-/// Failed attempts in daemon mode retry with exponential backoff capped at 60 seconds.
-/// In `--once` mode any error is returned immediately so the CLI exits non-zero.
+/// - In daemon mode (`once == false`), transient heartbeat/reporting errors retry with exponential
+///   backoff capped at 60 seconds; failed job executions are reported to the control plane and do
+///   not crash or stall the heartbeat loop.
+/// - In `--once` mode (`once == true`), the agent sends one heartbeat, executes and reports any
+///   returned jobs, and exits non-zero (`Err`) if the heartbeat, job result POST, or any executed
+///   job failed.
 ///
 /// # Errors
-/// Returns [`AgentError`] on configuration errors, client construction errors, or failure in `--once` mode.
+/// Returns [`AgentError`] on configuration errors or any failure in `--once` mode.
 pub async fn run_agent<F>(
     platform: Arc<dyn HostPlatform>,
     config: AgentConfig,
@@ -76,13 +135,18 @@ where
     config.validate()?;
 
     if config.once {
-        let heartbeat = collect_and_send_once(platform.as_ref(), &client, &config).await?;
+        let report = collect_and_send_once(platform.as_ref(), &client, &config).await?;
         tracing::info!(
-            node_id = %heartbeat.node_id,
-            node_name = %heartbeat.node.name,
-            instances = heartbeat.instances.len(),
-            "heartbeat delivered (--once)"
+            node_id = %report.heartbeat.node_id,
+            node_name = %report.heartbeat.node.name,
+            instances = report.heartbeat.instances.len(),
+            jobs_processed = report.jobs_processed,
+            failed_jobs = report.failed_jobs.len(),
+            "heartbeat cycle finished (--once)"
         );
+        if let Some((job_id, reason)) = report.failed_jobs.into_iter().next() {
+            return Err(AgentError::JobFailed { job_id, reason });
+        }
         return Ok(());
     }
 
@@ -93,13 +157,15 @@ where
     loop {
         let sleep_duration = match collect_and_send_once(platform.as_ref(), &client, &config).await
         {
-            Ok(heartbeat) => {
+            Ok(report) => {
                 consecutive_failures = 0;
                 tracing::info!(
-                    node_id = %heartbeat.node_id,
-                    node_name = %heartbeat.node.name,
-                    instances = heartbeat.instances.len(),
-                    "heartbeat delivered"
+                    node_id = %report.heartbeat.node_id,
+                    node_name = %report.heartbeat.node.name,
+                    instances = report.heartbeat.instances.len(),
+                    jobs_processed = report.jobs_processed,
+                    failed_jobs = report.failed_jobs.len(),
+                    "heartbeat cycle completed"
                 );
                 interval
             }
@@ -111,7 +177,7 @@ where
                     retryable = err.is_retryable(),
                     retry_in_secs = delay.as_secs(),
                     error = %err,
-                    "heartbeat attempt failed"
+                    "heartbeat cycle failed"
                 );
                 delay
             }

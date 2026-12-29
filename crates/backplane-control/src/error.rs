@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use backplane_domain::ApiErrorBody;
+use backplane_domain::{ApiErrorBody, DomainError, JobStatus, NodeId};
 use thiserror::Error;
 
 /// Configuration startup errors.
@@ -35,6 +35,73 @@ pub enum StoreError {
         name: String,
         /// Existing owning node UUID string.
         existing_node_id: String,
+    },
+    /// Domain validation failed for an incoming instance specification.
+    #[error(transparent)]
+    InvalidSpec(#[from] DomainError),
+    /// Referenced node does not exist in inventory.
+    #[error("node '{node_id}' was not found")]
+    NodeNotFound {
+        /// Target node UUID.
+        node_id: NodeId,
+    },
+    /// Referenced instance does not exist (or has already been deleted).
+    #[error("instance '{instance_id}' was not found")]
+    InstanceNotFound {
+        /// Target instance identifier.
+        instance_id: String,
+    },
+    /// Another container or managed instance with the same name already exists on the node.
+    #[error("instance '{name}' already exists on node {node_id}")]
+    InstanceAlreadyExists {
+        /// Target node UUID.
+        node_id: NodeId,
+        /// Conflicting instance/container name.
+        name: String,
+    },
+    /// Lifecycle mutation was requested against an unmanaged discovered container.
+    #[error("instance '{instance_id}' is not managed by Backplane and cannot be mutated")]
+    InstanceUnmanaged {
+        /// Target unmanaged instance identifier.
+        instance_id: String,
+    },
+    /// Idempotency key was already bound to a different job kind or target.
+    #[error("idempotency key '{key}' is already associated with a different job")]
+    IdempotencyKeyConflict {
+        /// Conflicting idempotency key.
+        key: String,
+    },
+    /// Another pending or running lifecycle job is already active for this instance.
+    #[error("instance '{instance_id}' already has an active job '{active_job_id}' in progress")]
+    JobAlreadyInProgress {
+        /// Target instance identifier.
+        instance_id: String,
+        /// Identifier of the currently active job.
+        active_job_id: String,
+    },
+    /// Referenced job does not exist.
+    #[error("job '{job_id}' was not found")]
+    JobNotFound {
+        /// Target job identifier.
+        job_id: String,
+    },
+    /// Job result was submitted by a node other than the job's owner.
+    #[error("job '{job_id}' belongs to node {expected_node_id}, not {actual_node_id}")]
+    JobNodeMismatch {
+        /// Target job identifier.
+        job_id: String,
+        /// Owning node UUID.
+        expected_node_id: NodeId,
+        /// Reporting node UUID.
+        actual_node_id: NodeId,
+    },
+    /// Job result was submitted for a job that is not currently `running`.
+    #[error("job '{job_id}' is in state '{status}' and cannot accept a result")]
+    JobNotRunning {
+        /// Target job identifier.
+        job_id: String,
+        /// Current non-running status.
+        status: JobStatus,
     },
     /// Stored database row failed domain decoding.
     #[error("corrupted database record: {message}")]
@@ -129,6 +196,53 @@ impl From<StoreError> for ApiError {
             } => Self::conflict(
                 "node_name_conflict",
                 format!("node name '{name}' is already registered to node {existing_node_id}"),
+            ),
+            StoreError::InvalidSpec(domain_err) => {
+                Self::bad_request("invalid_instance_spec", domain_err.to_string())
+            }
+            StoreError::NodeNotFound { node_id } => {
+                Self::not_found(format!("node '{node_id}' was not found"))
+            }
+            StoreError::InstanceNotFound { instance_id } => {
+                Self::not_found(format!("instance '{instance_id}' was not found"))
+            }
+            StoreError::InstanceAlreadyExists { node_id, name } => Self::conflict(
+                "instance_already_exists",
+                format!("instance '{name}' already exists on node {node_id}"),
+            ),
+            StoreError::InstanceUnmanaged { instance_id } => Self::conflict(
+                "instance_unmanaged",
+                format!(
+                    "instance '{instance_id}' is not managed by Backplane and cannot be mutated"
+                ),
+            ),
+            StoreError::IdempotencyKeyConflict { key } => Self::conflict(
+                "idempotency_conflict",
+                format!("idempotency key '{key}' is already used by a different job"),
+            ),
+            StoreError::JobAlreadyInProgress {
+                instance_id,
+                active_job_id,
+            } => Self::conflict(
+                "job_in_progress",
+                format!(
+                    "instance '{instance_id}' already has an active job '{active_job_id}' in progress"
+                ),
+            ),
+            StoreError::JobNotFound { job_id } => {
+                Self::not_found(format!("job '{job_id}' was not found"))
+            }
+            StoreError::JobNodeMismatch {
+                job_id,
+                expected_node_id,
+                actual_node_id,
+            } => Self::conflict(
+                "job_node_mismatch",
+                format!("job '{job_id}' belongs to node {expected_node_id}, not {actual_node_id}"),
+            ),
+            StoreError::JobNotRunning { job_id, status } => Self::conflict(
+                "job_not_running",
+                format!("job '{job_id}' is in state '{status}' and cannot accept a result"),
             ),
             other => Self::internal(other),
         }

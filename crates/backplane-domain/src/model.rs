@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::lifecycle::InstanceManagedFields;
 use crate::platform::PlatformCapabilities;
 use crate::state::{HealthStatus, InstanceState, NodeStatus, map_podman_state};
 
@@ -239,8 +240,33 @@ pub struct InstanceSummary {
     /// Published container ports.
     #[serde(default)]
     pub ports: Vec<PortMapping>,
+    /// Whether Backplane owns and may mutate this instance.
+    #[serde(default)]
+    pub managed: bool,
+    /// Target lifecycle state requested by the control plane, if managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state: Option<String>,
+    /// Monotonic declarative spec revision number (`0` for unmanaged containers).
+    #[serde(default)]
+    pub revision: u32,
+    /// Most recent lifecycle job identifier affecting this instance, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_job_id: Option<String>,
     /// Last updated UTC timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+impl InstanceSummary {
+    /// Extracts the managed lifecycle metadata fields for this instance.
+    #[must_use]
+    pub fn managed_fields(&self) -> InstanceManagedFields {
+        InstanceManagedFields {
+            managed: self.managed,
+            desired_state: self.desired_state.clone(),
+            revision: self.revision,
+            last_job_id: self.last_job_id.clone(),
+        }
+    }
 }
 
 /// Aggregated counts for a [`FleetSnapshot`].
@@ -409,6 +435,10 @@ mod tests {
                 health: HealthStatus::Healthy,
                 url: None,
                 ports: Vec::new(),
+                managed: false,
+                desired_state: None,
+                revision: 0,
+                last_job_id: None,
                 updated_at: now,
             }],
         };

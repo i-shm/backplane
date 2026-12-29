@@ -2,11 +2,11 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Backplane Control Plane API",
-    "description": "Phase 1 read-only fleet inventory and node agent heartbeat API.",
+    "description": "Fleet inventory, managed instance lifecycle, durable jobs, and node agent heartbeat API.",
     "license": {
       "name": ""
     },
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "paths": {
     "/api/v1/agents/heartbeat": {
@@ -14,7 +14,7 @@
         "tags": [
           "agents"
         ],
-        "summary": "Accepts a node agent heartbeat and idempotently upserts node and instance inventory.",
+        "summary": "Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically\nclaims at most one pending lifecycle job for the reporting node.",
         "operationId": "postAgentHeartbeat",
         "requestBody": {
           "content": {
@@ -28,11 +28,11 @@
         },
         "responses": {
           "202": {
-            "description": "Heartbeat accepted",
+            "description": "Heartbeat accepted with zero or one claimed job",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OkResponse"
+                  "$ref": "#/components/schemas/HeartbeatAck"
                 }
               }
             }
@@ -85,6 +85,103 @@
         ]
       }
     },
+    "/api/v1/agents/jobs/{job_id}/result": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Records the terminal execution result of a `running` job reported by a node agent.",
+        "operationId": "postAgentJobResult",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Claimed job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Job result recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid job result payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Job belongs to another node or is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/fleet": {
       "get": {
         "tags": [
@@ -105,6 +202,284 @@
           },
           "401": {
             "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/instances": {
+      "post": {
+        "tags": [
+          "instances"
+        ],
+        "summary": "Enqueues creation of a new Backplane-managed Hermes instance.",
+        "description": "Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane\nderives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns\nthe existing instance and job without creating duplicates.",
+        "operationId": "postInstance",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client idempotency key (defaults to create:<node_id>:<name>)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateInstanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Managed instance create job enqueued (or existing job returned on replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateInstanceResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid instance specification or header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target node not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate instance name or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/instances/{id}/actions": {
+      "post": {
+        "tags": [
+          "instances"
+        ],
+        "summary": "Enqueues a lifecycle action (`start`, `stop`, `restart`, or `delete`) for a Backplane-managed\ninstance.",
+        "description": "Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).\nClients may supply an `Idempotency-Key` header for safe retries; if omitted, a unique key is\ngenerated per request while still enforcing at most one active job per instance.",
+        "operationId": "postInstanceAction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Deterministic instance identifier (<node_id>:<name>)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client idempotency key for safe retries",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstanceActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Lifecycle action job enqueued (or existing job returned on replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceActionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid action payload or header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Instance not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Instance is unmanaged, busy, or idempotency key conflicted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/jobs/{id}": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Returns the current status, attempts, error, and result payload of a lifecycle job.",
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Lifecycle job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job status and execution metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobSummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -221,6 +596,42 @@
           }
         }
       },
+      "AgentJob": {
+        "type": "object",
+        "description": "Typed job dispatched to a node agent inside [`HeartbeatAck`].",
+        "required": [
+          "id",
+          "kind",
+          "node_id",
+          "payload_json"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique job identifier."
+          },
+          "instance_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target deterministic instance identifier, if applicable."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/JobKind",
+            "description": "Typed lifecycle operation kind."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Target node UUID."
+          },
+          "payload_json": {
+            "type": "string",
+            "description": "Serialized JSON payload matching [`Self::kind`]."
+          }
+        }
+      },
       "ApiErrorBody": {
         "type": "object",
         "description": "Stable JSON error response envelope returned by all control-plane API errors.",
@@ -256,6 +667,98 @@
           "message": {
             "type": "string",
             "description": "Human-readable error summary."
+          }
+        }
+      },
+      "CreateInstanceRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/v1/instances` describing a new managed Hermes instance.",
+        "required": [
+          "name",
+          "node_id",
+          "image",
+          "host_port"
+        ],
+        "properties": {
+          "cpus": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional container CPU quota in fractional cores (for example `1.5`)."
+          },
+          "data_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional host data directory (relative to or strictly under the agent data root)."
+          },
+          "env": {
+            "type": "object",
+            "description": "Optional deterministic environment variables injected into the container.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "host_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Host TCP port bound on `127.0.0.1` and forwarded to container port `9120`.",
+            "minimum": 0
+          },
+          "image": {
+            "type": "string",
+            "description": "Container image reference to run."
+          },
+          "memory_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional container memory limit in bytes.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Container and instance name (`[a-z0-9][a-z0-9-]{0,30}`)."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Target node UUID that will host the container."
+          },
+          "shm_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional `/dev/shm` size limit in bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreateInstanceResponse": {
+        "type": "object",
+        "description": "Response body returned by `POST /api/v1/instances`.",
+        "required": [
+          "instance",
+          "job"
+        ],
+        "properties": {
+          "instance": {
+            "$ref": "#/components/schemas/InstanceSummary",
+            "description": "Newly registered managed instance summary."
+          },
+          "job": {
+            "$ref": "#/components/schemas/JobSummary",
+            "description": "Enqueued (or idempotently replayed) `create_instance` job."
           }
         }
       },
@@ -347,6 +850,62 @@
           "unknown"
         ]
       },
+      "HeartbeatAck": {
+        "type": "object",
+        "description": "Acknowledgement body returned by `POST /api/v1/agents/heartbeat`.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentJob"
+            },
+            "description": "Zero or more claimed jobs assigned to this node for sequential execution."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Indicates the heartbeat was accepted."
+          }
+        }
+      },
+      "InstanceAction": {
+        "type": "string",
+        "description": "Lifecycle action requested via `POST /api/v1/instances/{id}/actions`.",
+        "enum": [
+          "start",
+          "stop",
+          "restart",
+          "delete"
+        ]
+      },
+      "InstanceActionRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/instances/{id}/actions`.",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/InstanceAction",
+            "description": "Lifecycle action to perform on the managed instance."
+          }
+        }
+      },
+      "InstanceActionResponse": {
+        "type": "object",
+        "description": "Response body returned by `POST /api/v1/instances/{id}/actions`.",
+        "required": [
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobSummary",
+            "description": "Enqueued (or idempotently replayed) lifecycle job."
+          }
+        }
+      },
       "InstanceId": {
         "type": "string",
         "description": "Deterministic opaque identifier for a Hermes instance."
@@ -377,6 +936,13 @@
           "updated_at"
         ],
         "properties": {
+          "desired_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target lifecycle state requested by the control plane, if managed."
+          },
           "health": {
             "$ref": "#/components/schemas/HealthStatus",
             "description": "Current health status (`unknown` if the hosting node is offline)."
@@ -388,6 +954,17 @@
           "image": {
             "type": "string",
             "description": "Container image reference."
+          },
+          "last_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Most recent lifecycle job identifier affecting this instance, if any."
+          },
+          "managed": {
+            "type": "boolean",
+            "description": "Whether Backplane owns and may mutate this instance."
           },
           "name": {
             "type": "string",
@@ -404,6 +981,12 @@
               "$ref": "#/components/schemas/PortMapping"
             },
             "description": "Published container ports."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Monotonic declarative spec revision number (`0` for unmanaged containers).",
+            "minimum": 0
           },
           "state": {
             "$ref": "#/components/schemas/InstanceState",
@@ -427,6 +1010,156 @@
               "null"
             ],
             "description": "Optional external HTTPS URL."
+          }
+        }
+      },
+      "JobKind": {
+        "type": "string",
+        "description": "Typed operation performed by a node agent job.",
+        "enum": [
+          "create_instance",
+          "start_instance",
+          "stop_instance",
+          "restart_instance",
+          "delete_instance"
+        ]
+      },
+      "JobResultRequest": {
+        "type": "object",
+        "description": "Request body posted by a node agent to `POST /api/v1/agents/jobs/{job_id}/result`.",
+        "required": [
+          "node_id",
+          "status"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable error detail when `status` is `failed`."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Node UUID reporting the outcome (must match the job's target node)."
+          },
+          "result": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Optional structured execution output (for example container ID)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobResultStatus",
+            "description": "Terminal execution status (`succeeded` or `failed`)."
+          }
+        }
+      },
+      "JobResultStatus": {
+        "type": "string",
+        "description": "Terminal execution status reported by a node agent in [`JobResultRequest`].",
+        "enum": [
+          "succeeded",
+          "failed"
+        ]
+      },
+      "JobStatus": {
+        "type": "string",
+        "description": "Durable execution state of a lifecycle job.",
+        "enum": [
+          "pending",
+          "running",
+          "succeeded",
+          "failed"
+        ]
+      },
+      "JobSummary": {
+        "type": "object",
+        "description": "Public representation of a lifecycle job returned by `GET /api/v1/jobs/{id}` and mutation routes.",
+        "required": [
+          "id",
+          "kind",
+          "node_id",
+          "status",
+          "idempotency_key",
+          "attempts",
+          "created_at"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of times a node agent has claimed this job.",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the job was created."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable error message when `status` is `failed`."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the job reached a terminal state."
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique job identifier."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Per-node idempotency key associated with this job."
+          },
+          "instance_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InstanceId",
+                "description": "Target deterministic instance identifier, if applicable."
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/JobKind",
+            "description": "Typed lifecycle operation kind."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Target node UUID executing this job."
+          },
+          "result": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured result payload reported on completion."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the job was last claimed by a node agent."
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus",
+            "description": "Current durable job status."
           }
         }
       },
@@ -787,7 +1520,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "HTTP Bearer token authentication for node agent heartbeats"
+        "description": "HTTP Bearer token authentication for node agent heartbeats and job results"
       }
     }
   },
@@ -798,11 +1531,19 @@
     },
     {
       "name": "fleet",
-      "description": "Read-only fleet inventory"
+      "description": "Fleet inventory"
+    },
+    {
+      "name": "instances",
+      "description": "Managed instance creation and lifecycle actions"
+    },
+    {
+      "name": "jobs",
+      "description": "Durable lifecycle job status"
     },
     {
       "name": "agents",
-      "description": "Node agent heartbeat ingestion"
+      "description": "Node agent heartbeat ingestion and job reporting"
     },
     {
       "name": "openapi",

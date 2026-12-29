@@ -25,6 +25,32 @@ pub enum DomainError {
         /// The unrecognized input string.
         value: String,
     },
+    /// An unknown job status string was encountered.
+    #[error("invalid job status: {value}")]
+    InvalidJobStatus {
+        /// The unrecognized input string.
+        value: String,
+    },
+    /// An unknown job kind string was encountered.
+    #[error("invalid job kind: {value}")]
+    InvalidJobKind {
+        /// The unrecognized input string.
+        value: String,
+    },
+    /// An unknown instance action string was encountered.
+    #[error("invalid instance action: {value}")]
+    InvalidInstanceAction {
+        /// The unrecognized input string.
+        value: String,
+    },
+    /// An instance specification failed domain validation.
+    #[error("invalid instance spec field '{field}': {reason}")]
+    InvalidInstanceSpec {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Human-readable explanation of the invariant violation.
+        reason: String,
+    },
 }
 
 /// Stable JSON error response envelope returned by all control-plane API errors.

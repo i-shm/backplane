@@ -48,6 +48,28 @@ pub enum PlatformError {
         /// Identifier of the missing resource.
         resource: String,
     },
+    /// Container failed the Backplane ownership label guard (`backplane.managed=true` and matching `backplane.instance-id`).
+    #[error("container '{target}' is not managed by Backplane: {reason}")]
+    UnmanagedContainer {
+        /// Container name or identifier targeted by the rejected operation.
+        target: String,
+        /// Specific label mismatch or missing ownership metadata.
+        reason: String,
+    },
+    /// Lifecycle container specification failed platform validation.
+    #[error("invalid container specification: {reason}")]
+    InvalidSpec {
+        /// Validation failure detail.
+        reason: String,
+    },
+    /// Container runtime returned a structured HTTP error response.
+    #[error("container runtime API returned HTTP {status}: {message}")]
+    RuntimeApiError {
+        /// HTTP status code returned by the container runtime.
+        status: u16,
+        /// Parsed error message from the runtime response.
+        message: String,
+    },
     /// Underlying filesystem or system I/O error.
     #[error("platform I/O error: {0}")]
     Io(#[from] std::io::Error),

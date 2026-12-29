@@ -1,9 +1,12 @@
 //! Platform endpoints, capabilities, paths, host facts, and service/ingress descriptors.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
-use backplane_domain::{HealthStatus, PortMapping, RuntimeKind};
+use backplane_domain::{
+    HealthStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, PortMapping,
+    RuntimeKind, validate_host_port, validate_instance_name,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlatformError;
@@ -62,6 +65,19 @@ impl RuntimeCapabilities {
         }
     }
 
+    /// Capabilities for a Podman adapter supporting managed container lifecycle operations.
+    #[must_use]
+    pub const fn podman_lifecycle() -> Self {
+        Self {
+            list_containers: true,
+            inspect_container: true,
+            lifecycle: true,
+            logs: false,
+            volumes: true,
+            quotas: true,
+        }
+    }
+
     /// Capabilities for a descriptor-only stub runtime.
     #[must_use]
     pub const fn none() -> Self {
@@ -112,6 +128,155 @@ pub struct RuntimeContainer {
     /// Container labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+/// Typed specification for creating a Backplane-managed Hermes container.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateContainerSpec {
+    /// Container name (`[a-z0-9][a-z0-9-]{0,30}`).
+    pub name: String,
+    /// Container image reference.
+    pub image: String,
+    /// Container labels (must include `backplane.managed=true`, `backplane.instance-id`, and `backplane.node-id`).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Container environment variables.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Host TCP port bound on `127.0.0.1` and forwarded to container port `9120/tcp`.
+    pub host_port: u16,
+    /// Absolute host directory mounted into the container at `/opt/data`.
+    pub data_dir: PathBuf,
+    /// Optional container memory limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional container CPU quota in fractional cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional `/dev/shm` size limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+}
+
+/// Enforces the Backplane managed-container safety boundary before mutating any container.
+///
+/// Requires `backplane.managed=true` and an exact match on `backplane.instance-id`.
+///
+/// # Errors
+/// Returns [`PlatformError::UnmanagedContainer`] if either ownership label is missing or mismatched.
+pub fn verify_managed_labels(
+    container: &RuntimeContainer,
+    expected_instance_id: &str,
+) -> Result<(), PlatformError> {
+    let is_managed =
+        container.labels.get(LABEL_MANAGED).map(String::as_str) == Some(LABEL_MANAGED_TRUE);
+    if !is_managed {
+        return Err(PlatformError::UnmanagedContainer {
+            target: container.name.clone(),
+            reason: format!(
+                "missing or invalid label '{LABEL_MANAGED}' (expected '{LABEL_MANAGED_TRUE}')"
+            ),
+        });
+    }
+
+    let actual_instance_id = container.labels.get(LABEL_INSTANCE_ID).map(String::as_str);
+    if actual_instance_id != Some(expected_instance_id) {
+        return Err(PlatformError::UnmanagedContainer {
+            target: container.name.clone(),
+            reason: format!(
+                "label '{LABEL_INSTANCE_ID}' mismatch: expected '{expected_instance_id}', found {actual_instance_id:?}"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates a [`CreateContainerSpec`] before sending it to a container runtime.
+///
+/// # Errors
+/// Returns [`PlatformError::InvalidSpec`] when required labels, ports, limits, or paths are invalid.
+pub fn validate_create_container_spec(spec: &CreateContainerSpec) -> Result<(), PlatformError> {
+    validate_instance_name(&spec.name).map_err(|err| PlatformError::InvalidSpec {
+        reason: err.to_string(),
+    })?;
+
+    if spec.image.trim().is_empty() || spec.image.chars().any(char::is_whitespace) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "image must be non-empty and contain no whitespace".to_owned(),
+        });
+    }
+
+    validate_host_port(spec.host_port).map_err(|err| PlatformError::InvalidSpec {
+        reason: err.to_string(),
+    })?;
+
+    if !spec.data_dir.is_absolute() {
+        return Err(PlatformError::InvalidSpec {
+            reason: format!(
+                "data_dir '{}' must be an absolute path",
+                spec.data_dir.display()
+            ),
+        });
+    }
+    if spec
+        .data_dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(PlatformError::InvalidSpec {
+            reason: "data_dir must not contain '..' path components".to_owned(),
+        });
+    }
+
+    if spec.labels.get(LABEL_MANAGED).map(String::as_str) != Some(LABEL_MANAGED_TRUE) {
+        return Err(PlatformError::InvalidSpec {
+            reason: format!("create spec must set label {LABEL_MANAGED}={LABEL_MANAGED_TRUE}"),
+        });
+    }
+
+    if !spec
+        .labels
+        .get(LABEL_INSTANCE_ID)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(PlatformError::InvalidSpec {
+            reason: format!("create spec must set non-empty label {LABEL_INSTANCE_ID}"),
+        });
+    }
+
+    if !spec
+        .labels
+        .get(LABEL_NODE_ID)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(PlatformError::InvalidSpec {
+            reason: format!("create spec must set non-empty label {LABEL_NODE_ID}"),
+        });
+    }
+
+    if spec.memory_bytes == Some(0) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "memory_bytes must be greater than zero".to_owned(),
+        });
+    }
+
+    if spec
+        .cpus
+        .is_some_and(|cpus| !cpus.is_finite() || cpus <= 0.0)
+    {
+        return Err(PlatformError::InvalidSpec {
+            reason: "cpus must be finite and greater than zero".to_owned(),
+        });
+    }
+
+    if spec.shm_bytes == Some(0) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "shm_bytes must be greater than zero".to_owned(),
+        });
+    }
+
+    Ok(())
 }
 
 /// Host hardware and identity facts probed by [`crate::SystemProbe`].
@@ -246,6 +411,58 @@ impl ContainerRuntime for UnsupportedRuntime {
     async fn inspect_container(&self, _id: &str) -> Result<RuntimeContainer, PlatformError> {
         Err(PlatformError::UnsupportedOperation {
             operation: "runtime.inspect_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn create_container(&self, _spec: &CreateContainerSpec) -> Result<String, PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.create_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn start_container(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.start_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn stop_container(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.stop_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn restart_container(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.restart_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn remove_container(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+        _force: bool,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.remove_container".to_owned(),
             reason: self.reason.clone(),
         })
     }

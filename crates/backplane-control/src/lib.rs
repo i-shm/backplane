@@ -48,6 +48,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let (agent_router, _) = OpenApiRouter::<AppState>::new()
         .routes(utoipa_routes!(routes::heartbeat::post_heartbeat))
+        .routes(utoipa_routes!(routes::jobs::post_job_result))
         .split_for_parts();
     let agent_router = agent_router.route_layer(middleware::from_fn_with_state(
         state.clone(),
@@ -56,6 +57,9 @@ pub fn build_router(state: AppState) -> Router {
 
     let (admin_router, _) = OpenApiRouter::<AppState>::new()
         .routes(utoipa_routes!(routes::fleet::get_fleet))
+        .routes(utoipa_routes!(routes::instances::post_instance))
+        .routes(utoipa_routes!(routes::instances::post_instance_action))
+        .routes(utoipa_routes!(routes::jobs::get_job))
         .routes(utoipa_routes!(routes::openapi::get_openapi))
         .split_for_parts();
     let admin_router = admin_router.route_layer(middleware::from_fn_with_state(

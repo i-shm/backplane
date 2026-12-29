@@ -3,20 +3,61 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use backplane_domain::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
+use backplane_domain::{
+    HERMES_GATEWAY_PORT, OsFamily, PlatformCapabilities, PortMapping, RuntimeKind, SupportTier,
+};
 
 use crate::error::PlatformError;
 use crate::types::{
-    HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities, RuntimeContainer,
-    RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
+    CreateContainerSpec, HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities,
+    RuntimeContainer, RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
+    validate_create_container_spec, verify_managed_labels,
 };
 use crate::{ContainerRuntime, HostPlatform, IngressConnector, ServiceManager, SystemProbe};
+
+/// Recorded mutating container lifecycle call observed by [`FakeRuntime`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FakeRuntimeCall {
+    /// Container creation request.
+    Create(Box<CreateContainerSpec>),
+    /// Container start request.
+    Start {
+        /// Container name or identifier passed to [`ContainerRuntime::start_container`].
+        target: String,
+        /// Expected `backplane.instance-id` label value.
+        expected_instance_id: String,
+    },
+    /// Container stop request.
+    Stop {
+        /// Container name or identifier passed to [`ContainerRuntime::stop_container`].
+        target: String,
+        /// Expected `backplane.instance-id` label value.
+        expected_instance_id: String,
+    },
+    /// Container restart request.
+    Restart {
+        /// Container name or identifier passed to [`ContainerRuntime::restart_container`].
+        target: String,
+        /// Expected `backplane.instance-id` label value.
+        expected_instance_id: String,
+    },
+    /// Container removal request.
+    Remove {
+        /// Container name or identifier passed to [`ContainerRuntime::remove_container`].
+        target: String,
+        /// Expected `backplane.instance-id` label value.
+        expected_instance_id: String,
+        /// Force-remove flag.
+        force: bool,
+    },
+}
 
 #[derive(Debug)]
 struct FakeRuntimeState {
     version: RuntimeVersion,
     containers: Vec<RuntimeContainer>,
     failure_message: Option<String>,
+    calls: Vec<FakeRuntimeCall>,
 }
 
 /// Deterministic in-memory [`ContainerRuntime`] for unit and integration tests.
@@ -38,6 +79,7 @@ impl FakeRuntime {
                 version,
                 containers,
                 failure_message: None,
+                calls: Vec::new(),
             })),
         }
     }
@@ -55,6 +97,15 @@ impl FakeRuntime {
             guard.failure_message = message;
         }
     }
+
+    /// Returns a snapshot of all recorded lifecycle mutation calls.
+    #[must_use]
+    pub fn calls(&self) -> Vec<FakeRuntimeCall> {
+        self.state
+            .lock()
+            .map(|guard| guard.calls.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[async_trait::async_trait]
@@ -68,7 +119,7 @@ impl ContainerRuntime for FakeRuntime {
     }
 
     fn capabilities(&self) -> RuntimeCapabilities {
-        RuntimeCapabilities::read_only_podman()
+        RuntimeCapabilities::podman_lifecycle()
     }
 
     async fn version(&self) -> Result<RuntimeVersion, PlatformError> {
@@ -104,14 +155,185 @@ impl ContainerRuntime for FakeRuntime {
                 message: message.clone(),
             });
         }
+        let normalized = id.trim().trim_start_matches('/');
         guard
             .containers
             .iter()
-            .find(|c| c.id == id || c.name == id)
+            .find(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
             .cloned()
             .ok_or_else(|| PlatformError::NotFound {
                 resource: id.to_owned(),
             })
+    }
+
+    async fn create_container(&self, spec: &CreateContainerSpec) -> Result<String, PlatformError> {
+        validate_create_container_spec(spec)?;
+
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        if guard
+            .containers
+            .iter()
+            .any(|c| c.name.trim_start_matches('/') == spec.name)
+        {
+            return Err(PlatformError::RuntimeApiError {
+                status: 409,
+                message: format!("container name '{}' is already in use", spec.name),
+            });
+        }
+
+        let container_id = format!("fake-{}", spec.name);
+        guard.containers.push(RuntimeContainer {
+            id: container_id.clone(),
+            name: spec.name.clone(),
+            image: spec.image.clone(),
+            state: "created".to_owned(),
+            status_text: Some("Created".to_owned()),
+            health: None,
+            ports: vec![PortMapping {
+                container_port: HERMES_GATEWAY_PORT,
+                host_port: Some(spec.host_port),
+                host_ip: Some("127.0.0.1".to_owned()),
+                protocol: "tcp".to_owned(),
+            }],
+            labels: spec.labels.clone(),
+        });
+        guard
+            .calls
+            .push(FakeRuntimeCall::Create(Box::new(spec.clone())));
+
+        Ok(container_id)
+    }
+
+    async fn start_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        let normalized = name_or_id.trim().trim_start_matches('/');
+        let idx = guard
+            .containers
+            .iter()
+            .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+            .ok_or_else(|| PlatformError::NotFound {
+                resource: name_or_id.to_owned(),
+            })?;
+        verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+        guard.containers[idx].state = "running".to_owned();
+        guard.containers[idx].status_text = Some("Up 1s".to_owned());
+        guard.calls.push(FakeRuntimeCall::Start {
+            target: name_or_id.to_owned(),
+            expected_instance_id: expected_instance_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    async fn stop_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        let normalized = name_or_id.trim().trim_start_matches('/');
+        let idx = guard
+            .containers
+            .iter()
+            .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+            .ok_or_else(|| PlatformError::NotFound {
+                resource: name_or_id.to_owned(),
+            })?;
+        verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+        guard.containers[idx].state = "exited".to_owned();
+        guard.containers[idx].status_text = Some("Exited (0)".to_owned());
+        guard.calls.push(FakeRuntimeCall::Stop {
+            target: name_or_id.to_owned(),
+            expected_instance_id: expected_instance_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    async fn restart_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        let normalized = name_or_id.trim().trim_start_matches('/');
+        let idx = guard
+            .containers
+            .iter()
+            .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+            .ok_or_else(|| PlatformError::NotFound {
+                resource: name_or_id.to_owned(),
+            })?;
+        verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+        guard.containers[idx].state = "running".to_owned();
+        guard.containers[idx].status_text = Some("Up 1s (restarted)".to_owned());
+        guard.calls.push(FakeRuntimeCall::Restart {
+            target: name_or_id.to_owned(),
+            expected_instance_id: expected_instance_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    async fn remove_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        force: bool,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        let normalized = name_or_id.trim().trim_start_matches('/');
+        let idx = guard
+            .containers
+            .iter()
+            .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+            .ok_or_else(|| PlatformError::NotFound {
+                resource: name_or_id.to_owned(),
+            })?;
+        verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+        guard.containers.remove(idx);
+        guard.calls.push(FakeRuntimeCall::Remove {
+            target: name_or_id.to_owned(),
+            expected_instance_id: expected_instance_id.to_owned(),
+            force,
+        });
+        Ok(())
     }
 }
 
@@ -218,6 +440,7 @@ impl FakePlatform {
                     "rootless_podman".to_owned(),
                     "unix_socket_api".to_owned(),
                     "container_discovery".to_owned(),
+                    "container_lifecycle".to_owned(),
                 ],
                 limitations: Vec::new(),
             },
@@ -299,7 +522,9 @@ impl HostPlatform for FakePlatform {
 mod tests {
     use std::collections::BTreeMap;
 
-    use backplane_domain::HealthStatus;
+    use backplane_domain::{
+        HealthStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID,
+    };
 
     use super::*;
 
@@ -339,5 +564,102 @@ mod tests {
             .set_failure(Some("simulated disconnect".to_owned()));
         let failed = platform.runtime().list_containers().await;
         assert!(matches!(failed, Err(PlatformError::Transport { .. })));
+    }
+
+    #[tokio::test]
+    async fn fake_runtime_enforces_label_guard_and_records_lifecycle_calls() {
+        let unmanaged = RuntimeContainer {
+            id: "cid-unmanaged".to_owned(),
+            name: "hermes-dai".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            state: "running".to_owned(),
+            status_text: Some("Up 10m".to_owned()),
+            health: Some(HealthStatus::Healthy),
+            ports: Vec::new(),
+            labels: BTreeMap::new(),
+        };
+
+        let platform = FakePlatform::with_containers(vec![unmanaged]);
+        let rt = platform.fake_runtime();
+
+        // Unmanaged container must be rejected without recording any mutation.
+        let err = rt
+            .stop_container("hermes-dai", "node-1:hermes-dai")
+            .await
+            .expect_err("unmanaged stop must fail");
+        assert!(matches!(err, PlatformError::UnmanagedContainer { .. }));
+        assert!(rt.calls().is_empty());
+
+        let expected_id = "node-1:hermes-managed";
+        let spec = CreateContainerSpec {
+            name: "hermes-managed".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                (LABEL_INSTANCE_ID.to_owned(), expected_id.to_owned()),
+                (LABEL_NODE_ID.to_owned(), "node-1".to_owned()),
+            ]),
+            env: BTreeMap::new(),
+            host_port: 19120,
+            data_dir: PathBuf::from("/var/lib/backplane/instances/hermes-managed"),
+            memory_bytes: Some(1024 * 1024 * 1024),
+            cpus: Some(1.0),
+            shm_bytes: None,
+        };
+
+        let cid = rt
+            .create_container(&spec)
+            .await
+            .expect("create managed container");
+        assert_eq!(cid, "fake-hermes-managed");
+
+        // Wrong instance ID must be rejected even though container is managed.
+        let wrong_id = rt
+            .start_container("hermes-managed", "node-1:other-name")
+            .await
+            .expect_err("mismatched instance id must fail");
+        assert!(matches!(wrong_id, PlatformError::UnmanagedContainer { .. }));
+
+        rt.start_container("hermes-managed", expected_id)
+            .await
+            .expect("start managed");
+        assert_eq!(
+            rt.inspect_container("hermes-managed")
+                .await
+                .expect("inspect")
+                .state,
+            "running"
+        );
+
+        rt.stop_container("hermes-managed", expected_id)
+            .await
+            .expect("stop managed");
+        assert_eq!(
+            rt.inspect_container("hermes-managed")
+                .await
+                .expect("inspect")
+                .state,
+            "exited"
+        );
+
+        rt.restart_container("hermes-managed", expected_id)
+            .await
+            .expect("restart managed");
+        assert_eq!(
+            rt.inspect_container("hermes-managed")
+                .await
+                .expect("inspect")
+                .state,
+            "running"
+        );
+
+        rt.remove_container("hermes-managed", expected_id, true)
+            .await
+            .expect("remove managed");
+        assert!(matches!(
+            rt.inspect_container("hermes-managed").await,
+            Err(PlatformError::NotFound { .. })
+        ));
+        assert_eq!(rt.calls().len(), 5);
     }
 }

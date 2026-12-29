@@ -12,13 +12,15 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Backplane Control Plane API",
-        version = "0.1.0",
-        description = "Phase 1 read-only fleet inventory and node agent heartbeat API."
+        version = "0.2.0",
+        description = "Fleet inventory, managed instance lifecycle, durable jobs, and node agent heartbeat API."
     ),
     tags(
         (name = "health", description = "Liveness probe"),
-        (name = "fleet", description = "Read-only fleet inventory"),
-        (name = "agents", description = "Node agent heartbeat ingestion"),
+        (name = "fleet", description = "Fleet inventory"),
+        (name = "instances", description = "Managed instance creation and lifecycle actions"),
+        (name = "jobs", description = "Durable lifecycle job status"),
+        (name = "agents", description = "Node agent heartbeat ingestion and job reporting"),
         (name = "openapi", description = "OpenAPI specification")
     )
 )]
@@ -46,7 +48,7 @@ impl Modify for SecurityAddon {
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
-                        "HTTP Bearer token authentication for node agent heartbeats",
+                        "HTTP Bearer token authentication for node agent heartbeats and job results",
                     ))
                     .build(),
             ),
@@ -60,7 +62,11 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
     let (_, mut openapi) = OpenApiRouter::<AppState>::with_openapi(ApiDoc::openapi())
         .routes(routes!(crate::routes::health::healthz))
         .routes(routes!(crate::routes::heartbeat::post_heartbeat))
+        .routes(routes!(crate::routes::jobs::post_job_result))
         .routes(routes!(crate::routes::fleet::get_fleet))
+        .routes(routes!(crate::routes::instances::post_instance))
+        .routes(routes!(crate::routes::instances::post_instance_action))
+        .routes(routes!(crate::routes::jobs::get_job))
         .routes(routes!(crate::routes::openapi::get_openapi))
         .split_for_parts();
 
@@ -94,8 +100,32 @@ mod tests {
         let paths = parsed["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/healthz"));
         assert!(paths.contains_key("/api/v1/fleet"));
+        assert!(paths.contains_key("/api/v1/instances"));
+        assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
+        assert!(paths.contains_key("/api/v1/jobs/{id}"));
         assert!(paths.contains_key("/api/v1/agents/heartbeat"));
+        assert!(paths.contains_key("/api/v1/agents/jobs/{job_id}/result"));
         assert!(paths.contains_key("/api/v1/openapi.json"));
+
+        let schemas = parsed["components"]["schemas"]
+            .as_object()
+            .expect("schemas object");
+        for schema_name in [
+            "CreateInstanceRequest",
+            "CreateInstanceResponse",
+            "InstanceActionRequest",
+            "InstanceActionResponse",
+            "JobSummary",
+            "HeartbeatAck",
+            "AgentJob",
+            "JobResultRequest",
+            "InstanceSummary",
+        ] {
+            assert!(
+                schemas.contains_key(schema_name),
+                "OpenAPI missing schema {schema_name}"
+            );
+        }
 
         let schemes = parsed["components"]["securitySchemes"]
             .as_object()

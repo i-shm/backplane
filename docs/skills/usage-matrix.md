@@ -8,14 +8,14 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 
 ## Always-on core and review
 
-- [x] `rust-router` — `applied`: routed Phase 1 backend architecture through L3 (`domain-web`, `domain-cloud-native`, `domain-cli`) -> L2 (`m13-domain-error`, `m15-anti-pattern`) -> L1 (`m05-type-driven`, `m06-error-handling`, `m07-concurrency`); Rust 2024 + MSRV 1.85 configured in `Cargo.toml`.
-- [x] `rust-skills` — `applied`: workspace deps/lints (`Cargo.toml`), `thiserror` error types, `BTreeMap` deterministic JSON output, `#[must_use]` and doc comments across `crates/backplane-{domain,platform,control,agent}`.
-- [x] `rust-best-practices` — `applied`: `unsafe_code = "forbid"`, `missing_docs = "warn"`, redacted `Debug` on secrets (`crates/backplane-control/src/config.rs`, `crates/backplane-agent/src/config.rs`), `FromStr`/`Display` impls (`crates/backplane-domain/src/state.rs`).
-- [x] `rust-core` — `applied`: idiomatic safe Rust implementation across all four workspace crates (`crates/backplane-{domain,platform,control,agent}`).
-- [x] `coding-guidelines` — `applied`: Rust naming conventions (no `get_` getters, `as_str`/`from_str`), `format!` over string `+`, `///`/`//!` docs across all crates.
-- [x] `rust-review` — `applied`: pre-handoff self-review caught MSRV 1.85 `let_chains` risk, `clippy::collapsible_if`, `too_many_arguments` (`HeartbeatContext`), and stale-node instance degradation semantics.
-- [x] `m15-anti-pattern` — `applied`: eliminated production `unwrap()`/`expect()`, avoided `HashMap` iteration order in API models, avoided `std::env::set_var` via lookup closures (`crates/backplane-control/src/config.rs`).
-- [x] `general-security` — `applied`: `unsafe_code = "forbid"`, constant-time auth checks with `subtle` (`crates/backplane-control/src/auth.rs`), fail-closed auth startup, secret redaction in `Debug`/logs, container ID validation (`crates/backplane-platform/src/podman.rs`).
+- [x] `rust-router` — `applied`: routed Phase 1 & Phase 2 backend/platform/agent design through L3 (`domain-web`, `domain-cloud-native`, `domain-cli`) -> L2 (`m09-domain`, `m13-domain-error`, `m15-anti-pattern`) -> L1 (`m05-type-driven`, `m06-error-handling`, `m07-concurrency`); Rust 2024 + MSRV 1.85 configured in `Cargo.toml`.
+- [x] `rust-skills` — `applied`: workspace deps/lints (`Cargo.toml`), `thiserror` error types, `BTreeMap` deterministic JSON output, `#[must_use]` and doc comments across `crates/backplane-{domain,platform,control,agent}` including Phase 2 lifecycle modules.
+- [x] `rust-best-practices` — `applied`: `unsafe_code = "forbid"`, `missing_docs = "warn"`, redacted `Debug` on secrets (`crates/backplane-control/src/config.rs`, `crates/backplane-agent/src/{config,client}.rs`), `FromStr`/`Display` impls (`crates/backplane-domain/src/{state,lifecycle}.rs`), boxed `FakeRuntimeCall::Create`.
+- [x] `rust-core` — `applied`: idiomatic safe Rust implementation across all four workspace crates (`crates/backplane-{domain,platform,control,agent}`) including Phase 2 lifecycle jobs and Podman REST mutations.
+- [x] `coding-guidelines` — `applied`: Rust naming conventions (`as_str`/`from_str`), `format!` over string `+`, `///`/`//!` docs across all crates.
+- [x] `rust-review` — `applied`: pre-handoff self-review caught MSRV 1.85 `let_chains` risk, `clippy::collapsible_if` in `lifecycle.rs` and `db.rs`, `too_many_arguments` (`HeartbeatContext`), `large_enum_variant` (`FakeRuntimeCall`), and managed-instance reconciliation invariants.
+- [x] `m15-anti-pattern` — `applied`: eliminated production `unwrap()`/`expect()`, avoided `HashMap` iteration order in API models and container env/labels (`BTreeMap`), avoided `std::env::set_var` via lookup closures (`crates/backplane-control/src/config.rs`).
+- [x] `general-security` — `applied`: `unsafe_code = "forbid"`, constant-time auth checks with `subtle` (`crates/backplane-control/src/auth.rs`), fail-closed auth startup, secret redaction in `Debug`/logs, container ID and job ID validation (`podman.rs`, `client.rs`), strict managed-label guard (`verify_managed_labels`), and canonicalized `data_root` containment (`crates/backplane-agent/src/jobs.rs`).
 - [ ] `general-debug` — systematic logic-error isolation when tests fail. Phase 1 as needed.
 - [ ] `general-syntax` — compiler/syntax error triage. Phase 1 as needed.
 - [ ] `lint-hunter` — clippy/compiler error tracing. Phase 1 as needed.
@@ -26,10 +26,10 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 - [ ] `m02-resource` — Box/Rc/Arc/Weak and heap ownership choices. Phase 1.
 - [ ] `m03-mutability` — interior mutability and borrow conflicts. Phase 1.
 - [ ] `m04-zero-cost` — generics/traits/static vs dynamic dispatch for store and clients. Phase 1.
-- [x] `m05-type-driven` — `applied`: `InstanceId` newtype, explicit `InstanceState`/`HealthStatus`/`NodeStatus`/`OsFamily`/`SupportTier`/`RuntimeKind`/`RuntimeEndpoint` enums (`crates/backplane-domain/src/{model,state,platform}.rs`, `crates/backplane-platform/src/types.rs`).
+- [x] `m05-type-driven` — `applied`: `InstanceId` newtype, explicit `InstanceState`/`HealthStatus`/`NodeStatus`/`JobStatus`/`JobKind`/`JobResultStatus`/`InstanceAction`/`OsFamily`/`SupportTier`/`RuntimeKind`/`RuntimeEndpoint` enums, validated `InstanceSpec`, and typed job payloads (`crates/backplane-domain/src/{model,state,lifecycle,platform}.rs`, `crates/backplane-platform/src/types.rs`).
 - [x] `m06-error-handling` — `applied`: typed `thiserror` error hierarchies (`DomainError`, `PlatformError`, `ConfigError`, `StoreError`, `ControlError`, `AgentError`) mapped cleanly at boundaries; no production `unwrap()`/`expect()`.
-- [x] `m07-concurrency` — `applied`: `Send + Sync` platform/runtime traits, Tokio async HTTP + Unix socket I/O with timeouts, short non-awaiting locks in `FakeRuntime`, graceful shutdown via `tokio::select!`.
-- [ ] `m09-domain` — aggregates, invariants, value objects for Node/Instance/DesiredState. Phase 1.
+- [x] `m07-concurrency` — `applied`: `Send + Sync` platform/runtime traits, Tokio async HTTP + Unix socket I/O with timeouts, atomic SQLite job claiming (`UPDATE ... RETURNING`), short non-awaiting locks in `FakeRuntime`, graceful shutdown via `tokio::select!`.
+- [x] `m09-domain` — `applied`: declarative `InstanceSpec` validation (`[a-z0-9][a-z0-9-]{0,30}`, non-privileged ports `1024..=65535`), managed vs unmanaged ownership invariants, idempotent job state machine, and heartbeat reconciliation policy (`crates/backplane-domain/src/lifecycle.rs`, `crates/backplane-control/src/db.rs`).
 - [ ] `m10-performance` — allocation, cache and hot-path reviews; baseline budgets. Phase 1 budget, Phase 2 benchmark.
 - [ ] `m11-ecosystem` — crate selection, features, workspace dependency policy. Phase 1.
 - [ ] `m12-lifecycle` — connection pools, cleanup, RAII guards, graceful shutdown. Phase 1.
@@ -78,3 +78,4 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 
 - 2026-12-29: snapshot imported; 51 Rust skills linked; no phase accepted yet.
 - 2026-12-29: Phase 1 backend/platform/agent Rust foundation pass applied 16 Rust skills + `rust-sveltekit-single-binary`; awaiting Hermes build/test verification and Phase 1 frontend pass.
+- 2026-12-29: Phase 2 backend/platform/agent lifecycle slice applied 17 Rust skills (adding `m09-domain`, extending `m05-type-driven`, `m07-concurrency`, `general-security`, `rust-review`, `domain-web`, `domain-cli`); awaiting Hermes verification and Phase 2 web pass.

@@ -1,16 +1,18 @@
-//! SQLite persistence layer with embedded migrations and deterministic fleet snapshot queries.
+//! SQLite persistence layer with embedded migrations, fleet queries, and durable lifecycle jobs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
 
 use backplane_domain::{
-    AgentHeartbeat, FleetSnapshot, FleetSummary, HealthStatus, InstanceId, InstanceState,
-    InstanceSummary, NodeId, NodeStatus, NodeSummary, PlatformCapabilities, PortMapping,
-    ReportedInstance,
+    AgentHeartbeat, AgentJob, CreateInstanceJobPayload, CreateInstanceRequest,
+    CreateInstanceResponse, FleetSnapshot, FleetSummary, HERMES_GATEWAY_PORT, HealthStatus,
+    InstanceAction, InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState,
+    InstanceSummary, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary, NodeId,
+    NodeStatus, NodeSummary, PlatformCapabilities, PortMapping, ReportedInstance,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
@@ -19,7 +21,11 @@ use crate::error::StoreError;
 /// Default node heartbeat freshness threshold in seconds (30s).
 pub const DEFAULT_STALE_AFTER_SECS: i64 = 30;
 
-/// SQLite-backed store for Phase 1 nodes and instances.
+const DESIRED_STATE_RUNNING: &str = "running";
+const DESIRED_STATE_STOPPED: &str = "stopped";
+const DESIRED_STATE_DELETED: &str = "deleted";
+
+/// SQLite-backed store for nodes, instances, declarative revisions, and durable lifecycle jobs.
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -65,7 +71,17 @@ impl Store {
     /// Idempotently upserts a node heartbeat and synchronizes its reported instances.
     ///
     /// Instance identifiers are derived deterministically from `(node_id, container_name)`.
-    /// Any previously stored instance on this node absent from the heartbeat is removed.
+    ///
+    /// Reconciliation policy for existing rows on this node:
+    /// - **Reported containers** update actual runtime fields (`image`, `state`, `health`, `url`,
+    ///   `status_text`, `ports_json`, `updated_at`) while preserving `managed`, `desired_state`,
+    ///   `spec_json`, `revision`, and `last_job_id`.
+    /// - **Absent unmanaged rows** (`managed = 0`) are deleted (preserving Phase 1 discovery semantics).
+    /// - **Absent managed rows** (`managed = 1`) are preserved:
+    ///   - rows with `desired_state = 'deleted'` remain hidden tombstones;
+    ///   - rows in `pending`, `provisioning`, or `failed` stay as-is while creation settles;
+    ///   - previously active managed containers unexpectedly missing from a heartbeat are marked
+    ///     `degraded` / `health = unknown` so drift is visible without wiping spec metadata.
     ///
     /// # Errors
     /// Returns [`StoreError::NodeNameConflict`] if a different node already owns `heartbeat.node.name`,
@@ -183,23 +199,842 @@ impl Store {
             .await?;
         }
 
-        let existing_ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM instances WHERE node_id = ?1")
-                .bind(&node_id_str)
-                .fetch_all(&mut *tx)
-                .await?;
+        let existing_rows = sqlx::query(
+            r#"
+            SELECT id, managed, state, desired_state
+            FROM instances
+            WHERE node_id = ?1
+            "#,
+        )
+        .bind(&node_id_str)
+        .fetch_all(&mut *tx)
+        .await?;
 
-        for existing_id in existing_ids {
-            if !reported_ids.contains(&existing_id) {
+        for row in existing_rows {
+            let existing_id: String = row.try_get("id")?;
+            if reported_ids.contains(&existing_id) {
+                continue;
+            }
+
+            let managed_i64: i64 = row.try_get("managed")?;
+            if managed_i64 == 0 {
                 sqlx::query("DELETE FROM instances WHERE id = ?1")
                     .bind(&existing_id)
                     .execute(&mut *tx)
                     .await?;
+                continue;
             }
+
+            let desired_state: Option<String> = row.try_get("desired_state")?;
+            if desired_state.as_deref() == Some(DESIRED_STATE_DELETED) {
+                continue;
+            }
+
+            let state: String = row.try_get("state")?;
+            if matches!(state.as_str(), "pending" | "provisioning" | "failed") {
+                continue;
+            }
+
+            sqlx::query(
+                r#"
+                UPDATE instances
+                SET state = ?1,
+                    health = ?2,
+                    status_text = ?3,
+                    updated_at = ?4
+                WHERE id = ?5
+                "#,
+            )
+            .bind(InstanceState::Degraded.as_str())
+            .bind(HealthStatus::Unknown.as_str())
+            .bind("managed container absent from heartbeat")
+            .bind(&now_str)
+            .bind(&existing_id)
+            .execute(&mut *tx)
+            .await?;
         }
 
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Validates a managed instance specification, records revision 1, and enqueues a
+    /// `create_instance` job atomically.
+    ///
+    /// Replaying the same `(node_id, idempotency_key)` for a `create_instance` job returns
+    /// the existing `(instance, job)` pair without creating duplicate rows.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on spec validation failure, missing node, duplicate instance name,
+    /// idempotency conflict, or database failure.
+    pub async fn enqueue_create_instance(
+        &self,
+        input: CreateInstanceRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CreateInstanceResponse, StoreError> {
+        let key = idempotency_key.trim();
+        if key.is_empty() {
+            return Err(StoreError::InvalidSpec(
+                backplane_domain::DomainError::InvalidInstanceSpec {
+                    field: "idempotency_key",
+                    reason: "idempotency key must not be empty".to_owned(),
+                },
+            ));
+        }
+
+        let spec = InstanceSpec::from_input(input)?;
+        let node_id_str = spec.node_id.to_string();
+        let instance_id = spec.instance_id();
+        let now_str = format_timestamp(now);
+
+        let mut tx = self.pool.begin().await?;
+
+        // Idempotent replay check before conflict checks.
+        if let Some(existing_job_row) = sqlx::query(
+            r#"
+            SELECT
+                id, kind, node_id, instance_id, status, idempotency_key,
+                attempts, error, result_json, created_at, started_at, finished_at
+            FROM jobs
+            WHERE node_id = ?1 AND idempotency_key = ?2
+            "#,
+        )
+        .bind(&node_id_str)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing_job = decode_job_summary(&existing_job_row)?;
+            if existing_job.kind != JobKind::CreateInstance {
+                return Err(StoreError::IdempotencyKeyConflict {
+                    key: key.to_owned(),
+                });
+            }
+
+            let target_instance_id = existing_job
+                .instance_id
+                .as_ref()
+                .map(InstanceId::as_str)
+                .unwrap_or(instance_id.as_str());
+
+            let inst_row = sqlx::query(
+                r#"
+                SELECT
+                    id, node_id, name, image, state, health, url, status_text, ports_json,
+                    managed, desired_state, revision, last_job_id, updated_at
+                FROM instances
+                WHERE id = ?1
+                "#,
+            )
+            .bind(target_instance_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::InstanceNotFound {
+                instance_id: target_instance_id.to_owned(),
+            })?;
+
+            let instance = decode_instance_summary(&inst_row, false)?;
+            tx.commit().await?;
+            return Ok(CreateInstanceResponse {
+                instance,
+                job: existing_job,
+            });
+        }
+
+        // Verify target node exists.
+        let node_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE id = ?1")
+            .bind(&node_id_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if node_exists.is_none() {
+            return Err(StoreError::NodeNotFound {
+                node_id: spec.node_id,
+            });
+        }
+
+        // Reject duplicate names across both discovered unmanaged containers and active managed instances.
+        if let Some(existing_inst) = sqlx::query(
+            r#"
+            SELECT id, managed, desired_state
+            FROM instances
+            WHERE node_id = ?1 AND name = ?2
+            "#,
+        )
+        .bind(&node_id_str)
+        .bind(&spec.name)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing_id: String = existing_inst.try_get("id")?;
+            let managed_i64: i64 = existing_inst.try_get("managed")?;
+            let desired_state: Option<String> = existing_inst.try_get("desired_state")?;
+
+            if managed_i64 != 0 && desired_state.as_deref() == Some(DESIRED_STATE_DELETED) {
+                // Allow re-creating a previously deleted managed instance name cleanly.
+                sqlx::query("DELETE FROM instances WHERE id = ?1")
+                    .bind(&existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                return Err(StoreError::InstanceAlreadyExists {
+                    node_id: spec.node_id,
+                    name: spec.name,
+                });
+            }
+        }
+
+        let job_id = Uuid::new_v4().to_string();
+        let revision: u32 = 1;
+        let spec_json = serde_json::to_string(&spec)?;
+        let planned_ports = vec![PortMapping {
+            container_port: HERMES_GATEWAY_PORT,
+            host_port: Some(spec.host_port),
+            host_ip: Some("127.0.0.1".to_owned()),
+            protocol: "tcp".to_owned(),
+        }];
+        let ports_json = serde_json::to_string(&planned_ports)?;
+        let payload = CreateInstanceJobPayload {
+            instance_id: instance_id.clone(),
+            revision,
+            spec: spec.clone(),
+        };
+        let payload_json = serde_json::to_string(&payload)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO instances (
+                id, node_id, name, image, state, health, url, status_text, ports_json,
+                managed, desired_state, spec_json, revision, last_job_id, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13)
+            "#,
+        )
+        .bind(&instance_id.0)
+        .bind(&node_id_str)
+        .bind(&spec.name)
+        .bind(&spec.image)
+        .bind(InstanceState::Pending.as_str())
+        .bind(HealthStatus::Unknown.as_str())
+        .bind("queued for creation")
+        .bind(&ports_json)
+        .bind(DESIRED_STATE_RUNNING)
+        .bind(&spec_json)
+        .bind(i64::from(revision))
+        .bind(&job_id)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO instance_revisions (instance_id, revision, spec_json, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+        )
+        .bind(&instance_id.0)
+        .bind(i64::from(revision))
+        .bind(&spec_json)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (
+                id, kind, node_id, instance_id, status, idempotency_key,
+                payload_json, attempts, error, result_json, created_at, started_at, finished_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, NULL, ?8, NULL, NULL)
+            "#,
+        )
+        .bind(&job_id)
+        .bind(JobKind::CreateInstance.as_str())
+        .bind(&node_id_str)
+        .bind(&instance_id.0)
+        .bind(JobStatus::Pending.as_str())
+        .bind(key)
+        .bind(&payload_json)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let instance = InstanceSummary {
+            id: instance_id.clone(),
+            node_id: spec.node_id,
+            name: spec.name,
+            image: spec.image,
+            state: InstanceState::Pending,
+            status_text: Some("queued for creation".to_owned()),
+            health: HealthStatus::Unknown,
+            url: None,
+            ports: planned_ports,
+            managed: true,
+            desired_state: Some(DESIRED_STATE_RUNNING.to_owned()),
+            revision,
+            last_job_id: Some(job_id.clone()),
+            updated_at: now,
+        };
+
+        let job = JobSummary {
+            id: job_id,
+            kind: JobKind::CreateInstance,
+            node_id: spec.node_id,
+            instance_id: Some(instance_id),
+            status: JobStatus::Pending,
+            idempotency_key: key.to_owned(),
+            attempts: 0,
+            error: None,
+            result: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        };
+
+        Ok(CreateInstanceResponse { instance, job })
+    }
+
+    /// Enqueues a lifecycle action (`start`, `stop`, `restart`, `delete`) for a Backplane-managed
+    /// instance.
+    ///
+    /// Rejects unmanaged discovered containers and missing/deleted instances. Replaying an
+    /// identical `(node_id, idempotency_key)` for the same instance and action returns the
+    /// existing job; otherwise a concurrent pending/running job for the instance is rejected.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the instance is missing, unmanaged, busy with another active job,
+    /// or has an idempotency key conflict.
+    pub async fn enqueue_instance_action(
+        &self,
+        instance_id: &str,
+        action: InstanceAction,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<JobSummary, StoreError> {
+        let key = idempotency_key.trim();
+        if key.is_empty() {
+            return Err(StoreError::InvalidSpec(
+                backplane_domain::DomainError::InvalidInstanceSpec {
+                    field: "idempotency_key",
+                    reason: "idempotency key must not be empty".to_owned(),
+                },
+            ));
+        }
+
+        let job_kind = action.into_job_kind();
+        let now_str = format_timestamp(now);
+
+        let mut tx = self.pool.begin().await?;
+
+        let inst_row = sqlx::query(
+            r#"
+            SELECT id, node_id, name, managed, desired_state
+            FROM instances
+            WHERE id = ?1
+            "#,
+        )
+        .bind(instance_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::InstanceNotFound {
+            instance_id: instance_id.to_owned(),
+        })?;
+
+        let managed_i64: i64 = inst_row.try_get("managed")?;
+        let desired_state: Option<String> = inst_row.try_get("desired_state")?;
+        if managed_i64 != 0 && desired_state.as_deref() == Some(DESIRED_STATE_DELETED) {
+            return Err(StoreError::InstanceNotFound {
+                instance_id: instance_id.to_owned(),
+            });
+        }
+        if managed_i64 == 0 {
+            return Err(StoreError::InstanceUnmanaged {
+                instance_id: instance_id.to_owned(),
+            });
+        }
+
+        let node_id_raw: String = inst_row.try_get("node_id")?;
+        let node_id = parse_uuid(&node_id_raw, "instance.node_id")?;
+        let name: String = inst_row.try_get("name")?;
+
+        // Check idempotency key first so replays return the original job even if it is still active.
+        if let Some(existing_row) = sqlx::query(
+            r#"
+            SELECT
+                id, kind, node_id, instance_id, status, idempotency_key,
+                attempts, error, result_json, created_at, started_at, finished_at
+            FROM jobs
+            WHERE node_id = ?1 AND idempotency_key = ?2
+            "#,
+        )
+        .bind(&node_id_raw)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing_job = decode_job_summary(&existing_row)?;
+            let same_target = existing_job.kind == job_kind
+                && existing_job.instance_id.as_ref().map(InstanceId::as_str) == Some(instance_id);
+            if same_target {
+                tx.commit().await?;
+                return Ok(existing_job);
+            }
+            return Err(StoreError::IdempotencyKeyConflict {
+                key: key.to_owned(),
+            });
+        }
+
+        // Enforce at most one pending/running job per instance at a time.
+        let active_job_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM jobs
+            WHERE instance_id = ?1 AND status IN ('pending', 'running')
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(instance_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(active_id) = active_job_id {
+            return Err(StoreError::JobAlreadyInProgress {
+                instance_id: instance_id.to_owned(),
+                active_job_id: active_id,
+            });
+        }
+
+        let job_id = Uuid::new_v4().to_string();
+        let payload = InstanceActionJobPayload {
+            instance_id: InstanceId::new(instance_id),
+            name,
+        };
+        let payload_json = serde_json::to_string(&payload)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (
+                id, kind, node_id, instance_id, status, idempotency_key,
+                payload_json, attempts, error, result_json, created_at, started_at, finished_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, NULL, ?8, NULL, NULL)
+            "#,
+        )
+        .bind(&job_id)
+        .bind(job_kind.as_str())
+        .bind(&node_id_raw)
+        .bind(instance_id)
+        .bind(JobStatus::Pending.as_str())
+        .bind(key)
+        .bind(&payload_json)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE instances
+            SET last_job_id = ?1,
+                updated_at = ?2
+            WHERE id = ?3
+            "#,
+        )
+        .bind(&job_id)
+        .bind(&now_str)
+        .bind(instance_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(JobSummary {
+            id: job_id,
+            kind: job_kind,
+            node_id,
+            instance_id: Some(InstanceId::new(instance_id)),
+            status: JobStatus::Pending,
+            idempotency_key: key.to_owned(),
+            attempts: 0,
+            error: None,
+            result: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        })
+    }
+
+    /// Atomically claims the oldest `pending` job for `node_id`, transitioning it to `running`,
+    /// incrementing `attempts`, and setting `started_at`.
+    ///
+    /// Returns `Ok(None)` when no pending job exists for `node_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn claim_next_job_for_node(
+        &self,
+        node_id: NodeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AgentJob>, StoreError> {
+        let node_id_str = node_id.to_string();
+        let now_str = format_timestamp(now);
+
+        let mut tx = self.pool.begin().await?;
+
+        let claimed_row = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = ?1,
+                attempts = attempts + 1,
+                started_at = ?2
+            WHERE id = (
+                SELECT id
+                FROM jobs
+                WHERE node_id = ?3 AND status = ?4
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+            )
+            AND status = ?4
+            RETURNING id, kind, node_id, instance_id, payload_json
+            "#,
+        )
+        .bind(JobStatus::Running.as_str())
+        .bind(&now_str)
+        .bind(&node_id_str)
+        .bind(JobStatus::Pending.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = claimed_row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let id: String = row.try_get("id")?;
+        let kind_raw: String = row.try_get("kind")?;
+        let kind = JobKind::from_str(&kind_raw).map_err(|err| StoreError::CorruptedRecord {
+            message: err.to_string(),
+        })?;
+        let row_node_raw: String = row.try_get("node_id")?;
+        let row_node_id = parse_uuid(&row_node_raw, "jobs.node_id")?;
+        let instance_id: Option<String> = row.try_get("instance_id")?;
+        let payload_json: String = row.try_get("payload_json")?;
+
+        if let (JobKind::CreateInstance, Some(inst_id)) = (kind, instance_id.as_deref()) {
+            sqlx::query(
+                r#"
+                UPDATE instances
+                SET state = ?1,
+                    status_text = ?2,
+                    updated_at = ?3
+                WHERE id = ?4 AND state = ?5
+                "#,
+            )
+            .bind(InstanceState::Provisioning.as_str())
+            .bind("provisioning container")
+            .bind(&now_str)
+            .bind(inst_id)
+            .bind(InstanceState::Pending.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(Some(AgentJob {
+            id,
+            kind,
+            node_id: row_node_id,
+            instance_id,
+            payload_json,
+        }))
+    }
+
+    /// Completes a `running` job reported by a node agent and applies resulting managed instance
+    /// state transitions.
+    ///
+    /// On success:
+    /// - `create_instance` confirms `managed = 1`, `desired_state = 'running'`, `state = 'running'`.
+    /// - `start_instance` / `restart_instance` sets `desired_state = 'running'`, `state = 'running'`.
+    /// - `stop_instance` sets `desired_state = 'stopped'`, `state = 'stopped'`, `health = 'unknown'`.
+    /// - `delete_instance` sets `desired_state = 'deleted'`, `state = 'deleting'`, hiding the
+    ///   tombstone from [`Store::fleet_snapshot`].
+    ///
+    /// # Errors
+    /// Returns [`StoreError::JobNotFound`], [`StoreError::JobNodeMismatch`],
+    /// [`StoreError::JobNotRunning`], or database errors.
+    pub async fn complete_job(
+        &self,
+        job_id: &str,
+        req: &JobResultRequest,
+        now: DateTime<Utc>,
+    ) -> Result<JobSummary, StoreError> {
+        let now_str = format_timestamp(now);
+        let mut tx = self.pool.begin().await?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, kind, node_id, instance_id, status, idempotency_key,
+                attempts, error, result_json, created_at, started_at, finished_at
+            FROM jobs
+            WHERE id = ?1
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::JobNotFound {
+            job_id: job_id.to_owned(),
+        })?;
+
+        let existing = decode_job_summary(&row)?;
+        if existing.node_id != req.node_id {
+            return Err(StoreError::JobNodeMismatch {
+                job_id: job_id.to_owned(),
+                expected_node_id: existing.node_id,
+                actual_node_id: req.node_id,
+            });
+        }
+
+        if existing.status != JobStatus::Running {
+            return Err(StoreError::JobNotRunning {
+                job_id: job_id.to_owned(),
+                status: existing.status,
+            });
+        }
+
+        let final_status = JobStatus::from(req.status);
+        let result_json = match &req.result {
+            Some(value) => Some(serde_json::to_string(value)?),
+            None => None,
+        };
+        let error_text = match req.status {
+            JobResultStatus::Succeeded => None,
+            JobResultStatus::Failed => req
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| Some("job execution failed".to_owned())),
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = ?1,
+                result_json = ?2,
+                error = ?3,
+                finished_at = ?4
+            WHERE id = ?5 AND status = ?6
+            "#,
+        )
+        .bind(final_status.as_str())
+        .bind(&result_json)
+        .bind(&error_text)
+        .bind(&now_str)
+        .bind(job_id)
+        .bind(JobStatus::Running.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(inst_id) = &existing.instance_id {
+            match req.status {
+                JobResultStatus::Succeeded => match existing.kind {
+                    JobKind::CreateInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET managed = 1,
+                                desired_state = ?1,
+                                state = ?2,
+                                status_text = ?3,
+                                last_job_id = ?4,
+                                updated_at = ?5
+                            WHERE id = ?6
+                            "#,
+                        )
+                        .bind(DESIRED_STATE_RUNNING)
+                        .bind(InstanceState::Running.as_str())
+                        .bind("created")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    JobKind::StartInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET desired_state = ?1,
+                                state = ?2,
+                                status_text = ?3,
+                                last_job_id = ?4,
+                                updated_at = ?5
+                            WHERE id = ?6
+                            "#,
+                        )
+                        .bind(DESIRED_STATE_RUNNING)
+                        .bind(InstanceState::Running.as_str())
+                        .bind("started")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    JobKind::StopInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET desired_state = ?1,
+                                state = ?2,
+                                health = ?3,
+                                status_text = ?4,
+                                last_job_id = ?5,
+                                updated_at = ?6
+                            WHERE id = ?7
+                            "#,
+                        )
+                        .bind(DESIRED_STATE_STOPPED)
+                        .bind(InstanceState::Stopped.as_str())
+                        .bind(HealthStatus::Unknown.as_str())
+                        .bind("stopped")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    JobKind::RestartInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET desired_state = ?1,
+                                state = ?2,
+                                status_text = ?3,
+                                last_job_id = ?4,
+                                updated_at = ?5
+                            WHERE id = ?6
+                            "#,
+                        )
+                        .bind(DESIRED_STATE_RUNNING)
+                        .bind(InstanceState::Running.as_str())
+                        .bind("restarted")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    JobKind::DeleteInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET desired_state = ?1,
+                                state = ?2,
+                                health = ?3,
+                                status_text = ?4,
+                                last_job_id = ?5,
+                                updated_at = ?6
+                            WHERE id = ?7
+                            "#,
+                        )
+                        .bind(DESIRED_STATE_DELETED)
+                        .bind(InstanceState::Deleting.as_str())
+                        .bind(HealthStatus::Unknown.as_str())
+                        .bind("deleted")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                },
+                JobResultStatus::Failed => {
+                    if existing.kind == JobKind::CreateInstance {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET state = ?1,
+                                health = ?2,
+                                status_text = ?3,
+                                last_job_id = ?4,
+                                updated_at = ?5
+                            WHERE id = ?6
+                            "#,
+                        )
+                        .bind(InstanceState::Failed.as_str())
+                        .bind(HealthStatus::Unknown.as_str())
+                        .bind(&error_text)
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET last_job_id = ?1,
+                                updated_at = ?2
+                            WHERE id = ?3
+                            "#,
+                        )
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        tx.commit().await?;
+
+        Ok(JobSummary {
+            id: existing.id,
+            kind: existing.kind,
+            node_id: existing.node_id,
+            instance_id: existing.instance_id,
+            status: final_status,
+            idempotency_key: existing.idempotency_key,
+            attempts: existing.attempts,
+            error: error_text,
+            result: req.result.clone(),
+            created_at: existing.created_at,
+            started_at: existing.started_at,
+            finished_at: Some(now),
+        })
+    }
+
+    /// Fetches a job summary by identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn get_job(&self, job_id: &str) -> Result<Option<JobSummary>, StoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, kind, node_id, instance_id, status, idempotency_key,
+                attempts, error, result_json, created_at, started_at, finished_at
+            FROM jobs
+            WHERE id = ?1
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(decode_job_summary(&r)?)),
+            None => Ok(None),
+        }
     }
 
     /// Marks nodes whose `last_seen_at` is older than `now - stale_after` as `offline`.
@@ -237,6 +1072,7 @@ impl Store {
     /// Nodes without a heartbeat for `stale_after` become [`NodeStatus::Offline`], and their
     /// instances report [`HealthStatus::Unknown`] (with previously `running` instances downgraded
     /// to [`InstanceState::Degraded`]) instead of remaining falsely healthy/running.
+    /// Deleted managed tombstones (`managed = 1 AND desired_state = 'deleted'`) are omitted.
     ///
     /// # Errors
     /// Returns [`StoreError`] if querying or decoding stored records fails.
@@ -264,9 +1100,7 @@ impl Store {
 
         for row in node_rows {
             let id_raw: String = row.try_get("id")?;
-            let id = Uuid::parse_str(&id_raw).map_err(|err| StoreError::CorruptedRecord {
-                message: format!("invalid node uuid '{id_raw}': {err}"),
-            })?;
+            let id = parse_uuid(&id_raw, "nodes.id")?;
 
             let last_seen_raw: String = row.try_get("last_seen_at")?;
             let last_seen_at = parse_timestamp(&last_seen_raw)?;
@@ -314,67 +1148,23 @@ impl Store {
         let instance_rows = sqlx::query(
             r#"
             SELECT
-                id, node_id, name, image, state, health, url, status_text, ports_json, updated_at
+                id, node_id, name, image, state, health, url, status_text, ports_json,
+                managed, desired_state, revision, last_job_id, updated_at
             FROM instances
+            WHERE NOT (managed != 0 AND desired_state = ?1)
             ORDER BY node_id ASC, name ASC, id ASC
             "#,
         )
+        .bind(DESIRED_STATE_DELETED)
         .fetch_all(&self.pool)
         .await?;
 
         let mut instances = Vec::with_capacity(instance_rows.len());
         for row in instance_rows {
-            let id_raw: String = row.try_get("id")?;
             let node_id_raw: String = row.try_get("node_id")?;
-            let node_id: NodeId =
-                Uuid::parse_str(&node_id_raw).map_err(|err| StoreError::CorruptedRecord {
-                    message: format!("invalid instance node_id '{node_id_raw}': {err}"),
-                })?;
-
-            let state_raw: String = row.try_get("state")?;
-            let mut state =
-                InstanceState::from_str(&state_raw).map_err(|err| StoreError::CorruptedRecord {
-                    message: err.to_string(),
-                })?;
-
-            let health_raw: String = row.try_get("health")?;
-            let mut health =
-                HealthStatus::from_str(&health_raw).map_err(|err| StoreError::CorruptedRecord {
-                    message: err.to_string(),
-                })?;
-
-            let mut status_text: Option<String> = row.try_get("status_text")?;
-
-            if offline_node_ids.contains(&node_id) {
-                health = HealthStatus::Unknown;
-                if state == InstanceState::Running {
-                    state = InstanceState::Degraded;
-                }
-                status_text = Some("node offline (stale heartbeat)".to_owned());
-            }
-
-            let ports_raw: String = row.try_get("ports_json")?;
-            let ports: Vec<PortMapping> = if ports_raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&ports_raw)?
-            };
-
-            let updated_raw: String = row.try_get("updated_at")?;
-            let updated_at = parse_timestamp(&updated_raw)?;
-
-            instances.push(InstanceSummary {
-                id: InstanceId::new(id_raw),
-                node_id,
-                name: row.try_get("name")?,
-                image: row.try_get("image")?,
-                state,
-                status_text,
-                health,
-                url: row.try_get("url")?,
-                ports,
-                updated_at,
-            });
+            let node_id = parse_uuid(&node_id_raw, "instances.node_id")?;
+            let node_offline = offline_node_ids.contains(&node_id);
+            instances.push(decode_instance_summary(&row, node_offline)?);
         }
 
         nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -413,6 +1203,125 @@ impl Store {
             instances,
         })
     }
+}
+
+fn decode_instance_summary(
+    row: &SqliteRow,
+    node_offline: bool,
+) -> Result<InstanceSummary, StoreError> {
+    let id_raw: String = row.try_get("id")?;
+    let node_id_raw: String = row.try_get("node_id")?;
+    let node_id: NodeId = parse_uuid(&node_id_raw, "instances.node_id")?;
+
+    let state_raw: String = row.try_get("state")?;
+    let mut state =
+        InstanceState::from_str(&state_raw).map_err(|err| StoreError::CorruptedRecord {
+            message: err.to_string(),
+        })?;
+
+    let health_raw: String = row.try_get("health")?;
+    let mut health =
+        HealthStatus::from_str(&health_raw).map_err(|err| StoreError::CorruptedRecord {
+            message: err.to_string(),
+        })?;
+
+    let mut status_text: Option<String> = row.try_get("status_text")?;
+
+    if node_offline {
+        health = HealthStatus::Unknown;
+        if state == InstanceState::Running {
+            state = InstanceState::Degraded;
+        }
+        status_text = Some("node offline (stale heartbeat)".to_owned());
+    }
+
+    let ports_raw: String = row.try_get("ports_json")?;
+    let ports: Vec<PortMapping> = if ports_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&ports_raw)?
+    };
+
+    let managed_i64: i64 = row.try_get("managed")?;
+    let desired_state: Option<String> = row.try_get("desired_state")?;
+    let revision_i64: i64 = row.try_get("revision")?;
+    let last_job_id: Option<String> = row.try_get("last_job_id")?;
+
+    let updated_raw: String = row.try_get("updated_at")?;
+    let updated_at = parse_timestamp(&updated_raw)?;
+
+    Ok(InstanceSummary {
+        id: InstanceId::new(id_raw),
+        node_id,
+        name: row.try_get("name")?,
+        image: row.try_get("image")?,
+        state,
+        status_text,
+        health,
+        url: row.try_get("url")?,
+        ports,
+        managed: managed_i64 != 0,
+        desired_state,
+        revision: u32::try_from(revision_i64).unwrap_or(0),
+        last_job_id,
+        updated_at,
+    })
+}
+
+fn decode_job_summary(row: &SqliteRow) -> Result<JobSummary, StoreError> {
+    let id: String = row.try_get("id")?;
+    let kind_raw: String = row.try_get("kind")?;
+    let kind = JobKind::from_str(&kind_raw).map_err(|err| StoreError::CorruptedRecord {
+        message: err.to_string(),
+    })?;
+    let node_id_raw: String = row.try_get("node_id")?;
+    let node_id = parse_uuid(&node_id_raw, "jobs.node_id")?;
+    let instance_id: Option<String> = row.try_get("instance_id")?;
+    let status_raw: String = row.try_get("status")?;
+    let status = JobStatus::from_str(&status_raw).map_err(|err| StoreError::CorruptedRecord {
+        message: err.to_string(),
+    })?;
+    let idempotency_key: String = row.try_get("idempotency_key")?;
+    let attempts_i64: i64 = row.try_get("attempts")?;
+    let error: Option<String> = row.try_get("error")?;
+    let result_raw: Option<String> = row.try_get("result_json")?;
+    let result = match result_raw {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw)?),
+        _ => None,
+    };
+    let created_raw: String = row.try_get("created_at")?;
+    let created_at = parse_timestamp(&created_raw)?;
+    let started_raw: Option<String> = row.try_get("started_at")?;
+    let started_at = match started_raw {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_timestamp(&raw)?),
+        _ => None,
+    };
+    let finished_raw: Option<String> = row.try_get("finished_at")?;
+    let finished_at = match finished_raw {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_timestamp(&raw)?),
+        _ => None,
+    };
+
+    Ok(JobSummary {
+        id,
+        kind,
+        node_id,
+        instance_id: instance_id.map(InstanceId::new),
+        status,
+        idempotency_key,
+        attempts: u32::try_from(attempts_i64).unwrap_or(0),
+        error,
+        result,
+        created_at,
+        started_at,
+        finished_at,
+    })
+}
+
+fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, StoreError> {
+    Uuid::parse_str(raw).map_err(|err| StoreError::CorruptedRecord {
+        message: format!("invalid uuid in {field} '{raw}': {err}"),
+    })
 }
 
 fn format_timestamp(ts: DateTime<Utc>) -> String {
