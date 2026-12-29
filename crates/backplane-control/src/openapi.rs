@@ -1,0 +1,106 @@
+//! OpenAPI 3.1 document assembly for `backplane-control`.
+
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+
+use crate::AppState;
+
+/// Base OpenAPI metadata for the Backplane control plane.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Backplane Control Plane API",
+        version = "0.1.0",
+        description = "Phase 1 read-only fleet inventory and node agent heartbeat API."
+    ),
+    tags(
+        (name = "health", description = "Liveness probe"),
+        (name = "fleet", description = "Read-only fleet inventory"),
+        (name = "agents", description = "Node agent heartbeat ingestion"),
+        (name = "openapi", description = "OpenAPI specification")
+    )
+)]
+pub struct ApiDoc;
+
+struct SecurityAddon;
+
+impl Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "basicAuth",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Basic)
+                    .description(Some(
+                        "HTTP Basic authentication for console and admin API routes",
+                    ))
+                    .build(),
+            ),
+        );
+        components.add_security_scheme(
+            "bearerAuth",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .description(Some(
+                        "HTTP Bearer token authentication for node agent heartbeats",
+                    ))
+                    .build(),
+            ),
+        );
+    }
+}
+
+/// Builds the complete OpenAPI document covering all control-plane routes, schemas, and security schemes.
+#[must_use]
+pub fn build_openapi() -> utoipa::openapi::OpenApi {
+    let (_, mut openapi) = OpenApiRouter::<AppState>::with_openapi(ApiDoc::openapi())
+        .routes(routes!(crate::routes::health::healthz))
+        .routes(routes!(crate::routes::heartbeat::post_heartbeat))
+        .routes(routes!(crate::routes::fleet::get_fleet))
+        .routes(routes!(crate::routes::openapi::get_openapi))
+        .split_for_parts();
+
+    SecurityAddon.modify(&mut openapi);
+    openapi
+}
+
+/// Serializes [`build_openapi`] as deterministic pretty-printed JSON with a trailing newline.
+///
+/// # Errors
+/// Returns [`serde_json::Error`] if serialization fails.
+pub fn build_openapi_json() -> Result<String, serde_json::Error> {
+    let spec = build_openapi();
+    let mut rendered = serde_json::to_string_pretty(&spec)?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openapi_export_is_deterministic_and_contains_all_routes() {
+        let first = build_openapi_json().expect("first OpenAPI JSON render");
+        let second = build_openapi_json().expect("second OpenAPI JSON render");
+        assert_eq!(first, second, "OpenAPI JSON output must be deterministic");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&first).expect("valid OpenAPI JSON document");
+        let paths = parsed["paths"].as_object().expect("paths object");
+        assert!(paths.contains_key("/healthz"));
+        assert!(paths.contains_key("/api/v1/fleet"));
+        assert!(paths.contains_key("/api/v1/agents/heartbeat"));
+        assert!(paths.contains_key("/api/v1/openapi.json"));
+
+        let schemes = parsed["components"]["securitySchemes"]
+            .as_object()
+            .expect("securitySchemes object");
+        assert!(schemes.contains_key("basicAuth"));
+        assert!(schemes.contains_key("bearerAuth"));
+    }
+}

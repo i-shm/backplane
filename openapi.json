@@ -1,0 +1,812 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Backplane Control Plane API",
+    "description": "Phase 1 read-only fleet inventory and node agent heartbeat API.",
+    "license": {
+      "name": ""
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/agents/heartbeat": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Accepts a node agent heartbeat and idempotently upserts node and instance inventory.",
+        "operationId": "postAgentHeartbeat",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentHeartbeat"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Heartbeat accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid heartbeat payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Node name conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/fleet": {
+      "get": {
+        "tags": [
+          "fleet"
+        ],
+        "summary": "Returns the current read-only fleet snapshot including nodes, platform capabilities, and instances.",
+        "operationId": "getFleet",
+        "responses": {
+          "200": {
+            "description": "Current fleet snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetSnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "openapi"
+        ],
+        "summary": "Returns the generated OpenAPI 3.1 JSON specification for the control-plane API.",
+        "operationId": "getOpenApi",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON specification"
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness endpoint returning `{\"ok\": true}` without authentication.",
+        "operationId": "getHealthz",
+        "responses": {
+          "200": {
+            "description": "Control plane is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AgentHeartbeat": {
+        "type": "object",
+        "description": "Heartbeat payload sent periodically by `backplane-agent` to `backplane-control`.",
+        "required": [
+          "node_id",
+          "sent_at",
+          "node",
+          "platform"
+        ],
+        "properties": {
+          "instances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportedInstance"
+            },
+            "description": "Discovered Hermes instances running on this node."
+          },
+          "node": {
+            "$ref": "#/components/schemas/NodeFacts",
+            "description": "Host capacity and agent metadata."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Stable node UUID."
+          },
+          "platform": {
+            "$ref": "#/components/schemas/PlatformCapabilities",
+            "description": "Reported OS, tier, runtime, and platform limitations."
+          },
+          "sent_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the heartbeat was generated by the agent."
+          }
+        }
+      },
+      "ApiErrorBody": {
+        "type": "object",
+        "description": "Stable JSON error response envelope returned by all control-plane API errors.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ApiErrorDetail",
+            "description": "Structured error detail."
+          }
+        }
+      },
+      "ApiErrorDetail": {
+        "type": "object",
+        "description": "Inner details of an [`ApiErrorBody`].",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable stable error code."
+          },
+          "details": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional additional diagnostic context (never secrets)."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable error summary."
+          }
+        }
+      },
+      "FleetSnapshot": {
+        "type": "object",
+        "description": "Read-only fleet snapshot returned by `GET /api/v1/fleet`.",
+        "required": [
+          "generated_at",
+          "summary",
+          "nodes",
+          "instances"
+        ],
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the snapshot was assembled."
+          },
+          "instances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstanceSummary"
+            },
+            "description": "Sorted list of known instances."
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeSummary"
+            },
+            "description": "Sorted list of known nodes."
+          },
+          "summary": {
+            "$ref": "#/components/schemas/FleetSummary",
+            "description": "Aggregate node and instance counters."
+          }
+        }
+      },
+      "FleetSummary": {
+        "type": "object",
+        "description": "Aggregated counts for a [`FleetSnapshot`].",
+        "required": [
+          "total_nodes",
+          "online_nodes",
+          "offline_nodes",
+          "total_instances",
+          "running_instances",
+          "degraded_instances"
+        ],
+        "properties": {
+          "degraded_instances": {
+            "type": "integer",
+            "description": "Instances in [`InstanceState::Degraded`] or [`InstanceState::Failed`].",
+            "minimum": 0
+          },
+          "offline_nodes": {
+            "type": "integer",
+            "description": "Nodes currently offline.",
+            "minimum": 0
+          },
+          "online_nodes": {
+            "type": "integer",
+            "description": "Nodes currently online.",
+            "minimum": 0
+          },
+          "running_instances": {
+            "type": "integer",
+            "description": "Instances in [`InstanceState::Running`].",
+            "minimum": 0
+          },
+          "total_instances": {
+            "type": "integer",
+            "description": "Total discovered instances across all nodes.",
+            "minimum": 0
+          },
+          "total_nodes": {
+            "type": "integer",
+            "description": "Total registered nodes.",
+            "minimum": 0
+          }
+        }
+      },
+      "HealthStatus": {
+        "type": "string",
+        "description": "Container health check status.",
+        "enum": [
+          "healthy",
+          "unhealthy",
+          "unknown"
+        ]
+      },
+      "InstanceId": {
+        "type": "string",
+        "description": "Deterministic opaque identifier for a Hermes instance."
+      },
+      "InstanceState": {
+        "type": "string",
+        "description": "Lifecycle state of a Hermes instance.",
+        "enum": [
+          "pending",
+          "provisioning",
+          "running",
+          "degraded",
+          "stopped",
+          "failed",
+          "deleting"
+        ]
+      },
+      "InstanceSummary": {
+        "type": "object",
+        "description": "Instance inventory item exposed by `GET /api/v1/fleet`.",
+        "required": [
+          "id",
+          "node_id",
+          "name",
+          "image",
+          "state",
+          "health",
+          "updated_at"
+        ],
+        "properties": {
+          "health": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "Current health status (`unknown` if the hosting node is offline)."
+          },
+          "id": {
+            "$ref": "#/components/schemas/InstanceId",
+            "description": "Deterministic instance identifier."
+          },
+          "image": {
+            "type": "string",
+            "description": "Container image reference."
+          },
+          "name": {
+            "type": "string",
+            "description": "Container/instance name on the hosting node."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifier of the hosting node."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortMapping"
+            },
+            "description": "Published container ports."
+          },
+          "state": {
+            "$ref": "#/components/schemas/InstanceState",
+            "description": "Current lifecycle state."
+          },
+          "status_text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable status text."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last updated UTC timestamp."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional external HTTPS URL."
+          }
+        }
+      },
+      "NodeFacts": {
+        "type": "object",
+        "description": "Host capacity and agent metadata reported in a heartbeat.",
+        "required": [
+          "name",
+          "cpu_count",
+          "memory_total_bytes",
+          "agent_version"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": "string",
+            "description": "Running node agent version string."
+          },
+          "cpu_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Logical CPU count reported by the host.",
+            "minimum": 0
+          },
+          "disk_available_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional available disk space in bytes.",
+            "minimum": 0
+          },
+          "labels": {
+            "type": "object",
+            "description": "Deterministic key-value labels attached to the node.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "memory_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total host memory in bytes.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable unique node name."
+          },
+          "podman_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reported Podman version string, if available."
+          }
+        }
+      },
+      "NodeStatus": {
+        "type": "string",
+        "description": "Liveness status of a managed node.",
+        "enum": [
+          "online",
+          "offline",
+          "degraded"
+        ]
+      },
+      "NodeSummary": {
+        "type": "object",
+        "description": "Node inventory item exposed by `GET /api/v1/fleet`.",
+        "required": [
+          "id",
+          "name",
+          "status",
+          "last_seen_at",
+          "cpu_count",
+          "memory_total_bytes",
+          "agent_version"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": "string",
+            "description": "Reported node agent version."
+          },
+          "cpu_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Logical CPU count.",
+            "minimum": 0
+          },
+          "disk_available_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional available disk space in bytes.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Stable node UUID."
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Timestamp of the last accepted heartbeat."
+          },
+          "memory_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total memory in bytes.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique human-readable node name."
+          },
+          "platform": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PlatformCapabilities",
+                "description": "Reported platform capability block, if available."
+              }
+            ]
+          },
+          "podman_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reported Podman version string."
+          },
+          "status": {
+            "$ref": "#/components/schemas/NodeStatus",
+            "description": "Current node liveness status."
+          }
+        }
+      },
+      "OkResponse": {
+        "type": "object",
+        "description": "Minimal acknowledgement response body used by `/healthz` and heartbeat ingestion.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "Indicates request succeeded."
+          }
+        }
+      },
+      "OsFamily": {
+        "type": "string",
+        "description": "Host operating system family reported by a node.",
+        "enum": [
+          "linux",
+          "macos",
+          "windows",
+          "freebsd",
+          "unknown"
+        ]
+      },
+      "PlatformCapabilities": {
+        "type": "object",
+        "description": "Platform capability block reported on every node heartbeat and exposed in fleet inventory.",
+        "required": [
+          "os",
+          "arch",
+          "tier",
+          "service_manager",
+          "ingress_kind"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string",
+            "description": "Host CPU architecture (for example `x86_64` or `aarch64`)."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Named capabilities enabled on this node."
+          },
+          "ingress_kind": {
+            "type": "string",
+            "description": "Ingress connector kind (for example `cloudflared`)."
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit limitations and prerequisites reported by this platform adapter."
+          },
+          "os": {
+            "$ref": "#/components/schemas/OsFamily",
+            "description": "Host operating system family."
+          },
+          "runtime_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RuntimeKind",
+                "description": "Active container runtime kind configured on this node, if any."
+              }
+            ]
+          },
+          "runtime_kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            },
+            "description": "All container runtime kinds supported by this platform adapter."
+          },
+          "runtime_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reported container runtime version string, if discovered."
+          },
+          "service_manager": {
+            "type": "string",
+            "description": "Host service manager identifier (for example `systemd-user`, `launchd`, `windows-scm`, `rc.d`)."
+          },
+          "supports_bot_screen": {
+            "type": "boolean",
+            "description": "Whether the Hermes Bot Screen works in containers on this host (always true when Linux containers run)."
+          },
+          "tier": {
+            "$ref": "#/components/schemas/SupportTier",
+            "description": "Support tier for this host platform."
+          }
+        }
+      },
+      "PortMapping": {
+        "type": "object",
+        "description": "Container port exposure mapping.",
+        "required": [
+          "container_port",
+          "protocol"
+        ],
+        "properties": {
+          "container_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Container-side port number.",
+            "minimum": 0
+          },
+          "host_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional host bind IP address."
+          },
+          "host_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional host-side published port number.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Transport protocol (`tcp` or `udp`)."
+          }
+        }
+      },
+      "ReportedInstance": {
+        "type": "object",
+        "description": "Normalized instance state included in an [`AgentHeartbeat`].",
+        "required": [
+          "name",
+          "image",
+          "state",
+          "health"
+        ],
+        "properties": {
+          "health": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "Container health status."
+          },
+          "image": {
+            "type": "string",
+            "description": "Container image reference."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique container/instance name on the node."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortMapping"
+            },
+            "description": "Published container ports."
+          },
+          "state": {
+            "$ref": "#/components/schemas/InstanceState",
+            "description": "Derived Backplane instance state."
+          },
+          "status_text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable runtime status text."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional external HTTPS URL for connecting to this Hermes instance."
+          }
+        }
+      },
+      "RuntimeKind": {
+        "type": "string",
+        "description": "Container runtime kind used by a node agent.",
+        "enum": [
+          "podman_rootless",
+          "podman_machine",
+          "podman_wsl2",
+          "podman_remote"
+        ]
+      },
+      "SupportTier": {
+        "type": "string",
+        "description": "Platform support tier defined by ADR 0002.",
+        "enum": [
+          "tier1",
+          "tier2",
+          "unsupported"
+        ]
+      }
+    },
+    "securitySchemes": {
+      "basicAuth": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "HTTP Basic authentication for console and admin API routes"
+      },
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "HTTP Bearer token authentication for node agent heartbeats"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Liveness probe"
+    },
+    {
+      "name": "fleet",
+      "description": "Read-only fleet inventory"
+    },
+    {
+      "name": "agents",
+      "description": "Node agent heartbeat ingestion"
+    },
+    {
+      "name": "openapi",
+      "description": "OpenAPI specification"
+    }
+  ]
+}

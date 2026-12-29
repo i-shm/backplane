@@ -1,0 +1,76 @@
+//! Backplane control-plane library: HTTP API, SQLite store, OpenAPI export, and embedded SPA assets.
+
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod openapi;
+pub mod routes;
+pub mod static_assets;
+
+use axum::{Router, middleware};
+use chrono::Duration;
+use tower_http::trace::TraceLayer;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes as utoipa_routes;
+
+use crate::config::AuthConfig;
+use crate::db::{DEFAULT_STALE_AFTER_SECS, Store};
+
+/// Shared application state injected into Axum handlers and auth middleware.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    /// SQLite persistence handle.
+    pub store: Store,
+    /// Pilot Basic/Bearer authentication credentials.
+    pub auth: AuthConfig,
+    /// Heartbeat staleness threshold before a node is marked offline.
+    pub stale_after: Duration,
+}
+
+impl AppState {
+    /// Constructs [`AppState`] with the default 30-second heartbeat staleness threshold.
+    #[must_use]
+    pub fn new(store: Store, auth: AuthConfig) -> Self {
+        Self {
+            store,
+            auth,
+            stale_after: Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        }
+    }
+}
+
+/// Builds the complete Axum router with API routes mounted ahead of the embedded SPA fallback.
+pub fn build_router(state: AppState) -> Router {
+    let (public_router, _) = OpenApiRouter::<AppState>::new()
+        .routes(utoipa_routes!(routes::health::healthz))
+        .split_for_parts();
+
+    let (agent_router, _) = OpenApiRouter::<AppState>::new()
+        .routes(utoipa_routes!(routes::heartbeat::post_heartbeat))
+        .split_for_parts();
+    let agent_router = agent_router.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::require_agent_bearer,
+    ));
+
+    let (admin_router, _) = OpenApiRouter::<AppState>::new()
+        .routes(utoipa_routes!(routes::fleet::get_fleet))
+        .routes(utoipa_routes!(routes::openapi::get_openapi))
+        .split_for_parts();
+    let admin_router = admin_router.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::require_admin_basic,
+    ));
+
+    Router::new()
+        .merge(public_router)
+        .merge(agent_router)
+        .merge(admin_router)
+        .fallback(static_assets::fallback_handler)
+        .layer(middleware::from_fn(
+            static_assets::security_headers_middleware,
+        ))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
