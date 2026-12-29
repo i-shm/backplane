@@ -4,8 +4,8 @@ Backplane is a self-hosted control plane for Hermes Agent fleets. It pairs a sin
 
 ## At a glance
 
-- **Current phase:** Phase 1, read-only fleet foundation.
-- **Control plane:** Rust (Axum + Tokio + SQLx/SQLite), with an OpenAPI 3.1 contract generated from Rust types.
+- **Current phase:** Phase 2a, single-node instance lifecycle. Phase 1's read-only fleet foundation remains the base.
+- **Control plane:** Rust (Axum + Tokio + SQLx/SQLite), with an OpenAPI 3.1 contract generated from Rust types; durable jobs drive managed instance actions.
 - **Node agent:** Rust agent using the Podman REST API over a Unix socket; no shell command construction.
 - **Console:** Svelte 5 + SvelteKit static SPA embedded in the control-plane binary; no Node runtime in production.
 - **API client:** Rust -> `utoipa` OpenAPI -> `@hey-api/openapi-ts` TypeScript SDK and TanStack Query options.
@@ -14,23 +14,25 @@ Backplane is a self-hosted control plane for Hermes Agent fleets. It pairs a sin
 
 ## Status and scope
 
-Phase 1 is implemented and deployed in a read-only form.
+Phase 2a adds a safe lifecycle slice on top of the read-only Phase 1 foundation: declarative managed instance creation and start/stop/restart/delete through durable jobs.
 
 **Implemented**
 
 - Node agent heartbeat, idempotent node/instance inventory, and stale-node detection (30 seconds).
-- Control plane endpoints: `GET /healthz`, `POST /api/v1/agents/heartbeat`, `GET /api/v1/fleet`, `GET /api/v1/openapi.json`.
-- SQLite persistence with embedded SQLx migrations; deterministic instance IDs from `(node_id, container_name)`.
+- Durable `jobs` and `instance_revisions` tables (migration `0002_lifecycle_jobs.sql`); jobs are claimed atomically in the heartbeat acknowledgement and reported back through `POST /api/v1/agents/jobs/{job_id}/result`.
+- Managed lifecycle API: `POST /api/v1/instances`, `POST /api/v1/instances/{id}/actions`, `GET /api/v1/jobs/{id}`; managed instances are labeled `backplane.managed=true` and `backplane.instance-id=<id>`.
+- Control plane endpoints: `GET /healthz`, `POST /api/v1/agents/heartbeat`, `GET /api/v1/fleet`, `GET /api/v1/openapi.json`, plus the lifecycle endpoints above.
+- SQLite persistence with embedded SQLx migrations; deterministic instance IDs from `(node_id, container_name)`; unmanaged containers remain read-only and are rejected by mutation actions.
 - OpenAPI 3.1 export and generated TypeScript SDK with `@tanstack/svelte-query` options.
-- SvelteKit console pages: fleet overview (`/`), read-only instance detail (`/instances/[id]`), and the 62-component catalog (`/system/components`).
+- SvelteKit console pages: fleet overview (`/`) with Create Instance dialog and managed-instance actions, read-only instance detail (`/instances/[id]`) with lifecycle controls and job status, and the 62-component catalog (`/system/components`).
 - OS abstraction layer with a Linux Tier 1 adapter, macOS path/capability adapter, Windows/FreeBSD capability descriptors, and test fakes.
 - Single-binary control plane with embedded static assets, SPA fallback, MIME detection, cache headers, and a hash-based CSP for SvelteKit's inline bootstrap script.
 
-**Not included in Phase 1**
+**Not included yet**
 
-Instance creation, start/stop/restart/delete/upgrade, job queues, log streaming over SSE/WebSocket, automatic Cloudflare route management, backups/restores, multi-tenant OIDC/RBAC, quotas/billing, and node certificates are Phase 2/Phase 3 work. Phase 1 has pilot HTTP Basic auth for the console/API and a Bearer token for the agent.
+Backups/restores, log streaming over SSE/WebSocket, automatic Cloudflare route management, multi-tenant OIDC/RBAC, quotas/billing, node certificates, multi-node scheduling, and image upgrades are later Phase 2/Phase 3 work. The console/API still use pilot HTTP Basic auth and the agent uses a Bearer token.
 
-> **Read-only boundary:** Phase 1 never mutates containers or node configuration. The console and API expose inventory derived from agent heartbeats only.
+> **Mutation boundary:** Backplane mutates only containers labeled `backplane.managed=true` with the matching `backplane.instance-id`. Existing unmanaged containers such as `hermes-dai` and `hermes-isolated` remain read-only even when their names are similar.
 
 ## Architecture
 
@@ -54,7 +56,7 @@ backplane-agent (Rust: backplane-platform + Podman REST over Unix socket)
 Podman containers on the host (Hermes instances)
 ```
 
-The control plane stores inventory and metadata. It does not proxy user chat traffic. The node agent reports host facts, platform capabilities, and container state; in later phases it will execute typed, idempotent jobs through the same platform abstraction.
+The control plane stores inventory, job state, and managed instance specs. It does not proxy user chat traffic. The node agent reports host facts, platform capabilities, and container state; for jobs it executes only typed lifecycle operations behind the managed-container label guard and reports the result back to the control plane.
 
 ## Platform support
 
@@ -130,7 +132,7 @@ cargo run -p backplane-agent -- \
   --once
 ```
 
-Remove `--once` to run continuously with exponential backoff (capped at 60 seconds). Every flag also accepts the matching `BACKPLANE_*` environment variable: `BACKPLANE_CONTROL_URL`, `BACKPLANE_AGENT_TOKEN`, `BACKPLANE_NODE_ID`, `BACKPLANE_NODE_NAME`, `BACKPLANE_PODMAN_SOCKET`, `BACKPLANE_INTERVAL_SECS`.
+Remove `--once` to run continuously with exponential backoff (capped at 60 seconds). Every flag also accepts the matching `BACKPLANE_*` environment variable: `BACKPLANE_CONTROL_URL`, `BACKPLANE_AGENT_TOKEN`, `BACKPLANE_NODE_ID`, `BACKPLANE_NODE_NAME`, `BACKPLANE_PODMAN_SOCKET`, `BACKPLANE_DATA_ROOT`, `BACKPLANE_INTERVAL_SECS`.
 
 ### 4. Run the console in development
 
@@ -156,15 +158,19 @@ The production control-plane binary serves the embedded console without an exter
 | Method and path | Auth | Purpose |
 | --- | --- | --- |
 | `GET /healthz` | Public | Liveness probe (`{"ok":true}`) |
-| `POST /api/v1/agents/heartbeat` | Bearer `BACKPLANE_AGENT_TOKEN` | Accept a node heartbeat and upsert node/instance inventory (`202 Accepted`) |
-| `GET /api/v1/fleet` | HTTP Basic admin credentials | Return the read-only `FleetSnapshot` |
+| `POST /api/v1/agents/heartbeat` | Bearer `BACKPLANE_AGENT_TOKEN` | Accept a node heartbeat, upsert inventory, and return `HeartbeatAck` with up to 1 claimed job (`202 Accepted`) |
+| `POST /api/v1/agents/jobs/{job_id}/result` | Bearer `BACKPLANE_AGENT_TOKEN` | Record terminal `succeeded`/`failed` result for a running job (`200 OK`) |
+| `GET /api/v1/fleet` | HTTP Basic admin credentials | Return the `FleetSnapshot` including managed metadata (`managed`, `desired_state`, `revision`, `last_job_id`) |
+| `POST /api/v1/instances` | HTTP Basic admin credentials | Create a Backplane-managed instance spec, revision 1, and `create_instance` job (`201 Created`, optional `Idempotency-Key`) |
+| `POST /api/v1/instances/{id}/actions` | HTTP Basic admin credentials | Enqueue `start`, `stop`, `restart`, or `delete` on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
+| `GET /api/v1/jobs/{id}` | HTTP Basic admin credentials | Inspect durable lifecycle job status, attempts, error, and result (`200 OK`) |
 | `GET /api/v1/openapi.json` | HTTP Basic admin credentials | Return the OpenAPI 3.1 document |
 | `GET /` and extensionless app routes | HTTP Basic admin credentials | Serve embedded SPA; missing files with extensions return 404 |
 | Unknown `/api/*` | HTTP Basic admin credentials | JSON 404 (never SPA HTML) |
 
 ## Verification
 
-Run the full Phase 1 pipeline (frontend build, Rust formatting/clippy/tests, Svelte check/build, OpenAPI/SDK regeneration, and drift check):
+Run the full verification pipeline (frontend build, Rust formatting/clippy/tests, Svelte check/build, OpenAPI/SDK regeneration, and drift check):
 
 ```bash
 bash scripts/check.sh
@@ -237,5 +243,6 @@ deploy/                    systemd unit templates and environment examples
 
 ## Roadmap
 
-- **Phase 2:** instance specs and revisions, jobs/worker, lifecycle operations, log streaming, backup/restore, Cloudflare route management, and per-instance auth provisioning.
+- **Phase 2 (completed slice):** managed instance specs/revisions, durable jobs, agent job claim/result, and create/start/stop/restart/delete for labeled containers.
+- **Phase 2 (remaining):** log streaming, backup/restore, automatic Cloudflare route management, upgrades, and per-instance auth provisioning.
 - **Phase 3:** node enrollment/certificates, scheduler and resource accounting, org/user RBAC + SSO, custom domains, quotas/usage, policy for explicit admin-agent intervention, and agent auto-update.
