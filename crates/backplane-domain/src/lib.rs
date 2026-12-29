@@ -11,14 +11,19 @@ pub use lifecycle::{
     AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, CreateInstanceRequest,
     CreateInstanceResponse, HERMES_GATEWAY_CMD, HERMES_GATEWAY_PORT, HeartbeatAck, InstanceAction,
     InstanceActionJobPayload, InstanceActionRequest, InstanceActionResponse, InstanceManagedFields,
-    InstanceSpec, InstanceSpecInput, JobKind, JobResultRequest, JobResultStatus, JobStatus,
-    JobSummary, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_URL,
-    MAX_INSTANCE_NAME_LEN, MIN_HOST_PORT, RemoveInstanceRequest, RemoveInstanceResponse,
-    RemoveMode, validate_host_port, validate_instance_name,
+    InstanceProfile, InstanceResources, InstanceSpec, InstanceSpecInput, JobKind, JobResultRequest,
+    JobResultStatus, JobStatus, JobSummary, LABEL_COMPUTER_USE_READY, LABEL_DESKTOP_DETAIL,
+    LABEL_DESKTOP_DISPLAY, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID,
+    LABEL_PROFILE, LABEL_URL, LABEL_VERSION, MAX_IMAGE_REF_LEN, MAX_INSTANCE_NAME_LEN,
+    MIN_HOST_PORT, ProfileResourceDefaults, RemoveInstanceRequest, RemoveInstanceResponse,
+    RemoveMode, UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
+    UpdateInstanceResourcesResponse, UpdateInstanceResponse, validate_host_port,
+    validate_image_reference, validate_instance_name,
 };
 pub use model::{
-    AgentHeartbeat, FleetSnapshot, FleetSummary, InstanceId, InstanceSummary, NodeFacts, NodeId,
-    NodeSummary, OkResponse, PortMapping, ReportedContainer, ReportedInstance, ReportedPlatform,
+    AgentHeartbeat, DesktopStatus, FleetSnapshot, FleetSummary, InstanceId, InstanceSummary,
+    NodeFacts, NodeId, NodeSummary, OkResponse, PortMapping, ReportedContainer, ReportedInstance,
+    ReportedPlatform,
 };
 pub use platform::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
 pub use state::{HealthStatus, InstanceState, NodeStatus, map_podman_state};

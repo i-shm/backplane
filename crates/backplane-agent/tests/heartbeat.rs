@@ -14,9 +14,10 @@ use backplane_agent::error::AgentError;
 use backplane_agent::run_agent;
 use backplane_domain::{
     AgentHeartbeat, AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, HERMES_GATEWAY_CMD,
-    HealthStatus, HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState,
-    JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
-    LABEL_MANAGED_TRUE, LABEL_NODE_ID, OkResponse, OsFamily, PortMapping, RemoveMode, SupportTier,
+    HealthStatus, HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceProfile,
+    InstanceSpec, InstanceState, JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID,
+    LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, OkResponse, OsFamily,
+    PortMapping, RemoveMode, SupportTier, UpdateInstanceJobPayload,
 };
 use backplane_platform::{
     ContainerRuntime, FakePlatform, FakeRuntimeCall, PlatformError, RuntimeContainer,
@@ -195,6 +196,9 @@ async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
             "https://alice.example.com".to_owned(),
         )]),
         restart_count: None,
+        version: Some("1.1.0".to_owned()),
+        image_digest: Some("sha256:999999".to_owned()),
+        image_created_at: Some("2026-12-27T00:00:00Z".to_owned()),
     }]));
 
     let config = AgentConfig {
@@ -239,6 +243,15 @@ async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
     assert_eq!(
         hb.instances[0].url.as_deref(),
         Some("https://alice.example.com")
+    );
+    assert_eq!(hb.instances[0].version.as_deref(), Some("1.1.0"));
+    assert_eq!(
+        hb.instances[0].image_digest.as_deref(),
+        Some("sha256:999999")
+    );
+    assert_eq!(
+        hb.instances[0].image_created_at.as_deref(),
+        Some("2026-12-27T00:00:00Z")
     );
 }
 
@@ -292,10 +305,13 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port,
+        profile: InstanceProfile::Desktop,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.5),
         shm_bytes: Some(64 * 1024 * 1024),
+        pids_limit: Some(512),
+        disk_bytes: None,
         env: BTreeMap::from([("HERMES_MODE".to_owned(), "desktop".to_owned())]),
     };
     let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
@@ -361,6 +377,11 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
                 spec.labels.get(LABEL_NODE_ID).map(String::as_str),
                 Some(node_id.to_string().as_str())
             );
+            assert_eq!(
+                spec.labels.get(LABEL_PROFILE).map(String::as_str),
+                Some("desktop")
+            );
+            assert_eq!(spec.pids_limit, Some(512));
             assert!(spec.data_dir.is_dir());
             assert!(spec.data_dir.ends_with("hermes-pilot"));
         }
@@ -409,10 +430,13 @@ async fn agent_create_rolls_back_and_reports_failed_when_container_exits_after_s
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port,
+        profile: InstanceProfile::Headless,
         data_dir: None,
         memory_bytes: None,
         cpus: None,
         shm_bytes: None,
+        pids_limit: None,
+        disk_bytes: None,
         env: BTreeMap::new(),
     };
     let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
@@ -502,10 +526,13 @@ async fn agent_create_rolls_back_and_reports_failed_when_http_stays_503() {
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port,
+        profile: InstanceProfile::Headless,
         data_dir: None,
         memory_bytes: None,
         cpus: None,
         shm_bytes: None,
+        pids_limit: None,
+        disk_bytes: None,
         env: BTreeMap::new(),
     };
     let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
@@ -624,6 +651,9 @@ async fn agent_start_and_restart_report_failed_without_removing_container_on_rea
             (LABEL_NODE_ID.to_owned(), node_id.to_string()),
         ]),
         restart_count: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
     }]));
     let rt = platform.fake_runtime();
 
@@ -749,6 +779,9 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
         ports: Vec::new(),
         labels: BTreeMap::new(),
         restart_count: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
     }]));
     let rt = platform.fake_runtime();
 
@@ -804,10 +837,13 @@ async fn agent_rejects_data_dir_outside_data_root_without_calling_runtime() {
         node_id,
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port: 19155,
+        profile: InstanceProfile::Headless,
         data_dir: Some("/tmp/outside-root".to_owned()),
         memory_bytes: None,
         cpus: None,
         shm_bytes: None,
+        pids_limit: None,
+        disk_bytes: None,
         env: BTreeMap::new(),
     };
     let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
@@ -913,6 +949,9 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
             (LABEL_NODE_ID.to_owned(), node_id.to_string()),
         ]),
         restart_count: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
     }]));
 
     let config = AgentConfig {
@@ -1017,6 +1056,9 @@ async fn agent_executes_export_and_archive_jobs_without_readiness_probe() {
             (LABEL_NODE_ID.to_owned(), node_id.to_string()),
         ]),
         restart_count: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
     }]));
     let rt = platform.fake_runtime();
 
@@ -1133,4 +1175,159 @@ async fn agent_executes_export_and_archive_jobs_without_readiness_probe() {
     assert_eq!(archive_artifact.mode, RemoveMode::Archive);
     assert!(std::path::Path::new(&archive_artifact.archive_path).is_file());
     assert_eq!(archive_artifact.sha256.len(), 64);
+}
+
+#[tokio::test]
+async fn agent_executes_update_instance_job_with_readiness_and_backup_cleanup() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let data_root = temp.path().join("instances");
+    let inst_data = data_root.join("hermes-up");
+    std::fs::create_dir_all(&inst_data).expect("create existing data dir");
+    std::fs::write(inst_data.join("state.json"), b"{\"keep\":true}").expect("write state");
+
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-up");
+    let (host_port, probe_hits) =
+        spawn_instance_http_fixture(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK]).await;
+
+    let old_spec = InstanceSpec {
+        name: "hermes-up".to_owned(),
+        node_id,
+        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+        host_port,
+        profile: InstanceProfile::Desktop,
+        data_dir: None,
+        memory_bytes: Some(4 * 1024 * 1024 * 1024),
+        cpus: Some(2.0),
+        shm_bytes: Some(512 * 1024 * 1024),
+        pids_limit: Some(512),
+        disk_bytes: None,
+        env: BTreeMap::from([("HERMES_ENV".to_owned(), "prod".to_owned())]),
+    };
+    let mut new_spec = old_spec.clone();
+    new_spec.image = "ghcr.io/hermes/hermes-desktop:v2".to_owned();
+    new_spec.pids_limit = Some(1024);
+
+    let mock_state = MockControlState::default();
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-update-ok".to_owned(),
+            kind: JobKind::UpdateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&UpdateInstanceJobPayload {
+                instance_id: instance_id.clone(),
+                old_spec,
+                new_spec,
+                target_revision: 2,
+            })
+            .expect("serialize update payload"),
+        });
+
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+    let platform = Arc::new(FakePlatform::with_containers(vec![RuntimeContainer {
+        id: "cid-up-v1".to_owned(),
+        name: "hermes-up".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+        state: "running".to_owned(),
+        status_text: Some("Up 30m".to_owned()),
+        health: Some(HealthStatus::Healthy),
+        ports: vec![PortMapping {
+            container_port: 9120,
+            host_port: Some(host_port),
+            host_ip: Some("127.0.0.1".to_owned()),
+            protocol: "tcp".to_owned(),
+        }],
+        labels: BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+            (
+                LABEL_INSTANCE_ID.to_owned(),
+                instance_id.as_str().to_owned(),
+            ),
+            (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+            (LABEL_PROFILE.to_owned(), "desktop".to_owned()),
+        ]),
+        restart_count: None,
+        version: Some("1.0.0".to_owned()),
+        image_digest: Some("sha256:v1".to_owned()),
+        image_created_at: None,
+    }]));
+    let rt = platform.fake_runtime();
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "agent-secret".to_owned(),
+        node_id,
+        node_name: "pangolin-test".to_owned(),
+        podman_socket: None,
+        data_root,
+        archive_root: None,
+        interval_secs: 10,
+        ready_timeout_secs: 3,
+        once: true,
+    };
+
+    let client = no_proxy_client(&control_url, &config.agent_token);
+    run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect("update job succeeds after readiness OK");
+
+    assert!(probe_hits.load(Ordering::SeqCst) >= 2);
+    assert!(
+        inst_data.join("state.json").is_file(),
+        "data directory must be preserved across container update"
+    );
+
+    let live = rt
+        .inspect_container("hermes-up")
+        .await
+        .expect("updated container exists");
+    assert_eq!(live.image, "ghcr.io/hermes/hermes-desktop:v2");
+    assert_eq!(live.state, "running");
+    assert_eq!(
+        rt.list_containers().await.expect("list").len(),
+        1,
+        "backup container must be removed after successful update"
+    );
+
+    // Verify call order: Stop -> Rename -> Create -> Start -> Remove(backup).
+    let calls = rt.calls();
+    assert_eq!(calls.len(), 5);
+    assert!(matches!(calls[0], FakeRuntimeCall::Stop { .. }));
+    assert!(matches!(calls[1], FakeRuntimeCall::Rename { .. }));
+    match &calls[2] {
+        FakeRuntimeCall::Create(spec) => {
+            assert_eq!(spec.image, "ghcr.io/hermes/hermes-desktop:v2");
+            assert_eq!(spec.pids_limit, Some(1024));
+            assert_eq!(
+                spec.labels.get(LABEL_PROFILE).map(String::as_str),
+                Some("desktop")
+            );
+        }
+        other => panic!("expected Create at index 2, got {other:?}"),
+    }
+    assert!(matches!(calls[3], FakeRuntimeCall::Start { .. }));
+    assert!(matches!(
+        &calls[4],
+        FakeRuntimeCall::Remove {
+            target,
+            force: true,
+            ..
+        } if target.starts_with("hermes-up-update-backup-")
+    ));
+
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].payload.status, JobResultStatus::Succeeded);
+    let val = results[0].payload.result.as_ref().expect("result JSON");
+    assert_eq!(val["action"], "update");
+    assert_eq!(val["image"], "ghcr.io/hermes/hermes-desktop:v2");
+    assert_eq!(val["backup_removed"], true);
 }

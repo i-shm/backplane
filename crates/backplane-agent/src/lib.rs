@@ -53,7 +53,41 @@ pub async fn collect_and_send_once(
     let facts = platform.probe()?;
     let runtime = platform.runtime();
     let runtime_version = runtime.version().await?;
-    let containers = runtime.list_containers().await?;
+    let mut containers = runtime.list_containers().await?;
+
+    // Best-effort inspect enrichment to populate image digest, image created timestamp,
+    // and image/container version labels when list_containers() omits them.
+    for container in &mut containers {
+        if container.image_digest.is_some()
+            && container.image_created_at.is_some()
+            && container.version.is_some()
+        {
+            continue;
+        }
+        match runtime.inspect_container(&container.id).await {
+            Ok(inspected) => {
+                if container.image_digest.is_none() {
+                    container.image_digest = inspected.image_digest;
+                }
+                if container.image_created_at.is_none() {
+                    container.image_created_at = inspected.image_created_at;
+                }
+                if container.version.is_none() {
+                    container.version = inspected.version;
+                }
+                for (key, value) in inspected.labels {
+                    container.labels.entry(key).or_insert(value);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    container = %container.name,
+                    error = %err,
+                    "skipping runtime metadata inspect enrichment for container"
+                );
+            }
+        }
+    }
 
     let ctx = HeartbeatContext {
         node_id: config.node_id,

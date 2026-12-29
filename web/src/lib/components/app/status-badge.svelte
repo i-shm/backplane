@@ -1,35 +1,48 @@
 <script lang="ts">
 	import { Badge as UiBadge } from '$lib/components/ui/badge/index.js';
 	import type {
+		DesktopStatus,
 		HealthStatus,
+		InstanceProfile,
 		InstanceState,
 		JobStatus,
 		NodeStatus,
 		SupportTier
 	} from '$lib/api/generated/types.gen';
 	import {
+		formatDesktopStatus,
 		formatHealthStatus,
+		formatInstanceProfile,
 		formatInstanceState,
 		formatJobStatus,
 		formatNodeStatus,
-		formatSupportTier
+		formatSupportTier,
+		type SemanticTone
 	} from '$lib/format';
 	import { t } from '$lib/i18n';
 	import { cn } from '$lib/utils.js';
 
 	type StatusProps =
-		| { kind: 'node'; value: NodeStatus; class?: string }
-		| { kind: 'instance'; value: InstanceState; class?: string }
-		| { kind: 'health'; value: HealthStatus; class?: string }
-		| { kind: 'tier'; value: SupportTier; class?: string }
-		| { kind: 'job'; value: JobStatus; class?: string }
-		| { kind: 'managed'; value: boolean; class?: string };
+		| { kind: 'node'; value: NodeStatus; class?: string; title?: string }
+		| { kind: 'instance'; value: InstanceState; class?: string; title?: string }
+		| { kind: 'health'; value: HealthStatus; class?: string; title?: string }
+		| { kind: 'tier'; value: SupportTier; class?: string; title?: string }
+		| { kind: 'job'; value: JobStatus; class?: string; title?: string }
+		| { kind: 'managed'; value: boolean; class?: string; title?: string }
+		| { kind: 'profile'; value: InstanceProfile | null | undefined; class?: string; title?: string }
+		| {
+				kind: 'desktop';
+				value: DesktopStatus | null | undefined;
+				profile?: InstanceProfile | null;
+				compact?: boolean;
+				class?: string;
+				title?: string;
+		  }
+		| { kind: 'drift'; class?: string; title?: string };
 
 	let props: StatusProps = $props();
 
-	type Tone = 'ok' | 'warn' | 'error' | 'muted';
-
-	const resolved = $derived.by((): { label: string; tone: Tone } => {
+	const resolved = $derived.by((): { label: string; tone: SemanticTone; title?: string } => {
 		switch (props.kind) {
 			case 'node':
 				switch (props.value) {
@@ -90,6 +103,28 @@
 				return props.value
 					? { label: t('status.ownership.managed'), tone: 'ok' }
 					: { label: t('status.ownership.discovered'), tone: 'muted' };
+			case 'profile':
+				return {
+					label: formatInstanceProfile(props.value),
+					tone: props.value === 'desktop' ? 'ok' : 'muted'
+				};
+			case 'desktop': {
+				const formatted = formatDesktopStatus(props.value, props.profile);
+				const tooltipParts = [formatted.label];
+				if (formatted.display) {
+					tooltipParts.push(t('runtime.desktop.display', { display: formatted.display }));
+				}
+				if (formatted.detail) {
+					tooltipParts.push(formatted.detail);
+				}
+				return {
+					label: props.compact ? formatted.shortLabel : formatted.label,
+					tone: formatted.tone,
+					title: tooltipParts.join(' · ')
+				};
+			}
+			case 'drift':
+				return { label: t('runtime.drift.badge'), tone: 'warn' };
 		}
 	});
 
@@ -109,6 +144,7 @@
 
 <UiBadge
 	variant="outline"
+	title={props.title ?? resolved.title}
 	class={cn(
 		'h-5 rounded-none border px-1.5 py-0 text-[11px] font-medium tracking-normal tabular-nums',
 		toneClass,

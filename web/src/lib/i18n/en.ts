@@ -2,9 +2,9 @@ export const en = {
 	// Brand & Shell
 	'app.name': 'Backplane',
 	'app.subtitle': 'Hermes Fleet Control',
-	'app.phaseShort': 'Phase 2',
-	'app.phaseMode': 'Lifecycle',
-	'app.phaseBadge': 'Phase 2 · Lifecycle',
+	'app.phaseShort': 'Phase 3',
+	'app.phaseMode': 'Runtime',
+	'app.phaseBadge': 'Phase 3 · Runtime',
 	'shell.nav.operations': 'Operations',
 	'shell.nav.fleet': 'Fleet',
 	'shell.breadcrumb.instanceFallback': 'Instance',
@@ -27,6 +27,9 @@ export const en = {
 	'common.resetFilters': 'Reset filters',
 	'common.dismiss': 'Dismiss',
 	'common.select': 'Select',
+	'common.save': 'Save',
+	'common.unknown': 'Unknown',
+	'common.copied': 'Copied',
 	'common.noRecords': 'No records.',
 	'common.notReported': 'Not reported',
 	'common.noneReported': 'None reported',
@@ -70,6 +73,10 @@ export const en = {
 	'status.ownership.managed': 'Managed',
 	'status.ownership.discovered': 'Discovered',
 
+	'status.profile.headless': 'Headless',
+	'status.profile.desktop': 'Desktop',
+	'status.profile.unknown': 'Unknown',
+
 	'platform.os.unknown': 'Unknown',
 	'platform.runtime.podmanRootless': 'Podman (rootless)',
 	'platform.runtime.podmanMachine': 'Podman machine',
@@ -87,6 +94,8 @@ export const en = {
 	'actions.downloadingZip': 'Downloading...',
 	'actions.viewDetails': 'Details',
 	'actions.createInstance': 'Create Instance',
+	'actions.updateHermes': 'Update Hermes',
+	'actions.editResources': 'Edit resources',
 
 	'removeMode.delete': 'Delete',
 	'removeMode.archive': 'Archive & remove',
@@ -99,6 +108,7 @@ export const en = {
 	'job.kind.delete': 'Delete instance',
 	'job.kind.archive': 'Archive & remove instance',
 	'job.kind.export': 'Export instance ZIP',
+	'job.kind.update': 'Update Hermes',
 	'job.kind.generic': 'Lifecycle job',
 
 	// API Error Messages
@@ -194,9 +204,15 @@ export const en = {
 	'instances.col.state': 'State',
 	'instances.col.health': 'Health',
 	'instances.col.image': 'Image / Version',
+	'instances.col.runtime': 'Runtime',
 	'instances.col.endpoint': 'URL / Ports',
 	'instances.col.updated': 'Updated',
 	'instances.col.actions': 'Actions',
+	'instances.card.profile': 'Profile',
+	'instances.card.version': 'Version',
+	'instances.card.digest': 'Digest',
+	'instances.card.imageCreated': 'Image Created',
+	'instances.card.desktop': 'Desktop',
 	'instances.actions.menuAria': 'Actions for {name}',
 	'instances.actions.readOnlyTooltip': 'Discovered container (read-only)',
 	'instances.empty.title': 'No instances discovered',
@@ -226,6 +242,14 @@ export const en = {
 	'createDialog.field.hostPort.label': 'Host Port',
 	'createDialog.field.hostPort.placeholder': '19122',
 	'createDialog.field.hostPort.help': '1024–65535 (loopback).',
+	'createDialog.field.profile.label': 'Runtime Profile',
+	'createDialog.field.profile.headless.title': 'Headless',
+	'createDialog.field.profile.headless.desc': 'Gateway-only lightweight Hermes runtime.',
+	'createDialog.field.profile.desktop.title': 'Desktop',
+	'createDialog.field.profile.desktop.desc': 'Desktop environment with computer-use support.',
+	'createDialog.desktopHint.title': 'Suggested Desktop resource defaults',
+	'createDialog.desktopHint.desc':
+		'Recommended for Desktop: 6 GiB RAM, 2 CPU, 1 GiB /dev/shm. Any explicit resource overrides you enter below are preserved.',
 	'createDialog.advanced.label': 'Resource limits, data directory & environment',
 	'createDialog.advanced.help': 'Optional overrides; leave disabled to use agent defaults.',
 	'createDialog.field.memory.label': 'Memory (MiB)',
@@ -234,6 +258,8 @@ export const en = {
 	'createDialog.field.cpus.placeholder': '1.5',
 	'createDialog.field.shm.label': '/dev/shm (MiB)',
 	'createDialog.field.shm.placeholder': '64',
+	'createDialog.field.pids.label': 'PIDs Limit',
+	'createDialog.field.pids.placeholder': '512',
 	'createDialog.field.dataDir.label': 'Data Directory (optional)',
 	'createDialog.field.dataDir.placeholder': 'Relative to agent data root (default: instance name)',
 	'createDialog.field.dataDir.help':
@@ -253,14 +279,24 @@ export const en = {
 		'Use lowercase letters, digits, and hyphens; start with a letter or digit.',
 	'validation.nodeRequired': 'Select a target node.',
 	'validation.imageRequired': 'Container image is required.',
-	'validation.imageFormat': 'Container image must not contain whitespace or NUL bytes.',
+	'validation.imageFormat':
+		'Container image must not contain whitespace, control characters, or NUL bytes.',
+	'validation.imageMaxLen': 'Container image must be at most {max} characters.',
+	'validation.imageStartInvalid':
+		'Container image must start with a valid repository or registry component.',
+	'validation.imageDigestFormat':
+		'Image digest reference must use <name>@<algorithm>:<hex> format.',
 	'validation.hostPortRange': 'Host port must be an integer between 1024 and 65535.',
 	'validation.dataDirNul': 'Data directory must not contain NUL bytes.',
 	'validation.dataDirTraversal':
 		'Data directory must not contain parent ("..") path traversal.',
 	'validation.memoryRange': 'Memory limit must be a whole number between 1 and {max} MiB.',
+	'validation.memoryGibRange': 'Memory limit must be a positive number up to {max} GiB.',
 	'validation.cpusRange': 'CPU quota must be a positive number up to 256 (for example 1.5).',
 	'validation.shmRange': '/dev/shm size must be a whole number between 1 and {max} MiB.',
+	'validation.shmGibRange': '/dev/shm size must be a positive number up to {max} GiB.',
+	'validation.pidsRange': 'PIDs limit must be a whole number between 1 and {max}.',
+	'validation.resourcesAtLeastOne': 'Enter at least one resource limit to update.',
 	'validation.envMissingEquals': 'Line {line}: expected KEY=VALUE format.',
 	'validation.envInvalidKey': 'Line {line}: invalid environment variable name "{key}".',
 	'validation.envNulValue': 'Line {line}: value for "{key}" must not contain NUL bytes.',
@@ -310,6 +346,107 @@ export const en = {
 	'removeDialog.submit.deleteAll': 'Delete Container & Data',
 	'removeDialog.submit.archive': 'Archive & Remove',
 	'removeDialog.submit.export': 'Export ZIP',
+
+	// Update Hermes Dialog
+	'updateDialog.title': 'Update Hermes — {name}',
+	'updateDialog.description':
+		'Deploy a target container image onto Backplane-managed instance "{name}" on node {nodeId}.',
+	'updateDialog.currentHeading': 'Current Runtime',
+	'updateDialog.currentVersion': 'Version',
+	'updateDialog.currentImage': 'Image',
+	'updateDialog.currentDigest': 'Digest',
+	'updateDialog.field.image.label': 'Target Image',
+	'updateDialog.field.image.placeholder': 'docker.io/nousresearch/hermes-agent:v1.1.2-desktop',
+	'updateDialog.field.image.help':
+		'Accepts a tag (repo:tag) or digest reference (repo@sha256:...). Defaults to the current image.',
+	'updateDialog.warning.title': 'Container will be recreated (data preserved)',
+	'updateDialog.warning.desc':
+		'Backplane stops and backs up the existing container, recreates it with the target image and latest saved resource limits while preserving the host data directory, and rolls back automatically if readiness verification fails.',
+	'updateDialog.errorTitle': 'Update request failed',
+	'updateDialog.errorTitleWithCode': 'Update request rejected ({code})',
+	'updateDialog.submitting': 'Queueing update...',
+	'updateDialog.submit': 'Update Hermes',
+
+	// Edit Resources Dialog
+	'resourcesDialog.title': 'Edit Resources — {name}',
+	'resourcesDialog.description':
+		'Update container resource limits for managed instance "{name}". Leave fields blank to keep their current stored values.',
+	'resourcesDialog.appliesNote.title': 'Applies on next recreate or update',
+	'resourcesDialog.appliesNote.desc':
+		'Changes are persisted immediately to a new spec revision and take effect on the next container recreate (such as Update Hermes).',
+	'resourcesDialog.desktopHint':
+		'Suggested Desktop baseline: 6 GiB RAM, 2 CPU, 1 GiB /dev/shm.',
+	'resourcesDialog.savedHeading': 'Last Saved Spec Limits (r{revision})',
+	'resourcesDialog.field.memoryGib.label': 'Memory (GiB)',
+	'resourcesDialog.field.memoryGib.placeholder': '6',
+	'resourcesDialog.field.memoryGib.help':
+		'Positive GiB value (e.g. 2, 4, 6); converted to exact bytes.',
+	'resourcesDialog.field.cpus.label': 'CPU Cores',
+	'resourcesDialog.field.cpus.placeholder': '2',
+	'resourcesDialog.field.cpus.help':
+		'Positive fractional cores up to 256 (e.g. 1.5, 2).',
+	'resourcesDialog.field.shmGib.label': '/dev/shm (GiB)',
+	'resourcesDialog.field.shmGib.placeholder': '1',
+	'resourcesDialog.field.shmGib.help':
+		'Positive GiB value (e.g. 0.5, 1); converted to exact bytes.',
+	'resourcesDialog.field.pidsLimit.label': 'PIDs Limit',
+	'resourcesDialog.field.pidsLimit.placeholder': '512',
+	'resourcesDialog.field.pidsLimit.help': 'Positive whole number (e.g. 256, 512).',
+	'resourcesDialog.errorTitle': 'Resource update failed',
+	'resourcesDialog.errorTitleWithCode': 'Resource update rejected ({code})',
+	'resourcesDialog.submitting': 'Saving...',
+	'resourcesDialog.submit': 'Save Resources',
+
+	// Runtime & Version Drift
+	'runtime.title': 'Runtime & Desktop',
+	'runtime.desc':
+		'Reported Hermes version, image digest, profile, and desktop computer-use readiness.',
+	'runtime.versionUnknown': 'Unknown',
+	'runtime.digestUnknown': 'Unknown',
+	'runtime.createdUnknown': 'Unknown',
+	'runtime.copyDigestAria': 'Copy full image digest',
+	'runtime.copiedDigestAria': 'Image digest copied',
+	'runtime.desktop.ready': 'Desktop ready · Computer-use ready',
+	'runtime.desktop.availableNotReady': 'Desktop available · Computer-use not ready',
+	'runtime.desktop.unavailable': 'Desktop unavailable',
+	'runtime.desktop.unknown': 'Desktop status unknown',
+	'runtime.desktop.notApplicable': 'Headless (no desktop)',
+	'runtime.desktop.display': 'Display {display}',
+	'runtime.desktop.shortReady': 'CU ready',
+	'runtime.desktop.shortNotReady': 'CU not ready',
+	'runtime.desktop.shortUnavailable': 'Desktop off',
+	'runtime.desktop.shortUnknown': 'Desktop unknown',
+	'runtime.drift.badge': 'Version drift',
+	'runtime.drift.none': 'No version drift detected',
+	'runtime.drift.unknown': 'Unknown (version not reported)',
+	'runtime.drift.tagMismatch': 'Reported version {actual} differs from image tag {expected}.',
+	'runtime.drift.behindFleet':
+		'Running {actual}; newer version {latest} is active in the fleet.',
+	'runtime.drift.fleetMismatch':
+		'Running {actual}; other fleet instances report different Hermes versions.',
+	'runtime.drift.alertTitle': 'Version drift detected',
+	'runtime.drift.alertHintManaged':
+		'Use Update Hermes to align this instance with the target image.',
+	'runtime.drift.fleetAlertTitle': 'Fleet version drift ({count})',
+	'runtime.drift.fleetAlertDesc':
+		'{count} instance(s) differ from their image tag or lag behind the newest reported Hermes version ({latest}).',
+	'runtime.drift.fleetAlertDescMixed':
+		'{count} instance(s) report inconsistent Hermes versions across the fleet.',
+	'runtime.meta.profile': 'Runtime Profile',
+	'runtime.meta.version': 'Hermes Version',
+	'runtime.meta.image': 'Container Image',
+	'runtime.meta.digest': 'Image Digest',
+	'runtime.meta.imageCreated': 'Image Created',
+	'runtime.meta.desktopStatus': 'Desktop / Computer-Use',
+	'runtime.meta.versionDrift': 'Version Drift',
+	'runtime.resources.title': 'Updated Spec Resources (Pending Recreate)',
+	'runtime.resources.desc':
+		'Saved in spec revision r{revision}. Applies on the next container recreate or Hermes update.',
+	'runtime.resources.memory': 'Memory Limit',
+	'runtime.resources.cpus': 'CPU Cores',
+	'runtime.resources.shm': '/dev/shm Size',
+	'runtime.resources.pids': 'PIDs Limit',
+	'runtime.resources.cpusValue': '{count} cores',
 
 	// Instance Actions Bar
 	'actionsBar.title': 'Lifecycle Actions',
@@ -373,6 +510,16 @@ export const en = {
 	'toast.artifactDownloaded': 'Downloaded {fileName}',
 	'toast.artifactDownloadFailed': 'Failed to download archive',
 	'toast.artifactDownloadFailedWithCode': 'Failed to download archive ({code})',
+	'toast.digestCopied': 'Copied full image digest',
+	'toast.digestCopyFailed': 'Unable to copy digest to clipboard',
+	'toast.updateQueued': 'Queued Hermes update for "{name}"',
+	'toast.updateFailed': 'Failed to queue Hermes update',
+	'toast.updateFailedWithCode': 'Failed to queue Hermes update ({code})',
+	'toast.resourcesSaved': 'Saved resource limits for "{name}" (r{revision})',
+	'toast.resourcesSavedDesc':
+		'New limits will apply on the next container recreate or Hermes update.',
+	'toast.resourcesFailed': 'Failed to update resource limits',
+	'toast.resourcesFailedWithCode': 'Failed to update resource limits ({code})',
 
 	// Instance Detail Page (/instances/[id])
 	'detail.titleFallback': 'Instance Detail',

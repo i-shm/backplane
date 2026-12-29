@@ -24,6 +24,7 @@
 		NodeSummary
 	} from '$lib/api/generated/types.gen';
 	import Button from '$lib/components/app/button.svelte';
+	import CopyDigest from '$lib/components/app/copy-digest.svelte';
 	import DataTable, {
 		type BackplaneTableFeatures
 	} from '$lib/components/app/data-table.svelte';
@@ -38,15 +39,19 @@
 	import RemoveInstanceDialog from '$lib/components/patterns/remove-instance-dialog.svelte';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.js';
 	import {
+		detectVersionDrift,
 		formatHealthStatus,
 		formatInstanceAction,
+		formatInstanceProfile,
 		formatInstanceState,
 		formatJobStatus,
 		formatNumber,
 		formatPortMapping,
 		formatRelativeTime,
 		formatTimestamp,
-		splitImageReference
+		formatVersionDriftReason,
+		splitImageReference,
+		type VersionDriftInfo
 	} from '$lib/format';
 	import { t } from '$lib/i18n';
 
@@ -146,6 +151,17 @@
 		return map;
 	});
 
+	const driftById = $derived.by(() => {
+		const map = new Map<string, VersionDriftInfo>();
+		for (const item of instances) {
+			const drift = detectVersionDrift(item, instances);
+			if (drift) {
+				map.set(item.id, drift);
+			}
+		}
+		return map;
+	});
+
 	const filteredInstances = $derived.by(() => {
 		const term = search.trim().toLowerCase();
 		return instances.filter((instance) => {
@@ -167,6 +183,10 @@
 				nodeName,
 				instance.managed ? 'managed' : 'discovered unmanaged',
 				instance.managed ? t('status.ownership.managed') : t('status.ownership.discovered'),
+				instance.profile ?? '',
+				formatInstanceProfile(instance.profile),
+				instance.version ?? '',
+				instance.image_digest ?? '',
 				instance.state,
 				formatInstanceState(instance.state),
 				instance.health,
@@ -218,8 +238,8 @@
 			cell: (info) => renderSnippet(instanceHealthCell, { health: info.getValue() })
 		}),
 		columnHelper.accessor('image', {
-			header: t('instances.col.image'),
-			cell: (info) => renderSnippet(instanceImageCell, { image: info.getValue() })
+			header: t('instances.col.runtime'),
+			cell: (info) => renderSnippet(instanceRuntimeCell, { instance: info.row.original })
 		}),
 		columnHelper.accessor(
 			(row) =>
@@ -282,13 +302,47 @@
 	<StatusBadge kind="health" value={health} />
 {/snippet}
 
-{#snippet instanceImageCell({ image }: { image: string })}
-	{@const parts = splitImageReference(image)}
-	<div class="flex max-w-56 flex-col leading-tight" title={image}>
-		<span class="truncate font-mono text-[11px] text-foreground">{parts.shortName}</span>
-		{#if parts.tag}
-			<span class="truncate font-mono text-[11px] text-muted-foreground">{parts.tag}</span>
-		{/if}
+{#snippet instanceRuntimeCell({ instance }: { instance: InstanceSummary })}
+	{@const parts = splitImageReference(instance.image)}
+	{@const drift = driftById.get(instance.id) ?? null}
+	{@const versionText = instance.version?.trim() || null}
+	{@const showDesktopBadge = instance.profile === 'desktop' || instance.desktop_status != null}
+	<div class="flex max-w-72 flex-col gap-1 leading-tight">
+		<div class="flex flex-wrap items-center gap-1">
+			<StatusBadge kind="profile" value={instance.profile} />
+			<span
+				class="font-mono text-[11px] {versionText ? 'font-medium text-foreground' : 'text-muted-foreground'}"
+			>
+				{versionText ?? t('runtime.versionUnknown')}
+			</span>
+			{#if drift}
+				<StatusBadge kind="drift" title={formatVersionDriftReason(drift)} />
+			{/if}
+			{#if showDesktopBadge}
+				<StatusBadge
+					kind="desktop"
+					value={instance.desktop_status}
+					profile={instance.profile}
+					compact
+				/>
+			{/if}
+		</div>
+		<span class="truncate font-mono text-[11px] text-foreground" title={instance.image}>
+			{parts.shortName}{#if parts.tag}{parts.tag.startsWith('@') ? parts.tag : `:${parts.tag}`}{/if}
+		</span>
+		<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+			<CopyDigest digest={instance.image_digest} />
+			{#if instance.image_created_at}
+				<span
+					class="truncate tabular-nums"
+					title={formatTimestamp(instance.image_created_at)}
+				>
+					{formatRelativeTime(instance.image_created_at)}
+				</span>
+			{:else}
+				<span>{t('runtime.createdUnknown')}</span>
+			{/if}
+		</div>
 	</div>
 {/snippet}
 
@@ -491,6 +545,10 @@
 				{#each filteredInstances as instance (instance.id)}
 					{@const host = nodeById.get(instance.node_id)}
 					{@const imageParts = splitImageReference(instance.image)}
+					{@const drift = driftById.get(instance.id) ?? null}
+					{@const versionText = instance.version?.trim() || null}
+					{@const showDesktopBadge =
+						instance.profile === 'desktop' || instance.desktop_status != null}
 					{@const portsText =
 						instance.ports && instance.ports.length > 0
 							? instance.ports.map(formatPortMapping).join(', ')
@@ -526,8 +584,12 @@
 
 							<div class="flex flex-wrap items-center gap-1.5">
 								<StatusBadge kind="managed" value={Boolean(instance.managed)} />
+								<StatusBadge kind="profile" value={instance.profile} />
 								<StatusBadge kind="instance" value={instance.state} />
 								<StatusBadge kind="health" value={instance.health} />
+								{#if drift}
+									<StatusBadge kind="drift" title={formatVersionDriftReason(drift)} />
+								{/if}
 							</div>
 						</div>
 
@@ -549,12 +611,57 @@
 								</dd>
 							</div>
 
+							<div class="flex min-w-0 flex-col gap-0.5">
+								<dt class="text-[11px] text-muted-foreground">{t('instances.card.version')}</dt>
+								<dd class="truncate font-mono text-[11px] {versionText ? 'text-foreground' : 'text-muted-foreground'}">
+									{versionText ?? t('runtime.versionUnknown')}
+								</dd>
+							</div>
+
+							<div class="flex min-w-0 flex-col gap-0.5 tabular-nums">
+								<dt class="text-[11px] text-muted-foreground">{t('instances.card.imageCreated')}</dt>
+								<dd
+									class="truncate text-[11px] {instance.image_created_at ? 'text-foreground' : 'text-muted-foreground'}"
+									title={formatTimestamp(instance.image_created_at)}
+								>
+									{instance.image_created_at
+										? formatRelativeTime(instance.image_created_at)
+										: t('runtime.createdUnknown')}
+								</dd>
+							</div>
+
 							<div class="col-span-2 flex min-w-0 flex-col gap-0.5">
 								<dt class="text-[11px] text-muted-foreground">{t('instances.col.image')}</dt>
 								<dd class="break-all font-mono text-[11px] text-foreground" title={instance.image}>
-									{imageParts.shortName}{#if imageParts.tag}:{imageParts.tag}{/if}
+									{imageParts.shortName}{#if imageParts.tag}{imageParts.tag.startsWith('@') ? imageParts.tag : `:${imageParts.tag}`}{/if}
 								</dd>
 							</div>
+
+							<div class="col-span-2 flex min-w-0 flex-col gap-0.5">
+								<dt class="text-[11px] text-muted-foreground">{t('instances.card.digest')}</dt>
+								<dd class="min-w-0">
+									<CopyDigest digest={instance.image_digest} />
+								</dd>
+							</div>
+
+							{#if showDesktopBadge}
+								<div class="col-span-2 flex min-w-0 flex-col gap-1">
+									<dt class="text-[11px] text-muted-foreground">{t('instances.card.desktop')}</dt>
+									<dd class="flex flex-wrap items-center gap-1.5">
+										<StatusBadge
+											kind="desktop"
+											value={instance.desktop_status}
+											profile={instance.profile}
+										/>
+									</dd>
+								</div>
+							{/if}
+
+							{#if drift}
+								<div class="col-span-2 border border-border bg-muted/30 px-2 py-1.5 text-[11px] text-foreground">
+									{formatVersionDriftReason(drift)}
+								</div>
+							{/if}
 
 							{#if instance.url || portsText}
 								<div class="col-span-2 flex min-w-0 flex-col gap-0.5">

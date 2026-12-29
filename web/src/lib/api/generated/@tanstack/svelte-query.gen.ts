@@ -3,8 +3,8 @@
 import { type DefaultError, type MutationOptions, queryOptions } from '@tanstack/svelte-query';
 
 import { client } from '../client.gen';
-import { getFleet, getHealthz, getJob, getJobArtifact, getOpenApi, type Options, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove } from '../sdk.gen';
-import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResponse } from '../types.gen';
+import { getFleet, getHealthz, getJob, getJobArtifact, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove, postInstanceUpdate } from '../sdk.gen';
+import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse } from '../types.gen';
 
 /**
  * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
@@ -156,6 +156,58 @@ export const postInstanceRemoveMutation = (options?: Partial<Options<PostInstanc
     const mutationOptions: MutationOptions<PostInstanceRemoveResponse, PostInstanceRemoveError, Options<PostInstanceRemoveData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await postInstanceRemove({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Validates and persists updated resource limits on a Backplane-managed instance specification.
+ *
+ * Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,
+ * `cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next
+ * container recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored
+ * as advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without
+ * host filesystem quota support.
+ *
+ * Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
+ * (`409 Conflict`).
+ */
+export const patchInstanceResourcesMutation = (options?: Partial<Options<PatchInstanceResourcesData>>): MutationOptions<PatchInstanceResourcesResponse, PatchInstanceResourcesError, Options<PatchInstanceResourcesData>> => {
+    const mutationOptions: MutationOptions<PatchInstanceResourcesResponse, PatchInstanceResourcesError, Options<PatchInstanceResourcesData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await patchInstanceResources({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Enqueues an image update job (`update_instance`) for a Backplane-managed instance.
+ *
+ * The control plane validates the target image reference and enqueues a durable job containing
+ * both the previous and target [`backplane_domain::InstanceSpec`]. The agent stops and renames
+ * the existing container as a rollback backup, recreates the container with the target image and
+ * latest stored resource limits while preserving its data volume, and verifies readiness before
+ * deleting the backup (rolling back automatically on failure). The stored instance spec and
+ * revision are updated only after the job reports `succeeded`.
+ *
+ * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+ */
+export const postInstanceUpdateMutation = (options?: Partial<Options<PostInstanceUpdateData>>): MutationOptions<PostInstanceUpdateResponse, PostInstanceUpdateError, Options<PostInstanceUpdateData>> => {
+    const mutationOptions: MutationOptions<PostInstanceUpdateResponse, PostInstanceUpdateError, Options<PostInstanceUpdateData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postInstanceUpdate({
                 ...options,
                 ...fnOptions,
                 throwOnError: true

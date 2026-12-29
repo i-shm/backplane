@@ -12,8 +12,8 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Backplane Control Plane API",
-        version = "0.2.0",
-        description = "Fleet inventory, managed instance lifecycle, durable jobs, and node agent heartbeat API."
+        version = "0.3.0",
+        description = "Fleet inventory, runtime metadata, managed instance profiles, lifecycle actions, image updates, resource limits, durable jobs, and node agent heartbeat API."
     ),
     tags(
         (name = "health", description = "Liveness probe"),
@@ -67,6 +67,8 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
         .routes(routes!(crate::routes::instances::post_instance))
         .routes(routes!(crate::routes::instances::post_instance_action))
         .routes(routes!(crate::routes::instances::post_instance_remove))
+        .routes(routes!(crate::routes::instances::post_instance_update))
+        .routes(routes!(crate::routes::instances::patch_instance_resources))
         .routes(routes!(crate::routes::jobs::get_job))
         .routes(routes!(crate::routes::jobs::get_job_artifact))
         .routes(routes!(crate::routes::openapi::get_openapi))
@@ -105,6 +107,8 @@ mod tests {
         assert!(paths.contains_key("/api/v1/instances"));
         assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
         assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
+        assert!(paths.contains_key("/api/v1/instances/{id}/update"));
+        assert!(paths.contains_key("/api/v1/instances/{id}/resources"));
         assert!(paths.contains_key("/api/v1/jobs/{id}"));
         assert!(paths.contains_key("/api/v1/jobs/{id}/artifact"));
         assert!(paths.contains_key("/api/v1/agents/heartbeat"));
@@ -122,6 +126,13 @@ mod tests {
             "RemoveMode",
             "RemoveInstanceRequest",
             "RemoveInstanceResponse",
+            "InstanceProfile",
+            "DesktopStatus",
+            "InstanceResources",
+            "UpdateInstanceRequest",
+            "UpdateInstanceResponse",
+            "UpdateInstanceResourcesRequest",
+            "UpdateInstanceResourcesResponse",
             "JobSummary",
             "HeartbeatAck",
             "AgentJob",

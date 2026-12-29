@@ -1,15 +1,16 @@
 //! Container snapshot normalization, heartbeat construction, and exponential backoff calculation.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::time::Duration;
 
 use backplane_domain::{
-    AgentHeartbeat, NodeFacts, NodeId, PlatformCapabilities, ReportedContainer, ReportedInstance,
+    AgentHeartbeat, DesktopStatus, HealthStatus, InstanceProfile, LABEL_COMPUTER_USE_READY,
+    LABEL_DESKTOP_DETAIL, LABEL_DESKTOP_DISPLAY, LABEL_PROFILE, LABEL_URL, LABEL_VERSION,
+    NodeFacts, NodeId, PlatformCapabilities, ReportedContainer, ReportedInstance,
 };
 use backplane_platform::{HostFacts, RuntimeContainer, RuntimeVersion};
 use chrono::{DateTime, Utc};
-
-const BACKPLANE_URL_LABEL: &str = "backplane.url";
 
 /// Identity and timestamp metadata attached to a generated [`AgentHeartbeat`].
 #[derive(Debug, Clone, Copy)]
@@ -29,9 +30,45 @@ pub struct HeartbeatContext<'a> {
 pub fn map_runtime_container(container: &RuntimeContainer) -> ReportedContainer {
     let url = container
         .labels
-        .get(BACKPLANE_URL_LABEL)
+        .get(LABEL_URL)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+
+    let version = container
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_version_label(&container.labels));
+
+    let image_digest = container
+        .image_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let image_created_at = container
+        .image_created_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            container
+                .labels
+                .get("org.opencontainers.image.created")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+
+    let profile = container
+        .labels
+        .get(LABEL_PROFILE)
+        .and_then(|raw| InstanceProfile::from_str(raw).ok());
+
+    let desktop_status = derive_desktop_status(container, profile);
 
     ReportedContainer {
         container_id: container.id.clone(),
@@ -42,7 +79,70 @@ pub fn map_runtime_container(container: &RuntimeContainer) -> ReportedContainer 
         health: container.health,
         ports: container.ports.clone(),
         url,
+        version,
+        image_digest,
+        image_created_at,
+        profile,
+        desktop_status,
     }
+}
+
+fn extract_version_label(labels: &BTreeMap<String, String>) -> Option<String> {
+    for key in [
+        LABEL_VERSION,
+        "hermes.version",
+        "org.opencontainers.image.version",
+    ] {
+        if let Some(val) = labels.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+fn derive_desktop_status(
+    container: &RuntimeContainer,
+    profile: Option<InstanceProfile>,
+) -> Option<DesktopStatus> {
+    if profile != Some(InstanceProfile::Desktop) {
+        return None;
+    }
+
+    let is_running = container.state.eq_ignore_ascii_case("running");
+    let is_unhealthy = container.health == Some(HealthStatus::Unhealthy);
+    let ready_label = container
+        .labels
+        .get(LABEL_COMPUTER_USE_READY)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let computer_use_ready = is_running && !is_unhealthy && ready_label;
+
+    let display = container
+        .labels
+        .get(LABEL_DESKTOP_DISPLAY)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let detail = container
+        .labels
+        .get(LABEL_DESKTOP_DETAIL)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if computer_use_ready {
+                Some("desktop runtime active".to_owned())
+            } else if is_running {
+                Some("desktop profile configured; computer-use readiness not reported".to_owned())
+            } else {
+                Some("desktop container is not running".to_owned())
+            }
+        });
+
+    Some(DesktopStatus {
+        available: true,
+        computer_use_ready,
+        display,
+        detail,
+    })
 }
 
 /// Builds a complete, deterministically sorted [`AgentHeartbeat`] from probed host/runtime state.
@@ -98,7 +198,7 @@ pub fn next_backoff(attempt: u32, base_secs: u64, max_secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use backplane_domain::{HealthStatus, InstanceState, OsFamily, RuntimeKind, SupportTier};
+    use backplane_domain::{InstanceState, OsFamily, RuntimeKind, SupportTier};
     use uuid::Uuid;
 
     use super::*;
@@ -142,6 +242,9 @@ mod tests {
                 ports: Vec::new(),
                 labels: BTreeMap::new(),
                 restart_count: None,
+                version: None,
+                image_digest: None,
+                image_created_at: None,
             },
             RuntimeContainer {
                 id: "c1".to_owned(),
@@ -151,11 +254,18 @@ mod tests {
                 status_text: Some("Up 5m (healthy)".to_owned()),
                 health: Some(HealthStatus::Healthy),
                 ports: Vec::new(),
-                labels: BTreeMap::from([(
-                    "backplane.url".to_owned(),
-                    "https://a.example.com".to_owned(),
-                )]),
+                labels: BTreeMap::from([
+                    (
+                        "backplane.url".to_owned(),
+                        "https://a.example.com".to_owned(),
+                    ),
+                    (LABEL_PROFILE.to_owned(), "desktop".to_owned()),
+                    (LABEL_DESKTOP_DISPLAY.to_owned(), ":99".to_owned()),
+                ]),
                 restart_count: None,
+                version: Some("1.3.0".to_owned()),
+                image_digest: Some("sha256:abcdef".to_owned()),
+                image_created_at: Some("2026-12-28T00:00:00Z".to_owned()),
             },
         ];
 
@@ -178,9 +288,31 @@ mod tests {
             hb.instances[0].url.as_deref(),
             Some("https://a.example.com")
         );
+        assert_eq!(hb.instances[0].version.as_deref(), Some("1.3.0"));
+        assert_eq!(
+            hb.instances[0].image_digest.as_deref(),
+            Some("sha256:abcdef")
+        );
+        assert_eq!(
+            hb.instances[0].image_created_at.as_deref(),
+            Some("2026-12-28T00:00:00Z")
+        );
+        assert_eq!(hb.instances[0].profile, Some(InstanceProfile::Desktop));
+        let desktop = hb.instances[0]
+            .desktop_status
+            .as_ref()
+            .expect("desktop status derived for desktop profile");
+        assert!(desktop.available);
+        assert!(
+            !desktop.computer_use_ready,
+            "computer_use_ready must stay false until explicitly reported"
+        );
+        assert_eq!(desktop.display.as_deref(), Some(":99"));
         assert_eq!(hb.instances[1].name, "hermes-z");
         assert_eq!(hb.instances[1].state, InstanceState::Failed);
         assert_eq!(hb.instances[1].health, HealthStatus::Unknown);
+        assert_eq!(hb.instances[1].profile, None);
+        assert_eq!(hb.instances[1].desktop_status, None);
     }
 
     #[test]

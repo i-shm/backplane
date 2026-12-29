@@ -80,6 +80,8 @@ pub fn build_router(state: AppState) -> Router {
         .routes(utoipa_routes!(routes::instances::post_instance))
         .routes(utoipa_routes!(routes::instances::post_instance_action))
         .routes(utoipa_routes!(routes::instances::post_instance_remove))
+        .routes(utoipa_routes!(routes::instances::post_instance_update))
+        .routes(utoipa_routes!(routes::instances::patch_instance_resources))
         .routes(utoipa_routes!(routes::jobs::get_job))
         .routes(utoipa_routes!(routes::jobs::get_job_artifact))
         .routes(utoipa_routes!(routes::openapi::get_openapi))

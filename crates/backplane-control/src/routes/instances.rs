@@ -6,7 +6,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use backplane_domain::{
     ApiErrorBody, CreateInstanceRequest, CreateInstanceResponse, InstanceActionRequest,
-    InstanceActionResponse, RemoveInstanceRequest, RemoveInstanceResponse,
+    InstanceActionResponse, RemoveInstanceRequest, RemoveInstanceResponse, UpdateInstanceRequest,
+    UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateInstanceResponse,
 };
 use chrono::Utc;
 use uuid::Uuid;
@@ -187,6 +188,115 @@ pub async fn post_instance_remove(
     );
 
     Ok((StatusCode::ACCEPTED, Json(RemoveInstanceResponse { job })))
+}
+
+/// Enqueues an image update job (`update_instance`) for a Backplane-managed instance.
+///
+/// The control plane validates the target image reference and enqueues a durable job containing
+/// both the previous and target [`backplane_domain::InstanceSpec`]. The agent stops and renames
+/// the existing container as a rollback backup, recreates the container with the target image and
+/// latest stored resource limits while preserving its data volume, and verifies readiness before
+/// deleting the backup (rolling back automatically on failure). The stored instance spec and
+/// revision are updated only after the job reports `succeeded`.
+///
+/// Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/instances/{id}/update",
+    tag = "instances",
+    operation_id = "postInstanceUpdate",
+    security(("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Deterministic instance identifier (<node_id>:<name>)"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client idempotency key for safe retries")
+    ),
+    request_body = UpdateInstanceRequest,
+    responses(
+        (status = 202, description = "Image update job enqueued (or existing job returned on replay)", body = UpdateInstanceResponse),
+        (status = 400, description = "Invalid image reference or header", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 404, description = "Instance not found", body = ApiErrorBody),
+        (status = 409, description = "Instance is unmanaged, busy, or idempotency key conflicted", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn post_instance_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateInstanceRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<UpdateInstanceResponse>), ApiError> {
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request("invalid_json", err.body_text()))?;
+
+    let idempotency_key = match extract_idempotency_key(&headers)? {
+        Some(key) => key,
+        None => format!("update:{id}:{}", Uuid::new_v4()),
+    };
+
+    let job = state
+        .store
+        .enqueue_instance_update(&id, request, &idempotency_key, Utc::now())
+        .await?;
+
+    tracing::info!(
+        instance_id = %id,
+        job_id = %job.id,
+        "enqueued managed instance image update job"
+    );
+
+    Ok((StatusCode::ACCEPTED, Json(UpdateInstanceResponse { job })))
+}
+
+/// Validates and persists updated resource limits on a Backplane-managed instance specification.
+///
+/// Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,
+/// `cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next
+/// container recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored
+/// as advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without
+/// host filesystem quota support.
+///
+/// Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
+/// (`409 Conflict`).
+#[utoipa::path(
+    patch,
+    path = "/api/v1/instances/{id}/resources",
+    tag = "instances",
+    operation_id = "patchInstanceResources",
+    security(("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Deterministic instance identifier (<node_id>:<name>)")
+    ),
+    request_body = UpdateInstanceResourcesRequest,
+    responses(
+        (status = 200, description = "Updated resource limits persisted to a new spec revision (applies on next recreate)", body = UpdateInstanceResourcesResponse),
+        (status = 400, description = "Invalid or empty resource update payload", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 404, description = "Instance not found", body = ApiErrorBody),
+        (status = 409, description = "Instance is unmanaged or has an active job in progress", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn patch_instance_resources(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Result<Json<UpdateInstanceResourcesRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<UpdateInstanceResourcesResponse>), ApiError> {
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request("invalid_json", err.body_text()))?;
+
+    let response = state
+        .store
+        .update_instance_resources(&id, request, Utc::now(), state.stale_after)
+        .await?;
+
+    tracing::info!(
+        instance_id = %id,
+        revision = response.instance.revision,
+        "updated managed instance resource limits (applies on next recreate)"
+    );
+
+    Ok((StatusCode::OK, Json(response)))
 }
 
 fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {

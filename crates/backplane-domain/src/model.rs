@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::lifecycle::InstanceManagedFields;
+use crate::lifecycle::{InstanceManagedFields, InstanceProfile};
 use crate::platform::PlatformCapabilities;
 use crate::state::{HealthStatus, InstanceState, NodeStatus, map_podman_state};
 
@@ -105,6 +105,23 @@ pub struct NodeFacts {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Observed desktop and computer-use runtime availability for an instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DesktopStatus {
+    /// Whether a desktop runtime environment is available for this instance.
+    #[serde(default)]
+    pub available: bool,
+    /// Whether computer-use automation is verified ready (`false` until confirmed).
+    #[serde(default)]
+    pub computer_use_ready: bool,
+    /// Optional display identifier (for example `:99` or `wayland-0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    /// Optional human-readable diagnostic detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Raw container record discovered by a node agent before state normalization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ReportedContainer {
@@ -128,6 +145,21 @@ pub struct ReportedContainer {
     /// Optional external HTTPS URL associated with this container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Optional Hermes/image semantic version parsed from container metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional OCI image digest (for example `sha256:...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Optional OCI image creation timestamp string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_created_at: Option<String>,
+    /// Optional operational runtime profile derived from container labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<InstanceProfile>,
+    /// Optional desktop/computer-use runtime status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_status: Option<DesktopStatus>,
 }
 
 /// Normalized instance state included in an [`AgentHeartbeat`].
@@ -150,6 +182,21 @@ pub struct ReportedInstance {
     /// Optional external HTTPS URL for connecting to this Hermes instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Optional Hermes/image semantic version parsed from container metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional OCI image digest (for example `sha256:...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Optional OCI image creation timestamp string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_created_at: Option<String>,
+    /// Optional operational runtime profile derived from container labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<InstanceProfile>,
+    /// Optional desktop/computer-use runtime status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_status: Option<DesktopStatus>,
 }
 
 impl From<ReportedContainer> for ReportedInstance {
@@ -165,6 +212,11 @@ impl From<ReportedContainer> for ReportedInstance {
             health,
             ports: container.ports,
             url: container.url,
+            version: container.version,
+            image_digest: container.image_digest,
+            image_created_at: container.image_created_at,
+            profile: container.profile,
+            desktop_status: container.desktop_status,
         }
     }
 }
@@ -243,6 +295,21 @@ pub struct InstanceSummary {
     /// Whether Backplane owns and may mutate this instance.
     #[serde(default)]
     pub managed: bool,
+    /// Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+    #[serde(default)]
+    pub profile: InstanceProfile,
+    /// Optional Hermes/image semantic version reported by the node agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional OCI image digest reported by the node agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Optional OCI image creation timestamp reported by the node agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_created_at: Option<String>,
+    /// Optional desktop/computer-use availability metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_status: Option<DesktopStatus>,
     /// Target lifecycle state requested by the control plane, if managed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_state: Option<String>,
@@ -347,6 +414,16 @@ mod tests {
                 protocol: "tcp".to_owned(),
             }],
             url: Some("https://bob.example.com".to_owned()),
+            version: Some("0.9.1".to_owned()),
+            image_digest: Some("sha256:abcdef".to_owned()),
+            image_created_at: Some("2026-12-20T00:00:00Z".to_owned()),
+            profile: Some(InstanceProfile::Desktop),
+            desktop_status: Some(DesktopStatus {
+                available: true,
+                computer_use_ready: false,
+                display: Some(":99".to_owned()),
+                detail: Some("desktop profile configured".to_owned()),
+            }),
         };
 
         let instance = ReportedInstance::from(container);
@@ -354,6 +431,15 @@ mod tests {
         assert_eq!(instance.state, InstanceState::Degraded);
         assert_eq!(instance.health, HealthStatus::Unhealthy);
         assert_eq!(instance.ports.len(), 1);
+        assert_eq!(instance.version.as_deref(), Some("0.9.1"));
+        assert_eq!(instance.image_digest.as_deref(), Some("sha256:abcdef"));
+        assert_eq!(instance.profile, Some(InstanceProfile::Desktop));
+        assert!(
+            instance
+                .desktop_status
+                .as_ref()
+                .is_some_and(|d| d.available && !d.computer_use_ready)
+        );
     }
 
     #[test]
@@ -395,6 +481,11 @@ mod tests {
                 health: HealthStatus::Healthy,
                 ports: Vec::new(),
                 url: None,
+                version: Some("1.2.0".to_owned()),
+                image_digest: Some("sha256:112233".to_owned()),
+                image_created_at: Some("2026-12-28T00:00:00Z".to_owned()),
+                profile: Some(InstanceProfile::Headless),
+                desktop_status: None,
             }],
         };
 
@@ -436,6 +527,11 @@ mod tests {
                 url: None,
                 ports: Vec::new(),
                 managed: false,
+                profile: InstanceProfile::Headless,
+                version: Some("1.2.0".to_owned()),
+                image_digest: Some("sha256:112233".to_owned()),
+                image_created_at: Some("2026-12-28T00:00:00Z".to_owned()),
+                desktop_status: None,
                 desired_state: None,
                 revision: 0,
                 last_job_id: None,
@@ -447,6 +543,37 @@ mod tests {
         let snap_back: FleetSnapshot =
             serde_json::from_str(&snap_json).expect("deserialize FleetSnapshot");
         assert_eq!(snap_back, snapshot);
+    }
+
+    #[test]
+    fn reported_instance_and_summary_deserialize_legacy_json_without_metadata_fields() {
+        let legacy_reported: ReportedInstance = serde_json::from_str(
+            r#"{"name":"hermes-legacy","image":"hermes:1","state":"running","health":"healthy"}"#,
+        )
+        .expect("deserialize legacy ReportedInstance");
+        assert_eq!(legacy_reported.version, None);
+        assert_eq!(legacy_reported.image_digest, None);
+        assert_eq!(legacy_reported.image_created_at, None);
+        assert_eq!(legacy_reported.profile, None);
+        assert_eq!(legacy_reported.desktop_status, None);
+
+        let now = Utc::now();
+        let node_id = Uuid::nil();
+        let legacy_summary_json = serde_json::json!({
+            "id": format!("{node_id}:hermes-legacy"),
+            "node_id": node_id,
+            "name": "hermes-legacy",
+            "image": "hermes:1",
+            "state": "running",
+            "health": "healthy",
+            "updated_at": now,
+        });
+        let legacy_summary: InstanceSummary = serde_json::from_value(legacy_summary_json)
+            .expect("deserialize legacy InstanceSummary");
+        assert_eq!(legacy_summary.profile, InstanceProfile::Headless);
+        assert_eq!(legacy_summary.version, None);
+        assert_eq!(legacy_summary.image_digest, None);
+        assert_eq!(legacy_summary.desktop_status, None);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
 	import { toast } from 'svelte-sonner';
 	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
@@ -18,12 +19,21 @@
 	import InstancesTable from '$lib/components/patterns/instances-table.svelte';
 	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import NodesTable from '$lib/components/patterns/nodes-table.svelte';
-	import { formatJobKind, formatRelativeTime, formatTimestamp } from '$lib/format';
+	import {
+		formatJobKind,
+		formatNumber,
+		formatRelativeTime,
+		formatTimestamp,
+		summarizeFleetVersionDrift
+	} from '$lib/format';
 	import { t } from '$lib/i18n';
 	import { fleetActiveJob } from '$lib/state/active-job.svelte';
 
 	const fleetQuery = createQuery(() => getFleetOptions());
 	const formattedError = $derived(fleetQuery.isError ? formatApiError(fleetQuery.error) : null);
+	const fleetDrift = $derived(
+		fleetQuery.data ? summarizeFleetVersionDrift(fleetQuery.data.instances) : null
+	);
 
 	let createDialogOpen = $state(false);
 	const activeJob = $derived(fleetActiveJob.current);
@@ -185,6 +195,26 @@
 			summary={fleetQuery.data.summary}
 			instances={fleetQuery.data.instances}
 		/>
+
+		{#if fleetDrift && fleetDrift.driftedCount > 0}
+			<Alert
+				title={t('runtime.drift.fleetAlertTitle', {
+					count: formatNumber(fleetDrift.driftedCount)
+				})}
+				description={fleetDrift.latestVersion
+					? t('runtime.drift.fleetAlertDesc', {
+							count: formatNumber(fleetDrift.driftedCount),
+							latest: fleetDrift.latestVersion
+						})
+					: t('runtime.drift.fleetAlertDescMixed', {
+							count: formatNumber(fleetDrift.driftedCount)
+						})}
+			>
+				{#snippet icon()}
+					<TriangleAlertIcon />
+				{/snippet}
+			</Alert>
+		{/if}
 
 		<InstancesTable
 			instances={fleetQuery.data.instances}

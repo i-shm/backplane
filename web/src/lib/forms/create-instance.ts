@@ -5,11 +5,16 @@ import { t, type MessageKey } from '$lib/i18n';
 
 export const DEFAULT_HERMES_IMAGE = 'docker.io/nousresearch/hermes-agent:v1.1.2-desktop';
 export const DEFAULT_HOST_PORT = '19122';
+export const MAX_IMAGE_REF_LEN = 512;
+export const MAX_PIDS_LIMIT = 1_000_000;
 
 const MIB_BYTES = 1024 * 1024;
 const MAX_MIB = 1_048_576; // 1 TiB ceiling for client-side sanity check
 const INSTANCE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const PARENT_DIR_SEGMENT_RE = /(^|[\\/])\.\.([\\/]|$)/;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const DIGEST_ALGO_RE = /^[a-z0-9+._-]+$/;
+const DIGEST_HEX_RE = /^[0-9a-fA-F]+$/;
 
 const STATIC_VALIDATION_KEYS: Readonly<Record<string, MessageKey>> = {
 	'validation.nameRequired': 'validation.nameRequired',
@@ -18,11 +23,56 @@ const STATIC_VALIDATION_KEYS: Readonly<Record<string, MessageKey>> = {
 	'validation.nodeRequired': 'validation.nodeRequired',
 	'validation.imageRequired': 'validation.imageRequired',
 	'validation.imageFormat': 'validation.imageFormat',
+	'validation.imageStartInvalid': 'validation.imageStartInvalid',
+	'validation.imageDigestFormat': 'validation.imageDigestFormat',
 	'validation.hostPortRange': 'validation.hostPortRange',
 	'validation.dataDirNul': 'validation.dataDirNul',
 	'validation.dataDirTraversal': 'validation.dataDirTraversal',
 	'validation.cpusRange': 'validation.cpusRange'
 };
+
+/**
+ * Validates a container image reference (tag and/or digest syntax), returning a stable
+ * validation code on error or `null` when valid. Mirrors backend `validate_image_reference`.
+ */
+export function validateImageReferenceCode(raw: string): string | null {
+	const image = raw.trim();
+	if (image.length === 0) {
+		return 'validation.imageRequired';
+	}
+	if (image.length > MAX_IMAGE_REF_LEN) {
+		return 'validation.imageMaxLen';
+	}
+	if (/\s/.test(image) || CONTROL_CHAR_RE.test(image)) {
+		return 'validation.imageFormat';
+	}
+	if (
+		image.startsWith('/') ||
+		image.startsWith('-') ||
+		image.startsWith(':') ||
+		image.startsWith('@')
+	) {
+		return 'validation.imageStartInvalid';
+	}
+	const atIndex = image.indexOf('@');
+	if (atIndex >= 0) {
+		const repoPart = image.slice(0, atIndex);
+		const digestPart = image.slice(atIndex + 1);
+		if (repoPart.length === 0 || digestPart.length === 0) {
+			return 'validation.imageDigestFormat';
+		}
+		const colonIndex = digestPart.indexOf(':');
+		if (colonIndex <= 0) {
+			return 'validation.imageDigestFormat';
+		}
+		const algo = digestPart.slice(0, colonIndex);
+		const hex = digestPart.slice(colonIndex + 1);
+		if (!DIGEST_ALGO_RE.test(algo) || !DIGEST_HEX_RE.test(hex)) {
+			return 'validation.imageDigestFormat';
+		}
+	}
+	return null;
+}
 
 export interface ParsedEnvResult {
 	env: Record<string, string>;
@@ -35,11 +85,17 @@ export interface ParsedEnvResult {
  * when the user switches languages.
  */
 export function formatValidationError(raw: string): string {
+	if (raw === 'validation.imageMaxLen') {
+		return t('validation.imageMaxLen', { max: formatNumber(MAX_IMAGE_REF_LEN) });
+	}
 	if (raw === 'validation.memoryRange') {
 		return t('validation.memoryRange', { max: formatNumber(MAX_MIB) });
 	}
 	if (raw === 'validation.shmRange') {
 		return t('validation.shmRange', { max: formatNumber(MAX_MIB) });
+	}
+	if (raw === 'validation.pidsRange') {
+		return t('validation.pidsRange', { max: formatNumber(MAX_PIDS_LIMIT) });
 	}
 	if (raw.startsWith('validation.envMissingEquals:')) {
 		const line = raw.slice('validation.envMissingEquals:'.length);
@@ -117,14 +173,16 @@ export const createInstanceSchema = z
 			.max(31, 'validation.nameMax')
 			.regex(INSTANCE_NAME_RE, 'validation.nameFormat'),
 		node_id: z.string().trim().min(1, 'validation.nodeRequired'),
-		image: z
-			.string()
-			.trim()
-			.min(1, 'validation.imageRequired')
-			.refine(
-				(val) => !/\s/.test(val) && !val.includes('\0'),
-				'validation.imageFormat'
-			),
+		profile: z.enum(['headless', 'desktop']),
+		image: z.string().superRefine((val, ctx) => {
+			const errorCode = validateImageReferenceCode(val);
+			if (errorCode) {
+				ctx.addIssue({
+					code: 'custom',
+					message: errorCode
+				});
+			}
+		}),
 		host_port: z
 			.string()
 			.trim()
@@ -138,6 +196,7 @@ export const createInstanceSchema = z
 		memory_mib: z.string(),
 		cpus: z.string(),
 		shm_mib: z.string(),
+		pids_limit: z.string(),
 		env_text: z.string()
 	})
 	.superRefine((data, ctx) => {
@@ -196,6 +255,23 @@ export const createInstanceSchema = z
 			}
 		}
 
+		const pidsRaw = data.pids_limit.trim();
+		if (pidsRaw.length > 0) {
+			const parsed = Number(pidsRaw);
+			if (
+				!/^\d+$/.test(pidsRaw) ||
+				!Number.isInteger(parsed) ||
+				parsed < 1 ||
+				parsed > MAX_PIDS_LIMIT
+			) {
+				ctx.addIssue({
+					code: 'custom',
+					path: ['pids_limit'],
+					message: 'validation.pidsRange'
+				});
+			}
+		}
+
 		const envRaw = data.env_text.trim();
 		if (envRaw.length > 0) {
 			const parsed = parseEnvLines(envRaw);
@@ -215,6 +291,7 @@ export function createDefaultInstanceForm(defaultNodeId = ''): CreateInstanceFor
 	return {
 		name: '',
 		node_id: defaultNodeId,
+		profile: 'headless',
 		image: DEFAULT_HERMES_IMAGE,
 		host_port: DEFAULT_HOST_PORT,
 		configure_advanced: false,
@@ -222,6 +299,7 @@ export function createDefaultInstanceForm(defaultNodeId = ''): CreateInstanceFor
 		memory_mib: '',
 		cpus: '',
 		shm_mib: '',
+		pids_limit: '',
 		env_text: ''
 	};
 }
@@ -234,6 +312,7 @@ export function buildCreateInstanceRequest(data: CreateInstanceFormData): Create
 	const request: CreateInstanceRequest = {
 		name: data.name.trim(),
 		node_id: data.node_id.trim(),
+		profile: data.profile,
 		image: data.image.trim(),
 		host_port: Number(data.host_port.trim())
 	};
@@ -257,6 +336,11 @@ export function buildCreateInstanceRequest(data: CreateInstanceFormData): Create
 		const shmRaw = data.shm_mib.trim();
 		if (shmRaw.length > 0) {
 			request.shm_bytes = Math.round(Number(shmRaw) * MIB_BYTES);
+		}
+
+		const pidsRaw = data.pids_limit.trim();
+		if (pidsRaw.length > 0) {
+			request.pids_limit = Number(pidsRaw);
 		}
 
 		const envRaw = data.env_text.trim();
