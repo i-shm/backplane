@@ -26,7 +26,7 @@ if ! command -v pnpm >/dev/null 2>&1; then
   exit 1
 fi
 pnpm --dir "${ROOT_DIR}/web" check
-pnpm --dir "${ROOT_DIR}/web" build
+bash "${ROOT_DIR}/scripts/build-web.sh"
 
 echo "==> [6/6] Regenerating OpenAPI/SDK and checking for contract drift..."
 bash "${ROOT_DIR}/scripts/gen-sdk.sh"
@@ -36,4 +36,4 @@ if ! git diff --exit-code -- openapi.json web/src/lib/api/generated; then
   exit 1
 fi
 
-echo "All Phase 1 verification checks passed."
+echo "All verification checks passed."
