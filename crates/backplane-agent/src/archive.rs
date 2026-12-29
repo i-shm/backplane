@@ -250,12 +250,17 @@ fn walk_and_add_dir(
     current: &Path,
     zip: &mut ZipWriter<fs::File>,
 ) -> Result<(), String> {
-    let read_dir = fs::read_dir(current).map_err(|err| {
-        format!(
-            "failed to read directory '{}' during archive walk: {err}",
-            current.display()
-        )
-    })?;
+    let read_dir = match fs::read_dir(current) {
+        Ok(entries) => entries,
+        // Skip directories whose mapped subuid owner makes them unreadable to the host agent.
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "failed to read directory '{}' during archive walk: {err}",
+                current.display()
+            ));
+        }
+    };
 
     let mut entries: Vec<PathBuf> = Vec::new();
     for entry in read_dir {
