@@ -13,7 +13,7 @@ Backplane documentation is split by purpose. Start with the root [README](../REA
 
 ## Reference and registers
 
-- [UI component usage matrix](ui/component-usage.md) — installed shadcn-svelte components, wrapper boundaries, product usage, and catalog coverage.
+- [UI component usage matrix](ui/component-usage.md) — installed shadcn-svelte components, wrapper boundaries, product usage, and inventory status.
 - [Installed component inventory](ui/installed-components.json) — machine-readable list of the 62 installed components and their files.
 - [Skills overview](skills/README.md) — project skill snapshots and usage rules.
 - [Rust skill usage matrix](skills/usage-matrix.md) — phase gate for all Rust skills.

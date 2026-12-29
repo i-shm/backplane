@@ -88,7 +88,6 @@ curl -fsS -u "$BACKPLANE_ADMIN_USER:$BACKPLANE_ADMIN_PASSWORD" http://127.0.0.1:
 
 # Browser
 # http://<host>:8787/              fleet dashboard
-# http://<host>:8787/system/components  all 62 shadcn-svelte components regardless of API
 # http://<host>:8787/instances/<id>     read-only instance detail
 ```
 

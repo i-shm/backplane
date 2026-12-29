@@ -35,7 +35,11 @@
 	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import {
 		formatBytes,
+		formatDesiredState,
+		formatHealthStatus,
+		formatInstanceState,
 		formatJobKind,
+		formatNumber,
 		formatOsFamily,
 		formatPortMapping,
 		formatRelativeTime,
@@ -43,6 +47,7 @@
 		formatSupportTier,
 		formatTimestamp
 	} from '$lib/format';
+	import { t } from '$lib/i18n';
 
 	const instanceId = $derived.by(() => {
 		const raw = page.params.id ?? '';
@@ -87,6 +92,12 @@
 		trackedJob !== null && !isTerminalJobStatus(trackedJob.status)
 	);
 
+	const formattedPortsSummary = $derived(
+		instance?.ports && instance.ports.length > 0
+			? instance.ports.map(formatPortMapping).join(', ')
+			: null
+	);
+
 	function handleJobEnqueued(action: InstanceAction, job: JobSummary) {
 		trackedJob = job;
 		if (action === 'delete') {
@@ -108,93 +119,103 @@
 			if (job.kind === 'delete_instance') {
 				const targetName = instance?.name ?? instanceId;
 				deletedInstanceName = targetName;
-				toast.success(`Deleted instance "${targetName}"`, {
-					description: `Job ${job.id} completed`
+				toast.success(t('toast.instanceDeleted', { name: targetName }), {
+					description: t('toast.jobCompleted', { id: job.id })
 				});
 				void goto('/');
 				return;
 			}
-			toast.success(`${formatJobKind(job.kind)} succeeded`, {
-				description: `Job ${job.id} completed`
+			toast.success(t('toast.jobSucceeded', { kind: formatJobKind(job.kind) }), {
+				description: t('toast.jobCompleted', { id: job.id })
 			});
 		} else if (job.status === 'failed') {
-			toast.error(`${formatJobKind(job.kind)} failed`, {
-				description: job.error ?? `Job ${job.id} failed on node agent.`
+			toast.error(t('toast.jobFailed', { kind: formatJobKind(job.kind) }), {
+				description: job.error ?? t('toast.jobFailedFallback', { id: job.id })
 			});
 		}
 	}
 
 	const portColumnHelper = createColumnHelper<BackplaneTableFeatures, PortMapping>();
-	const portColumns = [
+	const portColumns = $derived([
 		portColumnHelper.accessor('container_port', {
-			header: 'Container Port',
+			header: t('detail.ports.col.containerPort'),
 			cell: (info) => renderSnippet(monoCell, { value: String(info.getValue()) })
 		}),
 		portColumnHelper.accessor((row) => row.host_ip ?? '—', {
 			id: 'host_ip',
-			header: 'Host Bind IP',
+			header: t('detail.ports.col.hostBindIp'),
 			cell: (info) => renderSnippet(monoCell, { value: info.getValue() })
 		}),
 		portColumnHelper.accessor((row) => (row.host_port != null ? String(row.host_port) : '—'), {
 			id: 'host_port',
-			header: 'Host Port',
+			header: t('detail.ports.col.hostPort'),
 			cell: (info) => renderSnippet(monoCell, { value: info.getValue() })
 		}),
 		portColumnHelper.accessor('protocol', {
-			header: 'Protocol',
+			header: t('detail.ports.col.protocol'),
 			cell: (info) => renderSnippet(monoCell, { value: info.getValue().toUpperCase() })
 		}),
 		portColumnHelper.display({
 			id: 'mapping',
-			header: 'Mapping',
+			header: t('detail.ports.col.mapping'),
 			cell: (info) => renderSnippet(monoCell, { value: formatPortMapping(info.row.original) })
 		})
-	];
+	]);
 
 	const instanceMetadata = $derived.by((): MetadataItem[] => {
 		if (!instance) return [];
 		return [
-			{ label: 'Instance ID', value: instance.id, mono: true },
-			{ label: 'Container Name', value: instance.name, mono: true },
+			{ label: t('detail.meta.instanceId'), value: instance.id, mono: true },
+			{ label: t('detail.meta.containerName'), value: instance.name, mono: true },
 			{
-				label: 'Management',
-				value: instance.managed === true ? 'Managed by Backplane' : 'Unmanaged (read-only)'
+				label: t('detail.meta.ownership'),
+				value:
+					instance.managed === true
+						? t('detail.meta.ownershipManaged')
+						: t('detail.meta.ownershipDiscovered')
 			},
 			{
-				label: 'Desired State',
-				value: instance.desired_state ?? '—',
-				mono: Boolean(instance.desired_state)
+				label: t('detail.meta.state'),
+				value: `${formatInstanceState(instance.state)} / ${formatHealthStatus(instance.health)}`
 			},
 			{
-				label: 'Spec Revision',
-				value: instance.managed === true ? `r${instance.revision ?? 0}` : '0 (unmanaged)',
-				mono: true
+				label: t('detail.meta.desiredState'),
+				value: formatDesiredState(instance.desired_state)
 			},
 			{
-				label: 'Last Job ID',
+				label: t('detail.meta.revision'),
+				value:
+					instance.managed === true
+						? `r${instance.revision ?? 0}`
+						: t('detail.meta.revisionUnmanaged'),
+				mono: instance.managed === true
+			},
+			{
+				label: t('detail.meta.lastJobId'),
 				value: instance.last_job_id ?? '—',
 				mono: Boolean(instance.last_job_id)
 			},
-			{ label: 'Container Image', value: instance.image, mono: true },
-			{ label: 'Host Node ID', value: instance.node_id, mono: true },
+			{ label: t('detail.meta.image'), value: instance.image, mono: true },
 			{
-				label: 'External URL',
+				label: t('detail.meta.hostNode'),
+				value: hostNode ? `${hostNode.name} (${instance.node_id})` : instance.node_id,
+				mono: !hostNode
+			},
+			{
+				label: t('detail.meta.externalUrl'),
 				value: instance.url ?? '—',
 				href: instance.url ?? null,
 				mono: Boolean(instance.url)
 			},
-			{ label: 'Runtime Status Text', value: instance.status_text ?? '—' },
 			{
-				label: 'Last Updated',
-				value: `${formatTimestamp(instance.updated_at)} (${formatRelativeTime(instance.updated_at)})`
+				label: t('detail.meta.publishedPorts'),
+				value: formattedPortsSummary ?? t('common.noneReported'),
+				mono: Boolean(formattedPortsSummary)
 			},
+			{ label: t('detail.meta.runtimeStatus'), value: instance.status_text ?? '—' },
 			{
-				label: 'Published Ports',
-				value:
-					instance.ports && instance.ports.length > 0
-						? instance.ports.map(formatPortMapping).join(', ')
-						: 'None reported',
-				mono: Boolean(instance.ports && instance.ports.length > 0)
+				label: t('detail.meta.lastUpdated'),
+				value: `${formatTimestamp(instance.updated_at)} (${formatRelativeTime(instance.updated_at)})`
 			}
 		];
 	});
@@ -203,19 +224,25 @@
 		if (!hostNode) return [];
 		const platform = hostNode.platform;
 		return [
-			{ label: 'Node Name', value: hostNode.name },
-			{ label: 'Node ID', value: hostNode.id, mono: true },
-			{ label: 'Agent Version', value: hostNode.agent_version, mono: true },
+			{ label: t('detail.node.name'), value: hostNode.name },
+			{ label: t('detail.node.id'), value: hostNode.id, mono: true },
+			{ label: t('detail.node.agentVersion'), value: hostNode.agent_version, mono: true },
 			{
-				label: 'Podman / Runtime Version',
+				label: t('detail.node.runtimeVersion'),
 				value: platform?.runtime_version ?? hostNode.podman_version ?? '—',
 				mono: true
 			},
-			{ label: 'CPU Threads', value: `${hostNode.cpu_count} vCPU` },
-			{ label: 'Total Memory', value: formatBytes(hostNode.memory_total_bytes) },
-			{ label: 'Disk Available', value: formatBytes(hostNode.disk_available_bytes) },
 			{
-				label: 'Last Heartbeat',
+				label: t('detail.node.cpuThreads'),
+				value: t('detail.node.cpuValue', { count: formatNumber(hostNode.cpu_count) })
+			},
+			{ label: t('detail.node.memoryTotal'), value: formatBytes(hostNode.memory_total_bytes) },
+			{
+				label: t('detail.node.diskAvailable'),
+				value: formatBytes(hostNode.disk_available_bytes)
+			},
+			{
+				label: t('detail.node.lastHeartbeat'),
 				value: `${formatTimestamp(hostNode.last_seen_at)} (${formatRelativeTime(hostNode.last_seen_at)})`
 			}
 		];
@@ -225,27 +252,30 @@
 		const platform = hostNode?.platform;
 		if (!platform) return [];
 		return [
-			{ label: 'Operating System', value: formatOsFamily(platform.os) },
-			{ label: 'Architecture', value: platform.arch, mono: true },
-			{ label: 'Support Tier', value: formatSupportTier(platform.tier) },
-			{ label: 'Active Runtime Kind', value: formatRuntimeKind(platform.runtime_kind) },
+			{ label: t('detail.platform.os'), value: formatOsFamily(platform.os) },
+			{ label: t('detail.platform.arch'), value: platform.arch, mono: true },
+			{ label: t('detail.platform.tier'), value: formatSupportTier(platform.tier) },
 			{
-				label: 'Supported Runtime Kinds',
+				label: t('detail.platform.activeRuntime'),
+				value: formatRuntimeKind(platform.runtime_kind)
+			},
+			{
+				label: t('detail.platform.supportedRuntimes'),
 				value:
 					platform.runtime_kinds && platform.runtime_kinds.length > 0
 						? platform.runtime_kinds.map((k) => formatRuntimeKind(k)).join(', ')
 						: '—'
 			},
-			{ label: 'Service Manager', value: platform.service_manager, mono: true },
-			{ label: 'Ingress Connector', value: platform.ingress_kind, mono: true },
+			{ label: t('detail.platform.serviceManager'), value: platform.service_manager, mono: true },
+			{ label: t('detail.platform.ingressConnector'), value: platform.ingress_kind, mono: true },
 			{
-				label: 'Bot Screen Support',
+				label: t('detail.platform.botScreen'),
 				value:
 					platform.supports_bot_screen === undefined
 						? '—'
 						: platform.supports_bot_screen
-							? 'Supported (in-container)'
-							: 'Not reported'
+							? t('detail.platform.botScreenSupported')
+							: t('common.notReported')
 			}
 		];
 	});
@@ -256,15 +286,19 @@
 {/snippet}
 
 <svelte:head>
-	<title>{instance ? `${instance.name} — Backplane` : 'Instance Detail — Backplane'}</title>
+	<title>
+		{instance
+			? t('title.instanceDetail', { name: instance.name })
+			: t('title.instanceDetailFallback')}
+	</title>
 </svelte:head>
 
 <div class="flex flex-col gap-4">
 	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2">
 			<Button variant="outline" size="sm" href="/">
 				<ArrowLeftIcon class="size-3" />
-				<span>Fleet</span>
+				<span>{t('common.fleet')}</span>
 			</Button>
 			{#if instance}
 				<div class="flex flex-wrap items-center gap-2">
@@ -274,7 +308,9 @@
 					<StatusBadge kind="health" value={instance.health} />
 				</div>
 			{:else}
-				<h1 class="text-sm font-semibold tracking-tight text-foreground">Instance Detail</h1>
+				<h1 class="text-sm font-semibold tracking-tight text-foreground">
+					{t('detail.titleFallback')}
+				</h1>
 			{/if}
 		</div>
 
@@ -287,7 +323,7 @@
 					target="_blank"
 					rel="noopener noreferrer"
 				>
-					<span>Open URL</span>
+					<span>{t('common.openUrl')}</span>
 					<ExternalLinkIcon class="size-3" />
 				</Button>
 			{/if}
@@ -302,7 +338,7 @@
 				{:else}
 					<RefreshCwIcon class="size-3" />
 				{/if}
-				<span>Refresh</span>
+				<span>{t('common.refresh')}</span>
 			</Button>
 		</div>
 	</div>
@@ -317,8 +353,8 @@
 		<Alert
 			variant="destructive"
 			title={formattedError.code
-				? `Failed to load fleet (${formattedError.code})`
-				: 'Failed to load fleet'}
+				? t('fleet.loadErrorTitleWithCode', { code: formattedError.code })
+				: t('fleet.loadErrorTitle')}
 			description={formattedError.message}
 		>
 			{#snippet icon()}
@@ -329,7 +365,7 @@
 			{/if}
 			{#snippet action()}
 				<Button variant="outline" size="sm" onclick={() => fleetQuery.refetch()}>
-					Retry
+					{t('common.retry')}
 				</Button>
 			{/snippet}
 		</Alert>
@@ -340,15 +376,17 @@
 					<JobStatusPanel
 						jobId={trackedJob.id}
 						initialJob={trackedJob}
-						title="Active Lifecycle Job"
+						title={t('jobPanel.titleActive')}
 						notifyOnTerminal={true}
 						onJobChange={handleJobChange}
 						onTerminal={handleJobTerminal}
 					/>
 				{/if}
 				<EmptyState
-					title="Instance deleted"
-					description={`Managed instance "${deletedInstanceName ?? instanceId}" has been removed from the fleet.`}
+					title={t('detail.deleted.title')}
+					description={t('detail.deleted.description', {
+						name: deletedInstanceName ?? instanceId
+					})}
 				>
 					{#snippet icon()}
 						<CircleCheckIcon />
@@ -356,15 +394,15 @@
 					{#snippet actions()}
 						<Button variant="outline" size="sm" href="/">
 							<ArrowLeftIcon class="size-3" />
-							<span>Back to Fleet</span>
+							<span>{t('common.backToFleet')}</span>
 						</Button>
 					{/snippet}
 				</EmptyState>
 			</div>
 		{:else}
 			<EmptyState
-				title="Instance not found"
-				description={`No instance with ID "${instanceId}" is present in the current fleet snapshot.`}
+				title={t('detail.notFound.title')}
+				description={t('detail.notFound.description', { id: instanceId })}
 			>
 				{#snippet icon()}
 					<SearchXIcon />
@@ -372,17 +410,102 @@
 				{#snippet actions()}
 					<Button variant="outline" size="sm" href="/">
 						<ArrowLeftIcon class="size-3" />
-						<span>Back to Fleet</span>
+						<span>{t('common.backToFleet')}</span>
 					</Button>
 				{/snippet}
 			</EmptyState>
 		{/if}
 	{:else}
+		<!-- Compact overview strip: host, spec/revision, endpoint/ports, and freshness -->
+		<div class="grid grid-cols-1 gap-px border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
+			<div class="flex flex-col gap-0.5 bg-card p-3">
+				<span class="text-[11px] font-medium text-muted-foreground">
+					{t('detail.summary.hostNode')}
+				</span>
+				<div class="flex items-center gap-1.5">
+					<span class="truncate text-xs font-medium text-foreground">
+						{hostNode?.name ?? instance.node_id}
+					</span>
+					{#if hostNode}
+						<StatusBadge kind="node" value={hostNode.status} />
+					{/if}
+				</div>
+				<span class="truncate font-mono text-[11px] text-muted-foreground" title={instance.node_id}>
+					{instance.node_id}
+				</span>
+			</div>
+
+			<div class="flex flex-col gap-0.5 bg-card p-3">
+				<span class="text-[11px] font-medium text-muted-foreground">
+					{t('detail.summary.specRevision')}
+				</span>
+				{#if instance.managed === true}
+					<span class="font-mono text-xs font-medium text-foreground tabular-nums">
+						r{instance.revision ?? 0} · {formatDesiredState(instance.desired_state)}
+					</span>
+				{:else}
+					<span class="text-xs font-medium text-muted-foreground">
+						{t('detail.summary.readOnly')}
+					</span>
+				{/if}
+				<span class="truncate font-mono text-[11px] text-muted-foreground" title={instance.image}>
+					{instance.image}
+				</span>
+			</div>
+
+			<div class="flex flex-col gap-0.5 bg-card p-3">
+				<span class="text-[11px] font-medium text-muted-foreground">
+					{t('detail.summary.endpoint')}
+				</span>
+				{#if instance.url}
+					<a
+						href={instance.url}
+						target="_blank"
+						rel="noopener noreferrer"
+						class="inline-flex items-center gap-1 truncate font-mono text-xs text-foreground underline underline-offset-2 hover:text-muted-foreground"
+						title={instance.url}
+					>
+						<span class="truncate">{instance.url}</span>
+						<ExternalLinkIcon class="size-3 shrink-0" />
+					</a>
+				{:else if formattedPortsSummary}
+					<span class="truncate font-mono text-xs text-foreground" title={formattedPortsSummary}>
+						{formattedPortsSummary}
+					</span>
+				{:else}
+					<span class="text-xs text-muted-foreground">—</span>
+				{/if}
+				{#if instance.url && formattedPortsSummary}
+					<span
+						class="truncate font-mono text-[11px] text-muted-foreground"
+						title={formattedPortsSummary}
+					>
+						{formattedPortsSummary}
+					</span>
+				{/if}
+			</div>
+
+			<div class="flex flex-col gap-0.5 bg-card p-3 tabular-nums">
+				<span class="text-[11px] font-medium text-muted-foreground">
+					{t('detail.summary.updated')}
+				</span>
+				<span class="text-xs font-medium text-foreground">
+					{formatRelativeTime(instance.updated_at)}
+				</span>
+				<span class="font-mono text-[11px] text-muted-foreground">
+					{formatTimestamp(instance.updated_at)}
+				</span>
+			</div>
+		</div>
+
 		{#if hostNode?.status === 'offline'}
 			<Alert
 				variant="destructive"
-				title="Hosting node is offline"
-				description={`Node "${hostNode.name}" has not sent a heartbeat within the liveness window (last seen ${formatTimestamp(hostNode.last_seen_at)}). Reported instance health is treated as stale/unknown until heartbeats resume.`}
+				title={t('detail.offlineNode.title')}
+				description={t('detail.offlineNode.description', {
+					name: hostNode.name,
+					timestamp: formatTimestamp(hostNode.last_seen_at)
+				})}
 			>
 				{#snippet icon()}
 					<TriangleAlertIcon />
@@ -401,7 +524,7 @@
 			<JobStatusPanel
 				jobId={effectiveJobId}
 				initialJob={trackedJob}
-				title={trackedJob ? 'Active Lifecycle Job' : 'Latest Lifecycle Job'}
+				title={trackedJob ? t('jobPanel.titleActive') : t('jobPanel.titleLatest')}
 				notifyOnTerminal={trackedJob !== null && trackedJob.id === effectiveJobId}
 				onJobChange={handleJobChange}
 				onTerminal={handleJobTerminal}
@@ -410,19 +533,19 @@
 
 		<Tabs.Root bind:value={activeTab}>
 			<Tabs.List>
-				<Tabs.Trigger value="overview">Overview</Tabs.Trigger>
-				<Tabs.Trigger value="platform">Host & Platform</Tabs.Trigger>
+				<Tabs.Trigger value="overview">{t('detail.tabs.overview')}</Tabs.Trigger>
+				<Tabs.Trigger value="platform">{t('detail.tabs.platform')}</Tabs.Trigger>
 				<Tabs.Trigger value="ports">
-					Network & Ports ({instance.ports?.length ?? 0})
+					{t('detail.tabs.ports', { count: formatNumber(instance.ports?.length ?? 0) })}
 				</Tabs.Trigger>
 			</Tabs.List>
 
 			<Tabs.Content value="overview">
 				<Panel
-					title="Instance Metadata"
+					title={t('detail.overview.title')}
 					description={instance.managed === true
-						? 'Backplane-managed container specification and latest heartbeat status.'
-						: 'Read-only container state derived from the hosting node agent heartbeat.'}
+						? t('detail.overview.descManaged')
+						: t('detail.overview.descDiscovered')}
 				>
 					<MetadataGrid items={instanceMetadata} />
 				</Panel>
@@ -432,8 +555,8 @@
 				<div class="flex flex-col gap-4">
 					{#if hostNode}
 						<Panel
-							title={`Hosting Node: ${hostNode.name}`}
-							description="Machine capacity and agent metadata reported by the host."
+							title={t('detail.node.panelTitle', { name: hostNode.name })}
+							description={t('detail.node.panelDesc')}
 						>
 							{#snippet actions()}
 								<StatusBadge kind="node" value={hostNode.status} />
@@ -446,15 +569,15 @@
 
 						{#if hostNode.platform}
 							<Panel
-								title="Platform Capabilities & Limitations"
-								description="Reported by backplane-platform adapter (ADR 0002)."
+								title={t('detail.platform.panelTitle')}
+								description={t('detail.platform.panelDesc')}
 							>
 								<div class="flex flex-col gap-3">
 									<MetadataGrid items={platformMetadata} />
 
 									<div class="flex flex-col gap-1.5">
 										<span class="text-[11px] font-medium text-muted-foreground">
-											Reported Capabilities
+											{t('detail.platform.capabilitiesHeading')}
 										</span>
 										{#if hostNode.platform.capabilities && hostNode.platform.capabilities.length > 0}
 											<div class="flex flex-wrap gap-1.5">
@@ -463,18 +586,20 @@
 												{/each}
 											</div>
 										{:else}
-											<p class="text-xs text-muted-foreground">No capability tags reported.</p>
+											<p class="text-xs text-muted-foreground">
+												{t('detail.platform.noCapabilities')}
+											</p>
 										{/if}
 									</div>
 
 									<div class="flex flex-col gap-1.5">
 										<span class="text-[11px] font-medium text-muted-foreground">
-											Platform Limitations & Prerequisites
+											{t('detail.platform.limitationsHeading')}
 										</span>
 										{#if hostNode.platform.limitations && hostNode.platform.limitations.length > 0}
 											<Alert
-												title="Explicit host limitations"
-												description="Control-plane scheduling fails closed against these host constraints."
+												title={t('detail.platform.limitationsAlertTitle')}
+												description={t('detail.platform.limitationsAlertDesc')}
 											>
 												{#snippet icon()}
 													<TriangleAlertIcon />
@@ -487,7 +612,7 @@
 											</Alert>
 										{:else}
 											<p class="text-xs text-muted-foreground">
-												No explicit limitations reported by this host adapter.
+												{t('detail.platform.noLimitations')}
 											</p>
 										{/if}
 									</div>
@@ -495,15 +620,15 @@
 							</Panel>
 						{:else}
 							<Alert
-								title="Platform capability block unavailable"
-								description="This node has not reported a PlatformCapabilities block yet."
+								title={t('detail.platform.unavailableTitle')}
+								description={t('detail.platform.unavailableDesc')}
 							/>
 						{/if}
 					{:else}
 						<Alert
 							variant="destructive"
-							title="Host node record not found"
-							description={`Node "${instance.node_id}" was not returned in the current fleet snapshot.`}
+							title={t('detail.nodeMissing.title')}
+							description={t('detail.nodeMissing.desc', { nodeId: instance.node_id })}
 						/>
 					{/if}
 				</div>
@@ -511,8 +636,8 @@
 
 			<Tabs.Content value="ports">
 				<Panel
-					title="Published Ports & Ingress"
-					description="Container port mappings reported by Podman REST inspection. Control plane does not proxy user chat traffic."
+					title={t('detail.ports.panelTitle')}
+					description={t('detail.ports.panelDesc')}
 					noPadding
 				>
 					{#if instance.ports && instance.ports.length > 0}
@@ -520,8 +645,8 @@
 					{:else}
 						<div class="p-3">
 							<EmptyState
-								title="No published ports reported"
-								description="This instance did not report any published host/container port bindings in the latest heartbeat."
+								title={t('detail.ports.emptyTitle')}
+								description={t('detail.ports.emptyDesc')}
 							/>
 						</div>
 					{/if}

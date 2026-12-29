@@ -1,63 +1,113 @@
 <script lang="ts">
-	import type { FleetSummary } from '$lib/api/generated/types.gen';
+	import type { FleetSummary, InstanceSummary } from '$lib/api/generated/types.gen';
+	import { formatNumber } from '$lib/format';
+	import { t } from '$lib/i18n';
 	import Skeleton from './skeleton.svelte';
 
 	let {
 		summary,
+		instances = [],
 		loading = false
 	}: {
 		summary?: FleetSummary | null;
+		instances?: ReadonlyArray<InstanceSummary>;
 		loading?: boolean;
 	} = $props();
 
 	const metrics = $derived.by(() => {
 		if (!summary) return [];
+
+		const managedCount = instances.filter((item) => item.managed === true).length;
+		const discoveredCount = Math.max(0, summary.total_instances - managedCount);
+		const stoppedCount = instances.filter((item) => item.state === 'stopped').length;
+		const otherCount = Math.max(
+			0,
+			summary.total_instances -
+				summary.running_instances -
+				stoppedCount -
+				summary.degraded_instances
+		);
+
 		return [
 			{
-				label: 'Nodes',
-				value: summary.total_nodes,
-				sub: `${summary.online_nodes} online / ${summary.offline_nodes} offline`,
+				id: 'nodes',
+				label: t('summary.nodes.label'),
+				value: `${formatNumber(summary.online_nodes)} / ${formatNumber(summary.total_nodes)}`,
+				sub: t('summary.nodes.sub', {
+					online: formatNumber(summary.online_nodes),
+					offline: formatNumber(summary.offline_nodes)
+				}),
 				tone: summary.offline_nodes > 0 ? 'warn' : 'default'
 			},
 			{
-				label: 'Online Nodes',
-				value: summary.online_nodes,
-				sub: 'heartbeat < 30s',
-				tone: summary.online_nodes > 0 ? 'ok' : 'muted'
-			},
-			{
-				label: 'Instances',
-				value: summary.total_instances,
-				sub: `${summary.running_instances} running`,
+				id: 'instances',
+				label: t('summary.instances.label'),
+				value: formatNumber(summary.total_instances),
+				sub: t('summary.instances.sub', {
+					managed: formatNumber(managedCount),
+					discovered: formatNumber(discoveredCount)
+				}),
 				tone: 'default'
 			},
 			{
-				label: 'Degraded / Failed',
-				value: summary.degraded_instances,
-				sub: summary.degraded_instances > 0 ? 'attention required' : 'none reported',
+				id: 'managed',
+				label: t('summary.managed.label'),
+				value: formatNumber(managedCount),
+				sub: t('summary.managed.sub', {
+					discovered: formatNumber(discoveredCount)
+				}),
+				tone: 'default'
+			},
+			{
+				id: 'runState',
+				label: t('summary.runState.label'),
+				value: `${formatNumber(summary.running_instances)} / ${formatNumber(stoppedCount)}`,
+				sub:
+					otherCount > 0
+						? t('summary.runState.subWithOther', {
+								running: formatNumber(summary.running_instances),
+								stopped: formatNumber(stoppedCount),
+								other: formatNumber(otherCount)
+							})
+						: t('summary.runState.sub', {
+								running: formatNumber(summary.running_instances),
+								stopped: formatNumber(stoppedCount)
+							}),
+				tone: 'default'
+			},
+			{
+				id: 'degraded',
+				label: t('summary.degraded.label'),
+				value: formatNumber(summary.degraded_instances),
+				sub:
+					summary.degraded_instances > 0
+						? t('summary.degraded.attention')
+						: t('summary.degraded.clear'),
 				tone: summary.degraded_instances > 0 ? 'error' : 'muted'
 			}
 		] as const;
 	});
 </script>
 
-<div class="grid grid-cols-2 border border-border bg-card sm:grid-cols-4">
+<div class="grid grid-cols-2 gap-px border border-border bg-border sm:grid-cols-3 lg:grid-cols-5">
 	{#if loading}
-		{#each [0, 1, 2, 3] as idx (idx)}
+		{#each [0, 1, 2, 3, 4] as idx (idx)}
 			<div
-				class="flex flex-col gap-1.5 border-b border-r border-border p-3 last:border-r-0 sm:border-b-0"
+				class="flex flex-col gap-1.5 bg-card p-3 {idx === 4
+					? 'col-span-2 sm:col-span-2 lg:col-span-1'
+					: ''}"
 			>
 				<Skeleton class="h-3 w-20" />
-				<Skeleton class="h-6 w-12" />
+				<Skeleton class="h-6 w-14" />
 				<Skeleton class="h-3 w-28" />
 			</div>
 		{/each}
 	{:else}
-		{#each metrics as item, idx (item.label)}
+		{#each metrics as item, idx (item.id)}
 			<div
-				class="flex flex-col gap-0.5 border-b border-r border-border p-3 sm:border-b-0 {idx === 3
-					? 'border-r-0'
-					: ''} {idx === 1 ? 'border-r-0 sm:border-r' : ''} {idx >= 2 ? 'border-b-0' : ''}"
+				class="flex flex-col gap-0.5 bg-card p-3 {idx === 4
+					? 'col-span-2 sm:col-span-2 lg:col-span-1'
+					: ''}"
 			>
 				<span class="text-[11px] font-medium text-muted-foreground">{item.label}</span>
 				<span

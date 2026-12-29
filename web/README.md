@@ -4,9 +4,17 @@ Svelte 5 + SvelteKit static SPA for the Backplane fleet console. The production 
 
 ## Pages
 
-- `/` — fleet overview with Create Instance dialog and actions for managed instances.
-- `/instances/[id]` — instance detail with read-only metadata and lifecycle controls/job status for managed instances.
-- `/system/components` — admin design-system and regression catalog rendering all 62 installed shadcn-svelte components.
+- `/` — fleet operations overview with summary counters (nodes online/offline, total and managed instances, running/stopped and degraded/failed counts), searchable and filterable instances and nodes tables, Create Instance dialog, managed lifecycle quick actions, and live job status tracking.
+- `/instances/[id]` — instance detail with a compact overview strip (host node, spec/revision, endpoint/ports, freshness), metadata, lifecycle controls and job status for managed instances, read-only notices for externally discovered containers, host platform capabilities/limitations, and published ports.
+
+## Internationalization (i18n)
+
+The console ships with a lightweight, dependency-free i18n layer under `src/lib/i18n/` supporting English (`en`) and Simplified Chinese (`zh-CN`):
+
+- **Locale resolution & persistence:** reads `localStorage` key `backplane.locale` when valid; otherwise falls back to `navigator.language` (`zh*` -> `zh-CN`, all others -> `en`).
+- **Live switching:** the global header includes a language switcher (`app/locale-switcher.svelte`) backed by reactive Svelte 5 `$state` runes (`src/lib/i18n/state.svelte.ts`) that updates all visible copy, validation messages, API error mappings, and `document.documentElement.lang` immediately without reloading.
+- **Type safety:** `src/lib/i18n/en.ts` defines the canonical `MessageKey` union and `src/lib/i18n/zh-CN.ts` is checked against `Record<MessageKey, string>`, so missing keys fail `svelte-check`.
+- **Locale-aware formatting:** `src/lib/format.ts` formats numbers, byte capacities (consistent `B`/`KiB`/`MiB`/`GiB`/`TiB` units), timestamps, and relative times with `Intl.NumberFormat`, `Intl.DateTimeFormat`, and `Intl.RelativeTimeFormat`.
 
 ## Prerequisites
 
@@ -43,15 +51,15 @@ Rust types and handlers are the source of truth. The generated client lives in `
 
 Regenerate with `bash scripts/gen-sdk.sh` from the repository root. Do not edit files under `src/lib/api/generated/` or hand-write fetch paths and response interfaces.
 
-`src/lib/api/client.ts` configures the generated client for same-origin relative requests and formats `ApiErrorBody` responses; it is called once from the root layout.
+`src/lib/api/client.ts` configures the generated client for same-origin relative requests and maps `ApiErrorBody` error codes to localized messages; it is initialized once from the root layout.
 
 ## UI architecture
 
-- `src/lib/components/ui/**` — vendored shadcn-svelte source (62 components). Do not add business logic or page-specific styles here.
-- `src/lib/components/app/**` — project wrappers (status badges, panels, data table, buttons, inputs, alerts, etc.).
-- `src/lib/components/patterns/**` — composed workbench patterns such as the app shell and fleet tables.
+- `src/lib/components/ui/**` — vendored shadcn-svelte source (all 62 official components remain installed). Do not add business logic or page-specific styles here.
+- `src/lib/components/app/**` — project wrappers (status badges, panels, fleet summary, locale switcher, data table, buttons, inputs, alerts, etc.).
+- `src/lib/components/patterns/**` — composed workbench patterns such as the app shell, fleet tables, lifecycle dialogs, and job status panel.
 - Business routes import only `app/**` and `patterns/**`, never `ui/**` directly.
-- `/system/components` imports every vendored component to keep the full inventory reachable and testable; see [the component usage matrix](../docs/ui/component-usage.md).
+- The temporary admin component catalog route was removed from the product UI; see [the component usage matrix](../docs/ui/component-usage.md) for the current inventory of all 62 vendored components and their active product usage.
 
 Data rules:
 

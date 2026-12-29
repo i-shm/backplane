@@ -6,9 +6,11 @@
 	import { configureApiClient } from '$lib/api/client';
 	import Toaster from '$lib/components/app/toaster.svelte';
 	import AppShell from '$lib/components/patterns/app-shell.svelte';
+	import { i18n } from '$lib/i18n';
 	import type { LayoutProps } from './$types';
 
 	configureApiClient();
+	i18n.init();
 
 	const queryClient = new QueryClient({
 		defaultOptions: {

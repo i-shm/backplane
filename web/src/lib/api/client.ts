@@ -1,5 +1,6 @@
 import { client } from '$lib/api/generated/client.gen';
 import type { ApiErrorBody, JobStatus } from '$lib/api/generated/types.gen';
+import { t, type MessageKey } from '$lib/i18n';
 
 let configured = false;
 
@@ -42,6 +43,23 @@ export interface FormattedApiError {
 	details?: string | null;
 }
 
+const API_ERROR_CODE_MAP: Record<string, MessageKey> = {
+	unauthorized: 'errors.api.unauthorized',
+	not_found: 'errors.api.notFound',
+	invalid_json: 'errors.api.invalidJson',
+	invalid_instance_spec: 'errors.api.invalidInstanceSpec',
+	invalid_idempotency_key: 'errors.api.invalidIdempotencyKey',
+	invalid_request: 'errors.api.invalidRequest',
+	node_name_conflict: 'errors.api.nodeNameConflict',
+	instance_already_exists: 'errors.api.instanceAlreadyExists',
+	instance_unmanaged: 'errors.api.instanceUnmanaged',
+	idempotency_conflict: 'errors.api.idempotencyConflict',
+	job_in_progress: 'errors.api.jobInProgress',
+	job_node_mismatch: 'errors.api.jobNodeMismatch',
+	job_not_running: 'errors.api.jobNotRunning',
+	internal_error: 'errors.api.internalError'
+};
+
 function isApiErrorBody(value: unknown): value is ApiErrorBody {
 	if (typeof value !== 'object' || value === null || !('error' in value)) {
 		return false;
@@ -58,27 +76,58 @@ function isApiErrorBody(value: unknown): value is ApiErrorBody {
 }
 
 /**
- * Extracts a safe, user-readable error summary from a generated API error response.
+ * Extracts a localized, user-readable error summary from a generated API error response,
+ * keeping raw server details on a secondary line only when informative.
  */
 export function formatApiError(error: unknown): FormattedApiError {
 	if (isApiErrorBody(error)) {
+		const code = error.error.code;
+		const mappedKey = API_ERROR_CODE_MAP[code];
+		const rawMessage = error.error.message.trim();
+		const rawDetails = error.error.details?.trim() ?? '';
+
+		if (mappedKey) {
+			const localized = t(mappedKey);
+			const secondaryParts: string[] = [];
+			if (rawMessage && rawMessage !== localized) {
+				secondaryParts.push(rawMessage);
+			}
+			if (rawDetails && rawDetails !== rawMessage && rawDetails !== localized) {
+				secondaryParts.push(rawDetails);
+			}
+			return {
+				code,
+				message: localized,
+				details: secondaryParts.length > 0 ? secondaryParts.join(' · ') : null
+			};
+		}
+
+		const fallbackParts: string[] = [];
+		if (rawMessage) fallbackParts.push(rawMessage);
+		if (rawDetails && rawDetails !== rawMessage) fallbackParts.push(rawDetails);
 		return {
-			code: error.error.code,
-			message: error.error.message,
-			details: error.error.details ?? null
+			code,
+			message: t('errors.api.unknown'),
+			details: fallbackParts.length > 0 ? fallbackParts.join(' · ') : null
 		};
 	}
+
 	if (error instanceof Error) {
+		const raw = error.message.trim();
 		return {
-			message: error.message || 'Unexpected network error'
+			message: t('errors.api.network'),
+			details: raw.length > 0 ? raw : null
 		};
 	}
+
 	if (typeof error === 'string' && error.trim().length > 0) {
 		return {
-			message: error
+			message: t('errors.api.requestFailed'),
+			details: error.trim()
 		};
 	}
+
 	return {
-		message: 'Request to control plane failed.'
+		message: t('errors.api.requestFailed')
 	};
 }

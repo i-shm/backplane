@@ -6,19 +6,12 @@
 	import { toast } from 'svelte-sonner';
 	import { defaults, superForm } from 'sveltekit-superforms';
 	import { zod4Client } from 'sveltekit-superforms/adapters';
-	import {
-		createIdempotencyKey,
-		formatApiError,
-		type FormattedApiError
-	} from '$lib/api/client';
+	import { createIdempotencyKey, formatApiError } from '$lib/api/client';
 	import {
 		getFleetQueryKey,
 		postInstanceMutation
 	} from '$lib/api/generated/@tanstack/svelte-query.gen';
-	import type {
-		CreateInstanceResponse,
-		NodeSummary
-	} from '$lib/api/generated/types.gen';
+	import type { CreateInstanceResponse, NodeSummary } from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Button from '$lib/components/app/button.svelte';
 	import Input from '$lib/components/app/input.svelte';
@@ -28,11 +21,14 @@
 	import * as Field from '$lib/components/ui/field/index.js';
 	import * as Select from '$lib/components/ui/select/index.js';
 	import { Switch } from '$lib/components/ui/switch/index.js';
+	import { formatJobStatus, formatNodeStatus } from '$lib/format';
 	import {
 		buildCreateInstanceRequest,
 		createDefaultInstanceForm,
-		createInstanceSchema
+		createInstanceSchema,
+		formatValidationError
 	} from '$lib/forms/create-instance';
+	import { t } from '$lib/i18n';
 
 	let {
 		open = $bindable(false),
@@ -46,7 +42,8 @@
 
 	const queryClient = useQueryClient();
 
-	let apiError = $state<FormattedApiError | null>(null);
+	let rawApiError = $state<unknown>(null);
+	const apiError = $derived(rawApiError !== null ? formatApiError(rawApiError) : null);
 	let lastSubmittedFingerprint = $state<string | null>(null);
 	let currentIdempotencyKey = $state<string>(createIdempotencyKey('web-create'));
 
@@ -78,7 +75,7 @@
 				// Take full control after client validation so Superforms does not overwrite
 				// our post-mutation reset or preserve/clear behavior.
 				cancel();
-				apiError = null;
+				rawApiError = null;
 
 				const body = buildCreateInstanceRequest(updatedForm.data);
 				const fingerprint = JSON.stringify(body);
@@ -95,26 +92,29 @@
 						}
 					});
 
-					toast.success(`Queued instance "${response.instance.name}"`, {
-						description: `Job ${response.job.id} (${response.job.status})`
+					toast.success(t('toast.createQueued', { name: response.instance.name }), {
+						description: t('toast.jobDetail', {
+							id: response.job.id,
+							status: formatJobStatus(response.job.status)
+						})
 					});
 
 					// Reset form state and rotate idempotency key for the next creation.
 					lastSubmittedFingerprint = null;
 					currentIdempotencyKey = createIdempotencyKey('web-create');
-					apiError = null;
+					rawApiError = null;
 					form.reset({ data: createDefaultInstanceForm(pickDefaultNodeId()) });
 					open = false;
 
 					void queryClient.invalidateQueries({ queryKey: getFleetQueryKey() });
 					onCreated?.(response);
 				} catch (error) {
+					rawApiError = error;
 					const formatted = formatApiError(error);
-					apiError = formatted;
 					toast.error(
 						formatted.code
-							? `Failed to create instance (${formatted.code})`
-							: 'Failed to create instance',
+							? t('toast.createFailedWithCode', { code: formatted.code })
+							: t('toast.createFailed'),
 						{
 							description: formatted.message
 						}
@@ -128,16 +128,17 @@
 
 	const isSubmitting = $derived(createInstanceMutation.isPending);
 
-	const selectedNode = $derived(
-		nodes.find((n) => n.id === $formData.node_id) ?? null
-	);
+	const selectedNode = $derived(nodes.find((n) => n.id === $formData.node_id) ?? null);
 
 	const selectedNodeLabel = $derived(
 		selectedNode
-			? `${selectedNode.name} (${selectedNode.status})`
+			? t('createDialog.field.node.option', {
+					name: selectedNode.name,
+					status: formatNodeStatus(selectedNode.status)
+				})
 			: nodes.length === 0
-				? 'No registered nodes'
-				: 'Select target node'
+				? t('createDialog.field.node.none')
+				: t('createDialog.field.node.placeholder')
 	);
 
 	$effect(() => {
@@ -158,12 +159,10 @@
 	>
 		<Dialog.Header class="border-b border-border pb-2.5">
 			<Dialog.Title class="text-sm font-semibold tracking-tight">
-				Create Managed Instance
+				{t('createDialog.title')}
 			</Dialog.Title>
 			<Dialog.Description class="text-[11px] text-muted-foreground">
-				Enqueue a <span class="font-mono">create_instance</span> job on a registered node. The
-				container is labeled <span class="font-mono">backplane.managed=true</span> and bound on
-				<span class="font-mono">127.0.0.1:&lt;host_port&gt; -&gt; 9120/tcp</span>.
+				{t('createDialog.description')}
 			</Dialog.Description>
 		</Dialog.Header>
 
@@ -171,8 +170,8 @@
 			{#if nodes.length === 0}
 				<Alert
 					variant="destructive"
-					title="No target nodes available"
-					description="Start backplane-agent on a host before creating a managed instance."
+					title={t('createDialog.noNodesTitle')}
+					description={t('createDialog.noNodesDesc')}
 				>
 					{#snippet icon()}
 						<AlertCircleIcon />
@@ -183,19 +182,16 @@
 			<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 				<Formsnap.Field {form} name="name">
 					{#snippet children({ errors })}
-						<Field.Field
-							data-invalid={errors.length > 0 ? 'true' : undefined}
-							class="gap-1"
-						>
+						<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 							<Formsnap.Control>
 								{#snippet children({ props })}
 									<Field.Label for={props.id} class="text-[11px] font-medium">
-										Instance Name
+										{t('createDialog.field.name.label')}
 									</Field.Label>
 									<Input
 										{...props}
 										bind:value={$formData.name}
-										placeholder="hermes-pilot-1"
+										placeholder={t('createDialog.field.name.placeholder')}
 										autocomplete="off"
 										spellcheck={false}
 										disabled={isSubmitting}
@@ -203,13 +199,15 @@
 								{/snippet}
 							</Formsnap.Control>
 							<Formsnap.Description class="text-[11px] text-muted-foreground">
-								Lowercase slug (a-z, 0-9, -, max 31 chars).
+								{t('createDialog.field.name.help')}
 							</Formsnap.Description>
 							<Formsnap.FieldErrors>
 								{#snippet children({ errors: fieldErrs })}
 									<Field.Error
 										class="text-[11px]"
-										errors={fieldErrs.map((message) => ({ message }))}
+										errors={fieldErrs.map((message) => ({
+											message: formatValidationError(message)
+										}))}
 									/>
 								{/snippet}
 							</Formsnap.FieldErrors>
@@ -219,14 +217,11 @@
 
 				<Formsnap.Field {form} name="node_id">
 					{#snippet children({ errors })}
-						<Field.Field
-							data-invalid={errors.length > 0 ? 'true' : undefined}
-							class="gap-1"
-						>
+						<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 							<Formsnap.Control>
 								{#snippet children({ props })}
 									<Field.Label for={props.id} class="text-[11px] font-medium">
-										Target Node
+										{t('createDialog.field.node.label')}
 									</Field.Label>
 									<Select.Root
 										type="single"
@@ -249,15 +244,19 @@
 										</Select.Trigger>
 										<Select.Content class="rounded-none shadow-none">
 											{#each nodes as node (node.id)}
+												{@const nodeStatusText = formatNodeStatus(node.status)}
 												<Select.Item
 													value={node.id}
-													label={`${node.name} (${node.status})`}
+													label={t('createDialog.field.node.option', {
+														name: node.name,
+														status: nodeStatusText
+													})}
 													class="rounded-none text-xs"
 												>
 													<span class="flex w-full items-center justify-between gap-2">
 														<span class="truncate">{node.name}</span>
-														<span class="font-mono text-[10px] text-muted-foreground">
-															{node.status}
+														<span class="text-[10px] text-muted-foreground">
+															{nodeStatusText}
 														</span>
 													</span>
 												</Select.Item>
@@ -268,16 +267,20 @@
 							</Formsnap.Control>
 							<Formsnap.Description class="text-[11px] text-muted-foreground">
 								{#if selectedNode && selectedNode.status !== 'online'}
-									Node is {selectedNode.status}; job will queue until online.
+									{t('createDialog.field.node.helpNotOnline', {
+										status: formatNodeStatus(selectedNode.status)
+									})}
 								{:else}
-									Host node executing this container.
+									{t('createDialog.field.node.helpOnline')}
 								{/if}
 							</Formsnap.Description>
 							<Formsnap.FieldErrors>
 								{#snippet children({ errors: fieldErrs })}
 									<Field.Error
 										class="text-[11px]"
-										errors={fieldErrs.map((message) => ({ message }))}
+										errors={fieldErrs.map((message) => ({
+											message: formatValidationError(message)
+										}))}
 									/>
 								{/snippet}
 							</Formsnap.FieldErrors>
@@ -289,19 +292,16 @@
 			<div class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_9rem]">
 				<Formsnap.Field {form} name="image">
 					{#snippet children({ errors })}
-						<Field.Field
-							data-invalid={errors.length > 0 ? 'true' : undefined}
-							class="gap-1"
-						>
+						<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 							<Formsnap.Control>
 								{#snippet children({ props })}
 									<Field.Label for={props.id} class="text-[11px] font-medium">
-										Container Image
+										{t('createDialog.field.image.label')}
 									</Field.Label>
 									<Input
 										{...props}
 										bind:value={$formData.image}
-										placeholder="docker.io/nousresearch/hermes-agent:v1.1.2-desktop"
+										placeholder={t('createDialog.field.image.placeholder')}
 										autocomplete="off"
 										spellcheck={false}
 										class="font-mono"
@@ -313,7 +313,9 @@
 								{#snippet children({ errors: fieldErrs })}
 									<Field.Error
 										class="text-[11px]"
-										errors={fieldErrs.map((message) => ({ message }))}
+										errors={fieldErrs.map((message) => ({
+											message: formatValidationError(message)
+										}))}
 									/>
 								{/snippet}
 							</Formsnap.FieldErrors>
@@ -323,33 +325,32 @@
 
 				<Formsnap.Field {form} name="host_port">
 					{#snippet children({ errors })}
-						<Field.Field
-							data-invalid={errors.length > 0 ? 'true' : undefined}
-							class="gap-1"
-						>
+						<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 							<Formsnap.Control>
 								{#snippet children({ props })}
 									<Field.Label for={props.id} class="text-[11px] font-medium">
-										Host Port
+										{t('createDialog.field.hostPort.label')}
 									</Field.Label>
 									<Input
 										{...props}
 										bind:value={$formData.host_port}
 										inputmode="numeric"
-										placeholder="19122"
+										placeholder={t('createDialog.field.hostPort.placeholder')}
 										class="font-mono tabular-nums"
 										disabled={isSubmitting}
 									/>
 								{/snippet}
 							</Formsnap.Control>
 							<Formsnap.Description class="text-[11px] text-muted-foreground">
-								1024–65535 (loopback).
+								{t('createDialog.field.hostPort.help')}
 							</Formsnap.Description>
 							<Formsnap.FieldErrors>
 								{#snippet children({ errors: fieldErrs })}
 									<Field.Error
 										class="text-[11px]"
-										errors={fieldErrs.map((message) => ({ message }))}
+										errors={fieldErrs.map((message) => ({
+											message: formatValidationError(message)
+										}))}
 									/>
 								{/snippet}
 							</Formsnap.FieldErrors>
@@ -363,10 +364,10 @@
 			>
 				<div class="flex flex-col gap-0.5">
 					<Field.Label for="create-instance-advanced" class="text-[11px] font-medium">
-						Resource limits, data directory &amp; environment
+						{t('createDialog.advanced.label')}
 					</Field.Label>
 					<span class="text-[11px] text-muted-foreground">
-						Optional overrides; leave disabled to use agent defaults.
+						{t('createDialog.advanced.help')}
 					</span>
 				</div>
 				<Switch
@@ -381,20 +382,17 @@
 					<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
 						<Formsnap.Field {form} name="memory_mib">
 							{#snippet children({ errors })}
-								<Field.Field
-									data-invalid={errors.length > 0 ? 'true' : undefined}
-									class="gap-1"
-								>
+								<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 									<Formsnap.Control>
 										{#snippet children({ props })}
 											<Field.Label for={props.id} class="text-[11px] font-medium">
-												Memory (MiB)
+												{t('createDialog.field.memory.label')}
 											</Field.Label>
 											<Input
 												{...props}
 												bind:value={$formData.memory_mib}
 												inputmode="numeric"
-												placeholder="2048"
+												placeholder={t('createDialog.field.memory.placeholder')}
 												class="font-mono tabular-nums"
 												disabled={isSubmitting}
 											/>
@@ -404,7 +402,9 @@
 										{#snippet children({ errors: fieldErrs })}
 											<Field.Error
 												class="text-[11px]"
-												errors={fieldErrs.map((message) => ({ message }))}
+												errors={fieldErrs.map((message) => ({
+													message: formatValidationError(message)
+												}))}
 											/>
 										{/snippet}
 									</Formsnap.FieldErrors>
@@ -414,20 +414,17 @@
 
 						<Formsnap.Field {form} name="cpus">
 							{#snippet children({ errors })}
-								<Field.Field
-									data-invalid={errors.length > 0 ? 'true' : undefined}
-									class="gap-1"
-								>
+								<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 									<Formsnap.Control>
 										{#snippet children({ props })}
 											<Field.Label for={props.id} class="text-[11px] font-medium">
-												CPUs (cores)
+												{t('createDialog.field.cpus.label')}
 											</Field.Label>
 											<Input
 												{...props}
 												bind:value={$formData.cpus}
 												inputmode="decimal"
-												placeholder="1.5"
+												placeholder={t('createDialog.field.cpus.placeholder')}
 												class="font-mono tabular-nums"
 												disabled={isSubmitting}
 											/>
@@ -437,7 +434,9 @@
 										{#snippet children({ errors: fieldErrs })}
 											<Field.Error
 												class="text-[11px]"
-												errors={fieldErrs.map((message) => ({ message }))}
+												errors={fieldErrs.map((message) => ({
+													message: formatValidationError(message)
+												}))}
 											/>
 										{/snippet}
 									</Formsnap.FieldErrors>
@@ -447,20 +446,17 @@
 
 						<Formsnap.Field {form} name="shm_mib">
 							{#snippet children({ errors })}
-								<Field.Field
-									data-invalid={errors.length > 0 ? 'true' : undefined}
-									class="gap-1"
-								>
+								<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 									<Formsnap.Control>
 										{#snippet children({ props })}
 											<Field.Label for={props.id} class="text-[11px] font-medium">
-												/dev/shm (MiB)
+												{t('createDialog.field.shm.label')}
 											</Field.Label>
 											<Input
 												{...props}
 												bind:value={$formData.shm_mib}
 												inputmode="numeric"
-												placeholder="64"
+												placeholder={t('createDialog.field.shm.placeholder')}
 												class="font-mono tabular-nums"
 												disabled={isSubmitting}
 											/>
@@ -470,7 +466,9 @@
 										{#snippet children({ errors: fieldErrs })}
 											<Field.Error
 												class="text-[11px]"
-												errors={fieldErrs.map((message) => ({ message }))}
+												errors={fieldErrs.map((message) => ({
+													message: formatValidationError(message)
+												}))}
 											/>
 										{/snippet}
 									</Formsnap.FieldErrors>
@@ -481,19 +479,16 @@
 
 					<Formsnap.Field {form} name="data_dir">
 						{#snippet children({ errors })}
-							<Field.Field
-								data-invalid={errors.length > 0 ? 'true' : undefined}
-								class="gap-1"
-							>
+							<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 								<Formsnap.Control>
 									{#snippet children({ props })}
 										<Field.Label for={props.id} class="text-[11px] font-medium">
-											Data Directory (optional)
+											{t('createDialog.field.dataDir.label')}
 										</Field.Label>
 										<Input
 											{...props}
 											bind:value={$formData.data_dir}
-											placeholder="Relative to agent data root (default: instance name)"
+											placeholder={t('createDialog.field.dataDir.placeholder')}
 											autocomplete="off"
 											spellcheck={false}
 											class="font-mono"
@@ -502,13 +497,15 @@
 									{/snippet}
 								</Formsnap.Control>
 								<Formsnap.Description class="text-[11px] text-muted-foreground">
-									Must stay strictly within the agent data root; no ".." traversal.
+									{t('createDialog.field.dataDir.help')}
 								</Formsnap.Description>
 								<Formsnap.FieldErrors>
 									{#snippet children({ errors: fieldErrs })}
 										<Field.Error
 											class="text-[11px]"
-											errors={fieldErrs.map((message) => ({ message }))}
+											errors={fieldErrs.map((message) => ({
+												message: formatValidationError(message)
+											}))}
 										/>
 									{/snippet}
 								</Formsnap.FieldErrors>
@@ -518,20 +515,17 @@
 
 					<Formsnap.Field {form} name="env_text">
 						{#snippet children({ errors })}
-							<Field.Field
-								data-invalid={errors.length > 0 ? 'true' : undefined}
-								class="gap-1"
-							>
+							<Field.Field data-invalid={errors.length > 0 ? 'true' : undefined} class="gap-1">
 								<Formsnap.Control>
 									{#snippet children({ props })}
 										<Field.Label for={props.id} class="text-[11px] font-medium">
-											Environment Variables (optional)
+											{t('createDialog.field.env.label')}
 										</Field.Label>
 										<Textarea
 											{...props}
 											bind:value={$formData.env_text}
 											rows={3}
-											placeholder="HERMES_MODE=desktop&#10;TZ=UTC"
+											placeholder={t('createDialog.field.env.placeholder')}
 											spellcheck={false}
 											class="font-mono"
 											disabled={isSubmitting}
@@ -539,13 +533,15 @@
 									{/snippet}
 								</Formsnap.Control>
 								<Formsnap.Description class="text-[11px] text-muted-foreground">
-									One KEY=VALUE entry per line. Blank lines are ignored.
+									{t('createDialog.field.env.help')}
 								</Formsnap.Description>
 								<Formsnap.FieldErrors>
 									{#snippet children({ errors: fieldErrs })}
 										<Field.Error
 											class="text-[11px]"
-											errors={fieldErrs.map((message) => ({ message }))}
+											errors={fieldErrs.map((message) => ({
+												message: formatValidationError(message)
+											}))}
 										/>
 									{/snippet}
 								</Formsnap.FieldErrors>
@@ -559,8 +555,8 @@
 				<Alert
 					variant="destructive"
 					title={apiError.code
-						? `Create request rejected (${apiError.code})`
-						: 'Create request failed'}
+						? t('createDialog.errorTitleWithCode', { code: apiError.code })
+						: t('createDialog.errorTitle')}
 					description={apiError.message}
 				>
 					{#snippet icon()}
@@ -580,7 +576,7 @@
 					disabled={isSubmitting}
 					onclick={() => (open = false)}
 				>
-					Cancel
+					{t('common.cancel')}
 				</Button>
 				<Button
 					type="submit"
@@ -590,10 +586,10 @@
 				>
 					{#if isSubmitting}
 						<Spinner class="size-3" />
-						<span>Creating...</span>
+						<span>{t('createDialog.submitting')}</span>
 					{:else}
 						<PlusIcon class="size-3" />
-						<span>Create Instance</span>
+						<span>{t('createDialog.submit')}</span>
 					{/if}
 				</Button>
 			</Dialog.Footer>

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import type { CreateInstanceRequest } from '$lib/api/generated/types.gen';
+import { formatNumber } from '$lib/format';
+import { t, type MessageKey } from '$lib/i18n';
 
 export const DEFAULT_HERMES_IMAGE = 'docker.io/nousresearch/hermes-agent:v1.1.2-desktop';
 export const DEFAULT_HOST_PORT = '19122';
@@ -9,9 +11,60 @@ const MAX_MIB = 1_048_576; // 1 TiB ceiling for client-side sanity check
 const INSTANCE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const PARENT_DIR_SEGMENT_RE = /(^|[\\/])\.\.([\\/]|$)/;
 
+const STATIC_VALIDATION_KEYS: Readonly<Record<string, MessageKey>> = {
+	'validation.nameRequired': 'validation.nameRequired',
+	'validation.nameMax': 'validation.nameMax',
+	'validation.nameFormat': 'validation.nameFormat',
+	'validation.nodeRequired': 'validation.nodeRequired',
+	'validation.imageRequired': 'validation.imageRequired',
+	'validation.imageFormat': 'validation.imageFormat',
+	'validation.hostPortRange': 'validation.hostPortRange',
+	'validation.dataDirNul': 'validation.dataDirNul',
+	'validation.dataDirTraversal': 'validation.dataDirTraversal',
+	'validation.cpusRange': 'validation.cpusRange'
+};
+
 export interface ParsedEnvResult {
 	env: Record<string, string>;
 	error: string | null;
+}
+
+/**
+ * Translates a schema validation error code into the active locale.
+ * Keeping stable message codes inside Zod allows visible errors to react immediately
+ * when the user switches languages.
+ */
+export function formatValidationError(raw: string): string {
+	if (raw === 'validation.memoryRange') {
+		return t('validation.memoryRange', { max: formatNumber(MAX_MIB) });
+	}
+	if (raw === 'validation.shmRange') {
+		return t('validation.shmRange', { max: formatNumber(MAX_MIB) });
+	}
+	if (raw.startsWith('validation.envMissingEquals:')) {
+		const line = raw.slice('validation.envMissingEquals:'.length);
+		return t('validation.envMissingEquals', { line });
+	}
+	if (raw.startsWith('validation.envInvalidKey:')) {
+		const rest = raw.slice('validation.envInvalidKey:'.length);
+		const sep = rest.indexOf(':');
+		const line = sep >= 0 ? rest.slice(0, sep) : rest;
+		const key = sep >= 0 ? rest.slice(sep + 1) : '';
+		return t('validation.envInvalidKey', { line, key });
+	}
+	if (raw.startsWith('validation.envNulValue:')) {
+		const rest = raw.slice('validation.envNulValue:'.length);
+		const sep = rest.indexOf(':');
+		const line = sep >= 0 ? rest.slice(0, sep) : rest;
+		const key = sep >= 0 ? rest.slice(sep + 1) : '';
+		return t('validation.envNulValue', { line, key });
+	}
+
+	const staticKey = STATIC_VALIDATION_KEYS[raw];
+	if (staticKey) {
+		return t(staticKey);
+	}
+	return raw;
 }
 
 /**
@@ -29,7 +82,7 @@ export function parseEnvLines(raw: string): ParsedEnvResult {
 		if (eqIndex <= 0) {
 			return {
 				env: {},
-				error: `Line ${i + 1}: expected KEY=VALUE format.`
+				error: `validation.envMissingEquals:${i + 1}`
 			};
 		}
 
@@ -39,13 +92,13 @@ export function parseEnvLines(raw: string): ParsedEnvResult {
 		if (key.length === 0 || /\s/.test(key) || key.includes('=') || key.includes('\0')) {
 			return {
 				env: {},
-				error: `Line ${i + 1}: invalid environment variable name "${key}".`
+				error: `validation.envInvalidKey:${i + 1}:${key}`
 			};
 		}
 		if (value.includes('\0')) {
 			return {
 				env: {},
-				error: `Line ${i + 1}: value for "${key}" must not contain NUL bytes.`
+				error: `validation.envNulValue:${i + 1}:${key}`
 			};
 		}
 
@@ -60,20 +113,17 @@ export const createInstanceSchema = z
 		name: z
 			.string()
 			.trim()
-			.min(1, 'Instance name is required.')
-			.max(31, 'Instance name must be at most 31 characters.')
-			.regex(
-				INSTANCE_NAME_RE,
-				'Use lowercase letters, digits, and hyphens; start with a letter or digit.'
-			),
-		node_id: z.string().trim().min(1, 'Select a target node.'),
+			.min(1, 'validation.nameRequired')
+			.max(31, 'validation.nameMax')
+			.regex(INSTANCE_NAME_RE, 'validation.nameFormat'),
+		node_id: z.string().trim().min(1, 'validation.nodeRequired'),
 		image: z
 			.string()
 			.trim()
-			.min(1, 'Container image is required.')
+			.min(1, 'validation.imageRequired')
 			.refine(
 				(val) => !/\s/.test(val) && !val.includes('\0'),
-				'Container image must not contain whitespace or NUL bytes.'
+				'validation.imageFormat'
 			),
 		host_port: z
 			.string()
@@ -82,7 +132,7 @@ export const createInstanceSchema = z
 				if (!/^\d+$/.test(val)) return false;
 				const parsed = Number(val);
 				return Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65535;
-			}, 'Host port must be an integer between 1024 and 65535.'),
+			}, 'validation.hostPortRange'),
 		configure_advanced: z.boolean(),
 		data_dir: z.string(),
 		memory_mib: z.string(),
@@ -99,13 +149,13 @@ export const createInstanceSchema = z
 				ctx.addIssue({
 					code: 'custom',
 					path: ['data_dir'],
-					message: 'Data directory must not contain NUL bytes.'
+					message: 'validation.dataDirNul'
 				});
 			} else if (PARENT_DIR_SEGMENT_RE.test(dataDir)) {
 				ctx.addIssue({
 					code: 'custom',
 					path: ['data_dir'],
-					message: 'Data directory must not contain parent ("..") path traversal.'
+					message: 'validation.dataDirTraversal'
 				});
 			}
 		}
@@ -117,7 +167,7 @@ export const createInstanceSchema = z
 				ctx.addIssue({
 					code: 'custom',
 					path: ['memory_mib'],
-					message: `Memory limit must be a whole number between 1 and ${MAX_MIB} MiB.`
+					message: 'validation.memoryRange'
 				});
 			}
 		}
@@ -129,7 +179,7 @@ export const createInstanceSchema = z
 				ctx.addIssue({
 					code: 'custom',
 					path: ['cpus'],
-					message: 'CPU quota must be a positive number (for example 1.5).'
+					message: 'validation.cpusRange'
 				});
 			}
 		}
@@ -141,7 +191,7 @@ export const createInstanceSchema = z
 				ctx.addIssue({
 					code: 'custom',
 					path: ['shm_mib'],
-					message: `/dev/shm size must be a whole number between 1 and ${MAX_MIB} MiB.`
+					message: 'validation.shmRange'
 				});
 			}
 		}

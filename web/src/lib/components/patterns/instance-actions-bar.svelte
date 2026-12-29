@@ -7,11 +7,7 @@
 	import SquareIcon from '@lucide/svelte/icons/square';
 	import TrashIcon from '@lucide/svelte/icons/trash';
 	import { toast } from 'svelte-sonner';
-	import {
-		createIdempotencyKey,
-		formatApiError,
-		type FormattedApiError
-	} from '$lib/api/client';
+	import { createIdempotencyKey, formatApiError } from '$lib/api/client';
 	import {
 		getFleetQueryKey,
 		postInstanceActionMutation
@@ -27,7 +23,12 @@
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import DeleteInstanceDialog from '$lib/components/patterns/delete-instance-dialog.svelte';
-	import { formatInstanceAction } from '$lib/format';
+	import {
+		formatDesiredState,
+		formatInstanceAction,
+		formatJobStatus
+	} from '$lib/format';
+	import { t } from '$lib/i18n';
 
 	let {
 		instance,
@@ -45,20 +46,19 @@
 
 	let deleteDialogOpen = $state(false);
 	let pendingAction = $state<InstanceAction | null>(null);
-	let actionError = $state<FormattedApiError | null>(null);
+	let rawActionError = $state<unknown>(null);
+	const actionError = $derived(rawActionError !== null ? formatApiError(rawActionError) : null);
 
 	const actionMutation = createMutation(() => ({
 		...postInstanceActionMutation()
 	}));
 
-	const isBusy = $derived(
-		actionMutation.isPending || busy || instance.state === 'deleting'
-	);
+	const isBusy = $derived(actionMutation.isPending || busy || instance.state === 'deleting');
 
 	async function runAction(action: InstanceAction) {
 		if (!instance.managed || isBusy) return;
 		pendingAction = action;
-		actionError = null;
+		rawActionError = null;
 		try {
 			const response = await actionMutation.mutateAsync({
 				path: { id: instance.id },
@@ -67,18 +67,30 @@
 					'Idempotency-Key': createIdempotencyKey(`web-${action}`)
 				}
 			});
-			toast.success(`${formatInstanceAction(action)} queued for ${instance.name}`, {
-				description: `Job ${response.job.id} (${response.job.status})`
-			});
+			toast.success(
+				t('toast.actionQueued', {
+					action: formatInstanceAction(action),
+					name: instance.name
+				}),
+				{
+					description: t('toast.jobDetail', {
+						id: response.job.id,
+						status: formatJobStatus(response.job.status)
+					})
+				}
+			);
 			void queryClient.invalidateQueries({ queryKey: getFleetQueryKey() });
 			onJobEnqueued?.(action, response.job);
 		} catch (error) {
+			rawActionError = error;
 			const formatted = formatApiError(error);
-			actionError = formatted;
 			toast.error(
 				formatted.code
-					? `${formatInstanceAction(action)} failed (${formatted.code})`
-					: `${formatInstanceAction(action)} failed`,
+					? t('toast.actionFailedWithCode', {
+							action: formatInstanceAction(action),
+							code: formatted.code
+						})
+					: t('toast.actionFailed', { action: formatInstanceAction(action) }),
 				{
 					description: formatted.message
 				}
@@ -91,17 +103,15 @@
 
 {#if instance.managed === true}
 	<Panel
-		title="Lifecycle Actions"
-		description={hostNodeOffline
-			? 'Hosting node is offline; queued actions execute once agent heartbeats resume.'
-			: 'Actions enqueue durable jobs pulled by the hosting node agent.'}
+		title={t('actionsBar.title')}
+		description={hostNodeOffline ? t('actionsBar.descOffline') : t('actionsBar.descOnline')}
 	>
 		{#snippet actions()}
 			<div class="flex flex-wrap items-center gap-1.5">
 				<StatusBadge kind="managed" value={true} />
 				{#if instance.desired_state}
 					<span class="font-mono text-[11px] text-muted-foreground">
-						desired: {instance.desired_state}
+						{t('actionsBar.desired', { state: formatDesiredState(instance.desired_state) })}
 					</span>
 				{/if}
 				{#if instance.revision != null && instance.revision > 0}
@@ -125,7 +135,7 @@
 					{:else}
 						<PlayIcon class="size-3" />
 					{/if}
-					<span>Start</span>
+					<span>{t('actions.start')}</span>
 				</Button>
 
 				<Button
@@ -139,7 +149,7 @@
 					{:else}
 						<SquareIcon class="size-3" />
 					{/if}
-					<span>Stop</span>
+					<span>{t('actions.stop')}</span>
 				</Button>
 
 				<Button
@@ -153,7 +163,7 @@
 					{:else}
 						<RotateCwIcon class="size-3" />
 					{/if}
-					<span>Restart</span>
+					<span>{t('actions.restart')}</span>
 				</Button>
 
 				<Button
@@ -167,13 +177,13 @@
 					{:else}
 						<TrashIcon class="size-3" />
 					{/if}
-					<span>Delete</span>
+					<span>{t('actions.delete')}</span>
 				</Button>
 
 				{#if busy && !actionMutation.isPending}
 					<span class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
 						<Spinner class="size-3" />
-						<span>Job in progress...</span>
+						<span>{t('actionsBar.jobInProgress')}</span>
 					</span>
 				{/if}
 			</div>
@@ -182,8 +192,8 @@
 				<Alert
 					variant="destructive"
 					title={actionError.code
-						? `Action rejected (${actionError.code})`
-						: 'Action failed'}
+						? t('actionsBar.errorTitleWithCode', { code: actionError.code })
+						: t('actionsBar.errorTitle')}
 					description={actionError.message}
 				>
 					{#snippet icon()}
@@ -193,8 +203,8 @@
 						<p class="mt-1 font-mono text-[11px]">{actionError.details}</p>
 					{/if}
 					{#snippet action()}
-						<Button variant="outline" size="xs" onclick={() => (actionError = null)}>
-							Dismiss
+						<Button variant="outline" size="xs" onclick={() => (rawActionError = null)}>
+							{t('common.dismiss')}
 						</Button>
 					{/snippet}
 				</Alert>
@@ -210,8 +220,8 @@
 	/>
 {:else}
 	<Alert
-		title="Unmanaged container (read-only)"
-		description="Backplane only mutates containers carrying backplane.managed=true and backplane.instance-id. Lifecycle actions are disabled for externally discovered containers."
+		title={t('actionsBar.unmanagedTitle')}
+		description={t('actionsBar.unmanagedDesc')}
 	>
 		{#snippet icon()}
 			<LockIcon />

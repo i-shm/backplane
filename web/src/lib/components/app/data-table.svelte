@@ -29,6 +29,7 @@
 	import ArrowUpIcon from '@lucide/svelte/icons/arrow-up';
 	import ArrowUpDownIcon from '@lucide/svelte/icons/arrow-up-down';
 	import * as Table from '$lib/components/ui/table/index.js';
+	import { t } from '$lib/i18n';
 	import { cn } from '$lib/utils.js';
 	import type { Snippet } from 'svelte';
 
@@ -115,7 +116,7 @@
 						{#if empty}
 							{@render empty()}
 						{:else}
-							<span class="text-xs text-muted-foreground">No records.</span>
+							<span class="text-xs text-muted-foreground">{t('common.noRecords')}</span>
 						{/if}
 					</Table.Cell>
 				</Table.Row>

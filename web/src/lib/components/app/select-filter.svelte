@@ -1,5 +1,6 @@
 <script lang="ts">
 	import * as Select from '$lib/components/ui/select/index.js';
+	import { t } from '$lib/i18n';
 	import { cn } from '$lib/utils.js';
 
 	export interface SelectOption {
@@ -10,7 +11,7 @@
 	let {
 		value = $bindable('all'),
 		options,
-		placeholder = 'Select',
+		placeholder,
 		ariaLabel,
 		class: className
 	}: {
@@ -22,7 +23,7 @@
 	} = $props();
 
 	const selectedLabel = $derived(
-		options.find((opt) => opt.value === value)?.label ?? placeholder
+		options.find((opt) => opt.value === value)?.label ?? placeholder ?? t('common.select')
 	);
 </script>
 

@@ -9,7 +9,7 @@ Backplane is a self-hosted control plane for Hermes Agent fleets. It pairs a sin
 - **Node agent:** Rust agent using the Podman REST API over a Unix socket; no shell command construction.
 - **Console:** Svelte 5 + SvelteKit static SPA embedded in the control-plane binary; no Node runtime in production.
 - **API client:** Rust -> `utoipa` OpenAPI -> `@hey-api/openapi-ts` TypeScript SDK and TanStack Query options.
-- **UI layer:** `shadcn-svelte` with all 62 official components installed and tracked; an admin catalog lives at `/system/components`.
+- **UI layer:** `shadcn-svelte` (Mira / Neutral / Radius 0) with all 62 official components vendored and tracked in `docs/ui/component-usage.md`; supports English and Simplified Chinese (`en` / `zh-CN`).
 - **Platform model:** all OS-specific code lives in `crates/backplane-platform`; Linux and macOS are Tier 1, Windows and FreeBSD are Tier 2.
 
 ## Status and scope
@@ -24,7 +24,7 @@ Phase 2a adds a safe lifecycle slice on top of the read-only Phase 1 foundation:
 - Control plane endpoints: `GET /healthz`, `POST /api/v1/agents/heartbeat`, `GET /api/v1/fleet`, `GET /api/v1/openapi.json`, plus the lifecycle endpoints above.
 - SQLite persistence with embedded SQLx migrations; deterministic instance IDs from `(node_id, container_name)`; unmanaged containers remain read-only and are rejected by mutation actions.
 - OpenAPI 3.1 export and generated TypeScript SDK with `@tanstack/svelte-query` options.
-- SvelteKit console pages: fleet overview (`/`) with Create Instance dialog and managed-instance actions, read-only instance detail (`/instances/[id]`) with lifecycle controls and job status, and the 62-component catalog (`/system/components`).
+- SvelteKit console pages with English / Simplified Chinese i18n: fleet overview (`/`) with operations summary, node/instance filters, Create Instance dialog, and managed-instance actions; instance detail (`/instances/[id]`) with overview strip, lifecycle controls, job status, host platform capabilities, and ports.
 - OS abstraction layer with a Linux Tier 1 adapter, macOS path/capability adapter, Windows/FreeBSD capability descriptors, and test fakes.
 - Single-binary control plane with embedded static assets, SPA fallback, MIME detection, cache headers, and a hash-based CSP for SvelteKit's inline bootstrap script.
 
@@ -207,11 +207,12 @@ crates/
   backplane-agent/         Node agent CLI, Podman discovery, heartbeat loop
 web/
   src/lib/api/generated/   Generated SDK and TanStack Query options (do not edit)
-  src/lib/api/client.ts    Same-origin client setup and error formatting
+  src/lib/api/client.ts    Same-origin client setup and localized error formatting
+  src/lib/i18n/            Lightweight EN / zh-CN dictionaries and reactive locale state
   src/lib/components/ui/   Vendored shadcn-svelte components (62 installed)
-  src/lib/components/app/  Project wrappers (badge, panel, table, button, etc.)
-  src/lib/components/patterns/  App shell and fleet tables
-  src/routes/              `/`, `/instances/[id]`, `/system/components`
+  src/lib/components/app/  Project wrappers (badge, panel, table, locale switcher, etc.)
+  src/lib/components/patterns/  App shell, fleet tables, lifecycle dialogs and job status
+  src/routes/              `/`, `/instances/[id]`
 scripts/
   build-web.sh             Builds web/ and writes web/build
   gen-sdk.sh               Exports OpenAPI and regenerates the TypeScript SDK

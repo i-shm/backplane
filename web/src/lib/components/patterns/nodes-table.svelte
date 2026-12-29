@@ -15,11 +15,14 @@
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import {
 		formatBytes,
+		formatNodeStatus,
+		formatNumber,
 		formatOsFamily,
 		formatRelativeTime,
 		formatRuntimeKind,
 		formatTimestamp
 	} from '$lib/format';
+	import { t } from '$lib/i18n';
 
 	let {
 		nodes
@@ -30,12 +33,12 @@
 	let search = $state('');
 	let statusFilter = $state<string>('all');
 
-	const statusOptions: ReadonlyArray<SelectOption> = [
-		{ value: 'all', label: 'All statuses' },
-		{ value: 'online', label: 'Online' },
-		{ value: 'degraded', label: 'Degraded' },
-		{ value: 'offline', label: 'Offline' }
-	];
+	const statusOptions = $derived<ReadonlyArray<SelectOption>>([
+		{ value: 'all', label: t('nodes.filter.allStatuses') },
+		{ value: 'online', label: formatNodeStatus('online') },
+		{ value: 'degraded', label: formatNodeStatus('degraded') },
+		{ value: 'offline', label: formatNodeStatus('offline') }
+	]);
 
 	const filteredNodes = $derived.by(() => {
 		const term = search.trim().toLowerCase();
@@ -48,6 +51,7 @@
 				node.name,
 				node.id,
 				node.status,
+				formatNodeStatus(node.status),
 				node.platform?.os ?? '',
 				node.platform?.arch ?? '',
 				node.platform?.tier ?? '',
@@ -71,38 +75,38 @@
 
 	const columns = $derived([
 		columnHelper.accessor('name', {
-			header: 'Node',
+			header: t('nodes.col.node'),
 			cell: (info) => renderSnippet(nodeNameCell, { node: info.row.original })
 		}),
 		columnHelper.accessor('status', {
-			header: 'Status',
+			header: t('nodes.col.status'),
 			cell: (info) => renderSnippet(nodeStatusCell, { status: info.getValue() })
 		}),
 		columnHelper.accessor((row) => row.platform?.tier ?? '', {
 			id: 'tier',
-			header: 'Tier',
+			header: t('nodes.col.tier'),
 			cell: (info) => renderSnippet(nodeTierCell, { node: info.row.original })
 		}),
 		columnHelper.accessor((row) => `${row.platform?.os ?? ''} ${row.platform?.arch ?? ''}`, {
 			id: 'os',
-			header: 'OS / Arch',
+			header: t('nodes.col.platform'),
 			cell: (info) => renderSnippet(nodeOsCell, { node: info.row.original })
 		}),
 		columnHelper.accessor(
 			(row) => row.platform?.runtime_version ?? row.podman_version ?? '',
 			{
 				id: 'runtime',
-				header: 'Runtime',
+				header: t('nodes.col.runtime'),
 				cell: (info) => renderSnippet(nodeRuntimeCell, { node: info.row.original })
 			}
 		),
 		columnHelper.accessor('cpu_count', {
-			header: 'Capacity',
+			header: t('nodes.col.capacity'),
 			cell: (info) => renderSnippet(nodeCapacityCell, { node: info.row.original })
 		}),
 		columnHelper.accessor('last_seen_at', {
-			header: 'Last Seen',
-			cell: (info) => renderSnippet(nodeLastSeenCell, { iso: info.getValue() })
+			header: t('nodes.col.lastHeartbeat'),
+			cell: (info) => renderSnippet(nodeLastSeenCell, { node: info.row.original })
 		})
 	]);
 </script>
@@ -111,7 +115,7 @@
 	<div class="flex flex-col leading-tight">
 		<span class="font-medium text-foreground">{node.name}</span>
 		<span class="font-mono text-[11px] text-muted-foreground">
-			agent {node.agent_version}
+			{t('nodes.agentVersion', { version: node.agent_version })}
 		</span>
 	</div>
 {/snippet}
@@ -151,23 +155,42 @@
 
 {#snippet nodeCapacityCell({ node }: { node: NodeSummary })}
 	<div class="flex flex-col leading-tight tabular-nums">
-		<span>{node.cpu_count} vCPU · {formatBytes(node.memory_total_bytes)}</span>
-		<span class="text-[11px] text-muted-foreground">
-			disk free {formatBytes(node.disk_available_bytes)}
+		<span>
+			{t('nodes.capacity.vcpuMem', {
+				cpus: formatNumber(node.cpu_count),
+				memory: formatBytes(node.memory_total_bytes)
+			})}
 		</span>
+		{#if node.disk_available_bytes != null}
+			<span class="text-[11px] text-muted-foreground">
+				{t('nodes.capacity.diskFree', { size: formatBytes(node.disk_available_bytes) })}
+			</span>
+		{/if}
 	</div>
 {/snippet}
 
-{#snippet nodeLastSeenCell({ iso }: { iso: string })}
-	<div class="flex flex-col leading-tight tabular-nums" title={formatTimestamp(iso)}>
-		<span>{formatRelativeTime(iso)}</span>
-		<span class="font-mono text-[11px] text-muted-foreground">{formatTimestamp(iso)}</span>
+{#snippet nodeLastSeenCell({ node }: { node: NodeSummary })}
+	{@const isOffline = node.status === 'offline'}
+	<div class="flex flex-col leading-tight tabular-nums" title={formatTimestamp(node.last_seen_at)}>
+		<span class={isOffline ? 'font-medium text-destructive' : ''}>
+			{formatRelativeTime(node.last_seen_at)}
+		</span>
+		{#if isOffline}
+			<span class="text-[11px] text-destructive">{t('nodes.heartbeat.stale')}</span>
+		{:else}
+			<span class="font-mono text-[11px] text-muted-foreground">
+				{formatTimestamp(node.last_seen_at)}
+			</span>
+		{/if}
 	</div>
 {/snippet}
 
 <Panel
-	title="Nodes ({filteredNodes.length}/{nodes.length})"
-	description="Registered machines reporting capacity and platform capabilities via outbound heartbeats."
+	title={t('nodes.title', {
+		shown: formatNumber(filteredNodes.length),
+		total: formatNumber(nodes.length)
+	})}
+	description={t('nodes.description')}
 	noPadding
 >
 	{#snippet actions()}
@@ -176,17 +199,17 @@
 				<Input
 					bind:value={search}
 					type="search"
-					placeholder="Filter nodes..."
-					aria-label="Filter nodes"
+					placeholder={t('nodes.filter.searchPlaceholder')}
+					aria-label={t('nodes.filter.searchAria')}
 					class="w-44"
 				/>
 				<SelectFilter
 					bind:value={statusFilter}
 					options={statusOptions}
-					ariaLabel="Filter nodes by status"
+					ariaLabel={t('nodes.filter.statusAria')}
 				/>
 				{#if hasActiveFilters}
-					<Button variant="ghost" size="sm" onclick={clearFilters}>Clear</Button>
+					<Button variant="ghost" size="sm" onclick={clearFilters}>{t('common.clear')}</Button>
 				{/if}
 			</div>
 		{/if}
@@ -194,10 +217,7 @@
 
 	{#if nodes.length === 0}
 		<div class="p-3">
-			<EmptyState
-				title="No nodes registered"
-				description="Start backplane-agent on a Linux or macOS host to send heartbeats to POST /api/v1/agents/heartbeat."
-			>
+			<EmptyState title={t('nodes.empty.title')} description={t('nodes.empty.description')}>
 				{#snippet icon()}
 					<ServerOffIcon />
 				{/snippet}
@@ -207,8 +227,10 @@
 		<DataTable data={filteredNodes} {columns} initialSorting={[{ id: 'name', desc: false }]}>
 			{#snippet empty()}
 				<div class="flex items-center justify-between gap-2 py-2">
-					<span class="text-xs text-muted-foreground">No nodes match the current filters.</span>
-					<Button variant="outline" size="sm" onclick={clearFilters}>Reset filters</Button>
+					<span class="text-xs text-muted-foreground">{t('nodes.empty.filtered')}</span>
+					<Button variant="outline" size="sm" onclick={clearFilters}>
+						{t('common.resetFilters')}
+					</Button>
 				</div>
 			{/snippet}
 		</DataTable>

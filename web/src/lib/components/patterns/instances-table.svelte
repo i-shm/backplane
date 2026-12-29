@@ -36,7 +36,18 @@
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import DeleteInstanceDialog from '$lib/components/patterns/delete-instance-dialog.svelte';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.js';
-	import { formatInstanceAction, formatRelativeTime, formatTimestamp } from '$lib/format';
+	import {
+		formatHealthStatus,
+		formatInstanceAction,
+		formatInstanceState,
+		formatJobStatus,
+		formatNumber,
+		formatPortMapping,
+		formatRelativeTime,
+		formatTimestamp,
+		splitImageReference
+	} from '$lib/format';
+	import { t } from '$lib/i18n';
 
 	let {
 		instances,
@@ -52,6 +63,7 @@
 
 	let search = $state('');
 	let stateFilter = $state<string>('all');
+	let ownershipFilter = $state<string>('all');
 	let pendingInstanceId = $state<string | null>(null);
 	let deleteTarget = $state<InstanceSummary | null>(null);
 	let deleteDialogOpen = $state(false);
@@ -71,17 +83,29 @@
 					'Idempotency-Key': createIdempotencyKey(`web-${action}`)
 				}
 			});
-			toast.success(`${formatInstanceAction(action)} queued for ${instance.name}`, {
-				description: `Job ${response.job.id} (${response.job.status})`
-			});
+			toast.success(
+				t('toast.actionQueued', {
+					action: formatInstanceAction(action),
+					name: instance.name
+				}),
+				{
+					description: t('toast.jobDetail', {
+						id: response.job.id,
+						status: formatJobStatus(response.job.status)
+					})
+				}
+			);
 			void queryClient.invalidateQueries({ queryKey: getFleetQueryKey() });
 			onJobStarted?.(response.job, instance.name);
 		} catch (error) {
 			const formatted = formatApiError(error);
 			toast.error(
 				formatted.code
-					? `${formatInstanceAction(action)} failed (${formatted.code})`
-					: `${formatInstanceAction(action)} failed`,
+					? t('toast.actionFailedWithCode', {
+							action: formatInstanceAction(action),
+							code: formatted.code
+						})
+					: t('toast.actionFailed', { action: formatInstanceAction(action) }),
 				{
 					description: formatted.message
 				}
@@ -96,16 +120,22 @@
 		deleteDialogOpen = true;
 	}
 
-	const stateOptions: ReadonlyArray<SelectOption> = [
-		{ value: 'all', label: 'All states' },
-		{ value: 'running', label: 'Running' },
-		{ value: 'degraded', label: 'Degraded' },
-		{ value: 'stopped', label: 'Stopped' },
-		{ value: 'failed', label: 'Failed' },
-		{ value: 'pending', label: 'Pending' },
-		{ value: 'provisioning', label: 'Provisioning' },
-		{ value: 'deleting', label: 'Deleting' }
-	];
+	const stateOptions = $derived<ReadonlyArray<SelectOption>>([
+		{ value: 'all', label: t('instances.filter.allStates') },
+		{ value: 'running', label: formatInstanceState('running') },
+		{ value: 'degraded', label: formatInstanceState('degraded') },
+		{ value: 'stopped', label: formatInstanceState('stopped') },
+		{ value: 'failed', label: formatInstanceState('failed') },
+		{ value: 'pending', label: formatInstanceState('pending') },
+		{ value: 'provisioning', label: formatInstanceState('provisioning') },
+		{ value: 'deleting', label: formatInstanceState('deleting') }
+	]);
+
+	const ownershipOptions = $derived<ReadonlyArray<SelectOption>>([
+		{ value: 'all', label: t('instances.filter.allOwnership') },
+		{ value: 'managed', label: t('status.ownership.managed') },
+		{ value: 'discovered', label: t('status.ownership.discovered') }
+	]);
 
 	const nodeById = $derived.by(() => {
 		const map = new Map<string, NodeSummary>();
@@ -121,17 +151,28 @@
 			if (stateFilter !== 'all' && instance.state !== (stateFilter as InstanceState)) {
 				return false;
 			}
+			if (ownershipFilter === 'managed' && instance.managed !== true) {
+				return false;
+			}
+			if (ownershipFilter === 'discovered' && instance.managed === true) {
+				return false;
+			}
 			if (!term) return true;
 			const nodeName = nodeById.get(instance.node_id)?.name ?? instance.node_id;
+			const portsText = (instance.ports ?? []).map(formatPortMapping).join(' ');
 			const haystack = [
 				instance.name,
 				instance.id,
 				nodeName,
-				instance.managed ? 'managed' : 'unmanaged',
+				instance.managed ? 'managed' : 'discovered unmanaged',
+				instance.managed ? t('status.ownership.managed') : t('status.ownership.discovered'),
 				instance.state,
+				formatInstanceState(instance.state),
 				instance.health,
+				formatHealthStatus(instance.health),
 				instance.image,
-				instance.url ?? ''
+				instance.url ?? '',
+				portsText
 			]
 				.join(' ')
 				.toLowerCase();
@@ -139,55 +180,61 @@
 		});
 	});
 
-	const hasActiveFilters = $derived(search.trim().length > 0 || stateFilter !== 'all');
+	const hasActiveFilters = $derived(
+		search.trim().length > 0 || stateFilter !== 'all' || ownershipFilter !== 'all'
+	);
 
 	function clearFilters() {
 		search = '';
 		stateFilter = 'all';
+		ownershipFilter = 'all';
 	}
 
 	const columnHelper = createColumnHelper<BackplaneTableFeatures, InstanceSummary>();
 
 	const columns = $derived([
 		columnHelper.accessor('name', {
-			header: 'Instance',
+			header: t('instances.col.instance'),
 			cell: (info) => renderSnippet(instanceNameCell, { instance: info.row.original })
 		}),
 		columnHelper.accessor((row) => nodeById.get(row.node_id)?.name ?? row.node_id, {
 			id: 'node',
-			header: 'Node',
+			header: t('instances.col.node'),
 			cell: (info) => renderSnippet(instanceNodeCell, { nodeId: info.row.original.node_id })
 		}),
-		columnHelper.accessor((row) => (row.managed ? 'managed' : 'unmanaged'), {
+		columnHelper.accessor((row) => (row.managed ? 'managed' : 'discovered'), {
 			id: 'managed',
-			header: 'Ownership',
+			header: t('instances.col.ownership'),
 			cell: (info) =>
 				renderSnippet(instanceManagedCell, { managed: Boolean(info.row.original.managed) })
 		}),
 		columnHelper.accessor('state', {
-			header: 'State',
+			header: t('instances.col.state'),
 			cell: (info) => renderSnippet(instanceStateCell, { state: info.getValue() })
 		}),
 		columnHelper.accessor('health', {
-			header: 'Health',
+			header: t('instances.col.health'),
 			cell: (info) => renderSnippet(instanceHealthCell, { health: info.getValue() })
 		}),
 		columnHelper.accessor('image', {
-			header: 'Image',
+			header: t('instances.col.image'),
 			cell: (info) => renderSnippet(instanceImageCell, { image: info.getValue() })
 		}),
-		columnHelper.accessor((row) => row.url ?? '', {
-			id: 'url',
-			header: 'URL',
-			cell: (info) => renderSnippet(instanceUrlCell, { url: info.row.original.url })
-		}),
+		columnHelper.accessor(
+			(row) => row.url ?? (row.ports && row.ports.length > 0 ? row.ports.map(formatPortMapping).join(', ') : ''),
+			{
+				id: 'endpoint',
+				header: t('instances.col.endpoint'),
+				cell: (info) => renderSnippet(instanceEndpointCell, { instance: info.row.original })
+			}
+		),
 		columnHelper.accessor('updated_at', {
-			header: 'Updated',
+			header: t('instances.col.updated'),
 			cell: (info) => renderSnippet(instanceUpdatedCell, { iso: info.getValue() })
 		}),
 		columnHelper.display({
 			id: 'actions',
-			header: 'Actions',
+			header: t('instances.col.actions'),
 			enableSorting: false,
 			cell: (info) => renderSnippet(instanceActionsCell, { instance: info.row.original })
 		})
@@ -233,23 +280,45 @@
 {/snippet}
 
 {#snippet instanceImageCell({ image }: { image: string })}
-	<span class="block max-w-64 truncate font-mono text-[11px] text-foreground" title={image}>
-		{image}
-	</span>
+	{@const parts = splitImageReference(image)}
+	<div class="flex max-w-56 flex-col leading-tight" title={image}>
+		<span class="truncate font-mono text-[11px] text-foreground">{parts.shortName}</span>
+		{#if parts.tag}
+			<span class="truncate font-mono text-[11px] text-muted-foreground">{parts.tag}</span>
+		{/if}
+	</div>
 {/snippet}
 
-{#snippet instanceUrlCell({ url }: { url?: string | null })}
-	{#if url}
-		<a
-			href={url}
-			target="_blank"
-			rel="noopener noreferrer"
-			class="inline-flex max-w-56 items-center gap-1 truncate font-mono text-[11px] text-foreground underline underline-offset-2 hover:text-muted-foreground"
-			title={url}
+{#snippet instanceEndpointCell({ instance }: { instance: InstanceSummary })}
+	{@const portsText =
+		instance.ports && instance.ports.length > 0
+			? instance.ports.map(formatPortMapping).join(', ')
+			: null}
+	{#if instance.url}
+		<div class="flex max-w-56 flex-col leading-tight">
+			<a
+				href={instance.url}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="inline-flex items-center gap-1 truncate font-mono text-[11px] text-foreground underline underline-offset-2 hover:text-muted-foreground"
+				title={instance.url}
+			>
+				<span class="truncate">{instance.url}</span>
+				<ExternalLinkIcon class="size-3 shrink-0" />
+			</a>
+			{#if portsText}
+				<span class="truncate font-mono text-[11px] text-muted-foreground" title={portsText}>
+					{portsText}
+				</span>
+			{/if}
+		</div>
+	{:else if portsText}
+		<span
+			class="block max-w-56 truncate font-mono text-[11px] text-foreground"
+			title={portsText}
 		>
-			<span class="truncate">{url}</span>
-			<ExternalLinkIcon class="size-3 shrink-0" />
-		</a>
+			{portsText}
+		</span>
 	{:else}
 		<span class="text-muted-foreground">—</span>
 	{/if}
@@ -275,7 +344,7 @@
 						size="xs"
 						class="size-6 p-0"
 						disabled={isRowBusy}
-						aria-label={`Actions for ${instance.name}`}
+						aria-label={t('instances.actions.menuAria', { name: instance.name })}
 						{...props}
 					>
 						{#if pendingInstanceId === instance.id}
@@ -296,7 +365,7 @@
 					onSelect={() => void triggerRowAction(instance, 'start')}
 				>
 					<PlayIcon class="size-3" />
-					<span>Start</span>
+					<span>{t('actions.start')}</span>
 				</DropdownMenu.Item>
 				<DropdownMenu.Item
 					class="rounded-none text-xs"
@@ -304,7 +373,7 @@
 					onSelect={() => void triggerRowAction(instance, 'stop')}
 				>
 					<SquareIcon class="size-3" />
-					<span>Stop</span>
+					<span>{t('actions.stop')}</span>
 				</DropdownMenu.Item>
 				<DropdownMenu.Item
 					class="rounded-none text-xs"
@@ -312,7 +381,7 @@
 					onSelect={() => void triggerRowAction(instance, 'restart')}
 				>
 					<RotateCwIcon class="size-3" />
-					<span>Restart</span>
+					<span>{t('actions.restart')}</span>
 				</DropdownMenu.Item>
 				<DropdownMenu.Separator />
 				<DropdownMenu.Item
@@ -322,20 +391,26 @@
 					onSelect={() => requestDelete(instance)}
 				>
 					<TrashIcon class="size-3" />
-					<span>Delete</span>
+					<span>{t('actions.delete')}</span>
 				</DropdownMenu.Item>
 			</DropdownMenu.Content>
 		</DropdownMenu.Root>
 	{:else}
-		<span class="text-[11px] text-muted-foreground" title="Unmanaged container (read-only)">
+		<span
+			class="text-[11px] text-muted-foreground"
+			title={t('instances.actions.readOnlyTooltip')}
+		>
 			—
 		</span>
 	{/if}
 {/snippet}
 
 <Panel
-	title="Instances ({filteredInstances.length}/{instances.length})"
-	description="Backplane-managed and discovered Hermes containers across registered nodes."
+	title={t('instances.title', {
+		shown: formatNumber(filteredInstances.length),
+		total: formatNumber(instances.length)
+	})}
+	description={t('instances.description')}
 	noPadding
 >
 	{#snippet actions()}
@@ -344,17 +419,22 @@
 				<Input
 					bind:value={search}
 					type="search"
-					placeholder="Filter instances..."
-					aria-label="Filter instances"
+					placeholder={t('instances.filter.searchPlaceholder')}
+					aria-label={t('instances.filter.searchAria')}
 					class="w-44"
+				/>
+				<SelectFilter
+					bind:value={ownershipFilter}
+					options={ownershipOptions}
+					ariaLabel={t('instances.filter.ownershipAria')}
 				/>
 				<SelectFilter
 					bind:value={stateFilter}
 					options={stateOptions}
-					ariaLabel="Filter instances by state"
+					ariaLabel={t('instances.filter.stateAria')}
 				/>
 				{#if hasActiveFilters}
-					<Button variant="ghost" size="sm" onclick={clearFilters}>Clear</Button>
+					<Button variant="ghost" size="sm" onclick={clearFilters}>{t('common.clear')}</Button>
 				{/if}
 			</div>
 		{/if}
@@ -363,8 +443,8 @@
 	{#if instances.length === 0}
 		<div class="p-3">
 			<EmptyState
-				title="No instances discovered"
-				description="No Hermes containers have been reported by active node agents yet."
+				title={t('instances.empty.title')}
+				description={t('instances.empty.description')}
 			>
 				{#snippet icon()}
 					<BoxIcon />
@@ -375,10 +455,10 @@
 		<DataTable data={filteredInstances} {columns} initialSorting={[{ id: 'name', desc: false }]}>
 			{#snippet empty()}
 				<div class="flex items-center justify-between gap-2 py-2">
-					<span class="text-xs text-muted-foreground">
-						No instances match the current filters.
-					</span>
-					<Button variant="outline" size="sm" onclick={clearFilters}>Reset filters</Button>
+					<span class="text-xs text-muted-foreground">{t('instances.empty.filtered')}</span>
+					<Button variant="outline" size="sm" onclick={clearFilters}>
+						{t('common.resetFilters')}
+					</Button>
 				</div>
 			{/snippet}
 		</DataTable>

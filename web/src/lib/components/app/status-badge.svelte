@@ -7,6 +7,14 @@
 		NodeStatus,
 		SupportTier
 	} from '$lib/api/generated/types.gen';
+	import {
+		formatHealthStatus,
+		formatInstanceState,
+		formatJobStatus,
+		formatNodeStatus,
+		formatSupportTier
+	} from '$lib/format';
+	import { t } from '$lib/i18n';
 	import { cn } from '$lib/utils.js';
 
 	type StatusProps =
@@ -26,62 +34,62 @@
 			case 'node':
 				switch (props.value) {
 					case 'online':
-						return { label: 'online', tone: 'ok' };
+						return { label: formatNodeStatus(props.value), tone: 'ok' };
 					case 'degraded':
-						return { label: 'degraded', tone: 'warn' };
+						return { label: formatNodeStatus(props.value), tone: 'warn' };
 					case 'offline':
-						return { label: 'offline', tone: 'error' };
+						return { label: formatNodeStatus(props.value), tone: 'error' };
 				}
 			case 'instance':
 				switch (props.value) {
 					case 'running':
-						return { label: 'running', tone: 'ok' };
+						return { label: formatInstanceState(props.value), tone: 'ok' };
 					case 'pending':
-						return { label: 'pending', tone: 'muted' };
+						return { label: formatInstanceState(props.value), tone: 'muted' };
 					case 'provisioning':
-						return { label: 'provisioning', tone: 'warn' };
+						return { label: formatInstanceState(props.value), tone: 'warn' };
 					case 'degraded':
-						return { label: 'degraded', tone: 'warn' };
+						return { label: formatInstanceState(props.value), tone: 'warn' };
 					case 'stopped':
-						return { label: 'stopped', tone: 'muted' };
+						return { label: formatInstanceState(props.value), tone: 'muted' };
 					case 'failed':
-						return { label: 'failed', tone: 'error' };
+						return { label: formatInstanceState(props.value), tone: 'error' };
 					case 'deleting':
-						return { label: 'deleting', tone: 'warn' };
+						return { label: formatInstanceState(props.value), tone: 'warn' };
 				}
 			case 'health':
 				switch (props.value) {
 					case 'healthy':
-						return { label: 'healthy', tone: 'ok' };
+						return { label: formatHealthStatus(props.value), tone: 'ok' };
 					case 'unhealthy':
-						return { label: 'unhealthy', tone: 'error' };
+						return { label: formatHealthStatus(props.value), tone: 'error' };
 					case 'unknown':
-						return { label: 'unknown', tone: 'muted' };
+						return { label: formatHealthStatus(props.value), tone: 'muted' };
 				}
 			case 'tier':
 				switch (props.value) {
 					case 'tier1':
-						return { label: 'Tier 1', tone: 'ok' };
+						return { label: formatSupportTier(props.value), tone: 'ok' };
 					case 'tier2':
-						return { label: 'Tier 2', tone: 'warn' };
+						return { label: formatSupportTier(props.value), tone: 'warn' };
 					case 'unsupported':
-						return { label: 'Unsupported', tone: 'error' };
+						return { label: formatSupportTier(props.value), tone: 'error' };
 				}
 			case 'job':
 				switch (props.value) {
 					case 'pending':
-						return { label: 'pending', tone: 'muted' };
+						return { label: formatJobStatus(props.value), tone: 'muted' };
 					case 'running':
-						return { label: 'running', tone: 'warn' };
+						return { label: formatJobStatus(props.value), tone: 'warn' };
 					case 'succeeded':
-						return { label: 'succeeded', tone: 'ok' };
+						return { label: formatJobStatus(props.value), tone: 'ok' };
 					case 'failed':
-						return { label: 'failed', tone: 'error' };
+						return { label: formatJobStatus(props.value), tone: 'error' };
 				}
 			case 'managed':
 				return props.value
-					? { label: 'managed', tone: 'ok' }
-					: { label: 'unmanaged', tone: 'muted' };
+					? { label: t('status.ownership.managed'), tone: 'ok' }
+					: { label: t('status.ownership.discovered'), tone: 'muted' };
 		}
 	});
 

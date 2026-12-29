@@ -17,12 +17,18 @@
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import { Progress } from '$lib/components/ui/progress/index.js';
-	import { formatJobKind, formatRelativeTime, formatTimestamp } from '$lib/format';
+	import {
+		formatJobKind,
+		formatNumber,
+		formatRelativeTime,
+		formatTimestamp
+	} from '$lib/format';
+	import { t } from '$lib/i18n';
 
 	let {
 		jobId,
 		initialJob = null,
-		title = 'Lifecycle Job',
+		title,
 		instanceName = null,
 		showInstanceLink = false,
 		notifyOnTerminal = false,
@@ -62,6 +68,8 @@
 		jobQuery.data ?? (initialJob && initialJob.id === jobId ? initialJob : null)
 	);
 	const formattedError = $derived(jobQuery.isError ? formatApiError(jobQuery.error) : null);
+
+	const resolvedTitle = $derived(title ?? t('jobPanel.titleDefault'));
 
 	const progressValue = $derived.by(() => {
 		switch (currentJob?.status) {
@@ -107,10 +115,10 @@
 
 {#if jobId}
 	<Panel
-		title={instanceName ? `${title} · ${instanceName}` : title}
+		title={instanceName ? `${resolvedTitle} · ${instanceName}` : resolvedTitle}
 		description={currentJob
 			? `${formatJobKind(currentJob.kind)} (${currentJob.id})`
-			: `Polling GET /api/v1/jobs/${jobId}`}
+			: t('jobPanel.polling', { jobId })}
 	>
 		{#snippet actions()}
 			{#if currentJob}
@@ -122,7 +130,7 @@
 					size="xs"
 					href={`/instances/${encodeURIComponent(currentJob.instance_id)}`}
 				>
-					<span>Open instance</span>
+					<span>{t('jobPanel.openInstance')}</span>
 					<ArrowRightIcon class="size-3" />
 				</Button>
 			{/if}
@@ -131,21 +139,21 @@
 				size="xs"
 				disabled={jobQuery.isFetching}
 				onclick={() => jobQuery.refetch()}
-				aria-label="Refresh job status"
+				aria-label={t('jobPanel.refreshAria')}
 			>
 				{#if jobQuery.isFetching}
 					<Spinner class="size-3" />
 				{:else}
 					<RefreshCwIcon class="size-3" />
 				{/if}
-				<span>Refresh</span>
+				<span>{t('common.refresh')}</span>
 			</Button>
 			{#if onDismiss}
 				<Button
 					variant="ghost"
 					size="xs"
 					onclick={onDismiss}
-					aria-label="Dismiss job status"
+					aria-label={t('jobPanel.dismissAria')}
 				>
 					<XIcon class="size-3" />
 				</Button>
@@ -157,8 +165,8 @@
 				<Alert
 					variant="destructive"
 					title={formattedError.code
-						? `Failed to fetch job status (${formattedError.code})`
-						: 'Failed to fetch job status'}
+						? t('jobPanel.fetchErrorTitleWithCode', { code: formattedError.code })
+						: t('jobPanel.fetchErrorTitle')}
 					description={formattedError.message}
 				>
 					{#snippet icon()}
@@ -169,7 +177,7 @@
 					{/if}
 					{#snippet action()}
 						<Button variant="outline" size="xs" onclick={() => jobQuery.refetch()}>
-							Retry
+							{t('common.retry')}
 						</Button>
 					{/snippet}
 				</Alert>
@@ -183,19 +191,21 @@
 								<Spinner class="size-3" />
 								<span>
 									{currentJob.status === 'pending'
-										? 'Queued — waiting for node agent heartbeat to claim job...'
-										: 'Executing on node agent...'}
+										? t('jobPanel.pendingStatus')
+										: t('jobPanel.runningStatus')}
 								</span>
 							</span>
-							<span class="font-mono tabular-nums">attempt {currentJob.attempts}</span>
+							<span class="font-mono tabular-nums">
+								{t('jobPanel.attempt', { count: formatNumber(currentJob.attempts) })}
+							</span>
 						</div>
 						<Progress value={progressValue} max={100} class="h-1 rounded-none" />
 					</div>
 				{:else if currentJob.status === 'failed'}
 					<Alert
 						variant="destructive"
-						title={`${formatJobKind(currentJob.kind)} failed`}
-						description={currentJob.error ?? 'The node agent reported a failure without details.'}
+						title={t('jobPanel.failedTitle', { kind: formatJobKind(currentJob.kind) })}
+						description={currentJob.error ?? t('jobPanel.failedNoDetails')}
 					>
 						{#snippet icon()}
 							<AlertCircleIcon />
@@ -207,11 +217,11 @@
 					>
 						<span class="inline-flex items-center gap-1.5 font-medium text-foreground">
 							<CircleCheckIcon class="size-3.5 text-foreground" />
-							<span>{formatJobKind(currentJob.kind)} completed</span>
+							<span>{t('jobPanel.completed', { kind: formatJobKind(currentJob.kind) })}</span>
 						</span>
 						{#if resultContainerId}
 							<span class="font-mono text-[11px] text-muted-foreground">
-								container {resultContainerId.slice(0, 12)}
+								{t('jobPanel.containerShort', { id: resultContainerId.slice(0, 12) })}
 							</span>
 						{/if}
 					</div>
@@ -221,17 +231,21 @@
 					class="grid grid-cols-2 gap-x-4 gap-y-1 border-t border-border pt-2 text-[11px] text-muted-foreground sm:grid-cols-4"
 				>
 					<div class="flex flex-col">
-						<span class="text-[10px] uppercase tracking-wider">Job ID</span>
+						<span class="text-[10px] uppercase tracking-wider">{t('jobPanel.meta.jobId')}</span>
 						<span class="truncate font-mono text-foreground" title={currentJob.id}>
 							{currentJob.id}
 						</span>
 					</div>
 					<div class="flex flex-col">
-						<span class="text-[10px] uppercase tracking-wider">Attempts</span>
-						<span class="font-mono text-foreground tabular-nums">{currentJob.attempts}</span>
+						<span class="text-[10px] uppercase tracking-wider">
+							{t('jobPanel.meta.attempts')}
+						</span>
+						<span class="font-mono text-foreground tabular-nums">
+							{formatNumber(currentJob.attempts)}
+						</span>
 					</div>
 					<div class="flex flex-col">
-						<span class="text-[10px] uppercase tracking-wider">Created</span>
+						<span class="text-[10px] uppercase tracking-wider">{t('jobPanel.meta.created')}</span>
 						<span
 							class="text-foreground tabular-nums"
 							title={formatTimestamp(currentJob.created_at)}
@@ -240,7 +254,9 @@
 						</span>
 					</div>
 					<div class="flex flex-col">
-						<span class="text-[10px] uppercase tracking-wider">Finished</span>
+						<span class="text-[10px] uppercase tracking-wider">
+							{t('jobPanel.meta.finished')}
+						</span>
 						<span
 							class="text-foreground tabular-nums"
 							title={formatTimestamp(currentJob.finished_at)}
@@ -252,7 +268,7 @@
 			{:else if jobQuery.isPending}
 				<div class="flex items-center gap-2 text-xs text-muted-foreground">
 					<Spinner class="size-3.5" />
-					<span>Loading job details...</span>
+					<span>{t('jobPanel.loading')}</span>
 				</div>
 			{/if}
 		</div>

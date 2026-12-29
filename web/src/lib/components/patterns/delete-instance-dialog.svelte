@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { InstanceSummary } from '$lib/api/generated/types.gen';
 	import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
+	import { t } from '$lib/i18n';
 
 	let {
 		open = $bindable(false),
@@ -32,14 +33,10 @@
 		<AlertDialog.Content class="rounded-none border border-border ring-0 shadow-none">
 			<AlertDialog.Header>
 				<AlertDialog.Title class="text-sm font-semibold">
-					Delete managed instance "{instance.name}"?
+					{t('deleteDialog.title', { name: instance.name })}
 				</AlertDialog.Title>
 				<AlertDialog.Description class="text-xs text-muted-foreground">
-					This enqueues a <span class="font-mono text-foreground">delete_instance</span> job to stop
-					and remove the Backplane-managed container on node
-					<span class="font-mono text-foreground">{instance.node_id}</span>. Only containers
-					carrying <span class="font-mono text-foreground">backplane.managed=true</span> and matching
-					this instance ID can be deleted.
+					{t('deleteDialog.description', { nodeId: instance.node_id })}
 				</AlertDialog.Description>
 			</AlertDialog.Header>
 			<AlertDialog.Footer>
@@ -48,7 +45,7 @@
 					disabled={pending}
 					onclick={handleCancel}
 				>
-					Cancel
+					{t('common.cancel')}
 				</AlertDialog.Cancel>
 				<AlertDialog.Action
 					variant="destructive"
@@ -56,7 +53,7 @@
 					disabled={pending}
 					onclick={handleConfirm}
 				>
-					Delete Instance
+					{t('deleteDialog.confirm')}
 				</AlertDialog.Action>
 			</AlertDialog.Footer>
 		</AlertDialog.Content>
