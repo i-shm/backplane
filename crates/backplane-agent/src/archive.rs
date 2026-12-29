@@ -304,14 +304,20 @@ fn walk_and_add_dir(
                 })?;
             walk_and_add_dir(root, &entry_path, zip)?;
         } else if file_type.is_file() {
+            let mut src = match fs::File::open(&entry_path) {
+                Ok(file) => file,
+                // Rootless container files can be owned by mapped subuid UIDs and unreadable by
+                // the host agent user; skip them rather than failing the entire export.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to open '{}' for archiving: {err}",
+                        entry_path.display()
+                    ));
+                }
+            };
             zip.start_file(&rel_unix, file_options)
                 .map_err(|err| format!("failed to start file '{rel_unix}' in archive: {err}"))?;
-            let mut src = fs::File::open(&entry_path).map_err(|err| {
-                format!(
-                    "failed to open '{}' for archiving: {err}",
-                    entry_path.display()
-                )
-            })?;
             io::copy(&mut src, zip).map_err(|err| {
                 format!(
                     "failed to write '{}' into archive: {err}",
