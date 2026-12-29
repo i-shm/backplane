@@ -30,13 +30,20 @@
 <Select.Root type="single" bind:value>
 	<Select.Trigger
 		aria-label={ariaLabel}
-		class={cn('h-7 min-w-32 rounded-none bg-background text-xs shadow-none', className)}
+		class={cn(
+			'h-9 w-full min-w-0 rounded-none bg-background text-xs shadow-none md:h-7 md:w-auto md:min-w-32',
+			className
+		)}
 	>
 		<span class="truncate">{selectedLabel}</span>
 	</Select.Trigger>
-	<Select.Content class="rounded-none shadow-none">
+	<Select.Content class="max-w-[calc(100vw-1rem)] rounded-none shadow-none">
 		{#each options as option (option.value)}
-			<Select.Item value={option.value} label={option.label} class="rounded-none text-xs">
+			<Select.Item
+				value={option.value}
+				label={option.label}
+				class="min-h-10 rounded-none text-xs md:min-h-0"
+			>
 				{option.label}
 			</Select.Item>
 		{/each}

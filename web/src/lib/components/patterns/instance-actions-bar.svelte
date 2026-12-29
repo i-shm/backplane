@@ -22,7 +22,7 @@
 	import Panel from '$lib/components/app/panel.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
-	import DeleteInstanceDialog from '$lib/components/patterns/delete-instance-dialog.svelte';
+	import RemoveInstanceDialog from '$lib/components/patterns/remove-instance-dialog.svelte';
 	import {
 		formatDesiredState,
 		formatInstanceAction,
@@ -39,12 +39,12 @@
 		instance: InstanceSummary;
 		hostNodeOffline?: boolean;
 		busy?: boolean;
-		onJobEnqueued?: (action: InstanceAction, job: JobSummary) => void;
+		onJobEnqueued?: (job: JobSummary) => void;
 	} = $props();
 
 	const queryClient = useQueryClient();
 
-	let deleteDialogOpen = $state(false);
+	let removeDialogOpen = $state(false);
 	let pendingAction = $state<InstanceAction | null>(null);
 	let rawActionError = $state<unknown>(null);
 	const actionError = $derived(rawActionError !== null ? formatApiError(rawActionError) : null);
@@ -80,7 +80,7 @@
 				}
 			);
 			void queryClient.invalidateQueries({ queryKey: getFleetQueryKey() });
-			onJobEnqueued?.(action, response.job);
+			onJobEnqueued?.(response.job);
 		} catch (error) {
 			rawActionError = error;
 			const formatted = formatApiError(error);
@@ -123,10 +123,11 @@
 		{/snippet}
 
 		<div class="flex flex-col gap-3">
-			<div class="flex flex-wrap items-center gap-2">
+			<div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
 				<Button
 					variant="outline"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					disabled={isBusy || instance.state === 'running'}
 					onclick={() => void runAction('start')}
 				>
@@ -141,6 +142,7 @@
 				<Button
 					variant="outline"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					disabled={isBusy || instance.state === 'stopped'}
 					onclick={() => void runAction('stop')}
 				>
@@ -155,6 +157,7 @@
 				<Button
 					variant="outline"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					disabled={isBusy}
 					onclick={() => void runAction('restart')}
 				>
@@ -169,19 +172,18 @@
 				<Button
 					variant="destructive"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					disabled={isBusy}
-					onclick={() => (deleteDialogOpen = true)}
+					onclick={() => (removeDialogOpen = true)}
 				>
-					{#if pendingAction === 'delete'}
-						<Spinner class="size-3" />
-					{:else}
-						<TrashIcon class="size-3" />
-					{/if}
-					<span>{t('actions.delete')}</span>
+					<TrashIcon class="size-3" />
+					<span>{t('actions.remove')}</span>
 				</Button>
 
 				{#if busy && !actionMutation.isPending}
-					<span class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+					<span
+						class="col-span-2 inline-flex items-center gap-1.5 text-[11px] text-muted-foreground sm:col-span-1"
+					>
 						<Spinner class="size-3" />
 						<span>{t('actionsBar.jobInProgress')}</span>
 					</span>
@@ -200,7 +202,7 @@
 						<AlertCircleIcon />
 					{/snippet}
 					{#if actionError.details}
-						<p class="mt-1 font-mono text-[11px]">{actionError.details}</p>
+						<p class="mt-1 break-all font-mono text-[11px]">{actionError.details}</p>
 					{/if}
 					{#snippet action()}
 						<Button variant="outline" size="xs" onclick={() => (rawActionError = null)}>
@@ -212,11 +214,13 @@
 		</div>
 	</Panel>
 
-	<DeleteInstanceDialog
-		bind:open={deleteDialogOpen}
+	<RemoveInstanceDialog
+		bind:open={removeDialogOpen}
 		{instance}
-		pending={isBusy}
-		onConfirm={() => void runAction('delete')}
+		onSubmitted={(job) => {
+			rawActionError = null;
+			onJobEnqueued?.(job);
+		}}
 	/>
 {:else}
 	<Alert

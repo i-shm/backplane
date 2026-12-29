@@ -8,13 +8,15 @@ pub mod openapi;
 pub mod routes;
 pub mod static_assets;
 
+use std::path::PathBuf;
+
 use axum::{Router, middleware};
 use chrono::Duration;
 use tower_http::trace::TraceLayer;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes as utoipa_routes;
 
-use crate::config::AuthConfig;
+use crate::config::{AuthConfig, DEFAULT_ARCHIVE_ROOT};
 use crate::db::{DEFAULT_STALE_AFTER_SECS, Store};
 
 /// Shared application state injected into Axum handlers and auth middleware.
@@ -26,17 +28,28 @@ pub struct AppState {
     pub auth: AuthConfig,
     /// Heartbeat staleness threshold before a node is marked offline.
     pub stale_after: Duration,
+    /// Root directory containing export/archive ZIP artifacts.
+    pub archive_root: PathBuf,
 }
 
 impl AppState {
-    /// Constructs [`AppState`] with the default 30-second heartbeat staleness threshold.
+    /// Constructs [`AppState`] with the default 30-second heartbeat staleness threshold and
+    /// default single-node pilot archive root.
     #[must_use]
     pub fn new(store: Store, auth: AuthConfig) -> Self {
         Self {
             store,
             auth,
             stale_after: Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+            archive_root: PathBuf::from(DEFAULT_ARCHIVE_ROOT),
         }
+    }
+
+    /// Overrides the configured archive root directory used for job artifact downloads.
+    #[must_use]
+    pub fn with_archive_root(mut self, archive_root: PathBuf) -> Self {
+        self.archive_root = archive_root;
+        self
     }
 }
 
@@ -66,7 +79,9 @@ pub fn build_router(state: AppState) -> Router {
         .routes(utoipa_routes!(routes::fleet::get_fleet))
         .routes(utoipa_routes!(routes::instances::post_instance))
         .routes(utoipa_routes!(routes::instances::post_instance_action))
+        .routes(utoipa_routes!(routes::instances::post_instance_remove))
         .routes(utoipa_routes!(routes::jobs::get_job))
+        .routes(utoipa_routes!(routes::jobs::get_job_artifact))
         .routes(utoipa_routes!(routes::openapi::get_openapi))
         .split_for_parts();
     let admin_router = admin_router.route_layer(middleware::from_fn_with_state(

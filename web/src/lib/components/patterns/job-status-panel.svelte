@@ -3,9 +3,12 @@
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
 	import ArrowRightIcon from '@lucide/svelte/icons/arrow-right';
 	import CircleCheckIcon from '@lucide/svelte/icons/circle-check';
+	import DownloadIcon from '@lucide/svelte/icons/download';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+	import ShieldAlertIcon from '@lucide/svelte/icons/shield-alert';
 	import XIcon from '@lucide/svelte/icons/x';
-	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
+	import { toast } from 'svelte-sonner';
+	import { downloadJobArtifact, formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import {
 		getFleetQueryKey,
 		getJobOptions
@@ -18,6 +21,7 @@
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import { Progress } from '$lib/components/ui/progress/index.js';
 	import {
+		formatBytes,
 		formatJobKind,
 		formatNumber,
 		formatRelativeTime,
@@ -92,6 +96,68 @@
 		return typeof cid === 'string' && cid.trim().length > 0 ? cid : null;
 	});
 
+	const hasDownloadableArtifact = $derived(
+		currentJob !== null &&
+			currentJob.status === 'succeeded' &&
+			(currentJob.kind === 'archive_instance' || currentJob.kind === 'export_instance')
+	);
+
+	const artifactMeta = $derived.by(() => {
+		const res = currentJob?.result;
+		if (!res || typeof res !== 'object') {
+			return { fileName: null as string | null, sizeBytes: null as number | null };
+		}
+		const rawFileName = res['file_name'];
+		const fileName =
+			typeof rawFileName === 'string' && rawFileName.trim().length > 0
+				? rawFileName.trim()
+				: null;
+		const rawSize = res['size_bytes'];
+		const sizeBytes =
+			typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0
+				? rawSize
+				: null;
+		return { fileName, sizeBytes };
+	});
+
+	let isDownloadingArtifact = $state(false);
+	let rawDownloadError = $state<unknown>(null);
+	const downloadError = $derived(
+		rawDownloadError !== null ? formatApiError(rawDownloadError) : null
+	);
+
+	let lastJobIdForDownload = $state<string | null>(null);
+	$effect(() => {
+		if (lastJobIdForDownload !== jobId) {
+			lastJobIdForDownload = jobId;
+			rawDownloadError = null;
+			isDownloadingArtifact = false;
+		}
+	});
+
+	async function handleDownloadArtifact() {
+		if (!currentJob || !hasDownloadableArtifact || isDownloadingArtifact) return;
+		isDownloadingArtifact = true;
+		rawDownloadError = null;
+		try {
+			const downloaded = await downloadJobArtifact(currentJob.id, artifactMeta.fileName);
+			toast.success(t('toast.artifactDownloaded', { fileName: downloaded.fileName }));
+		} catch (error) {
+			rawDownloadError = error;
+			const formatted = formatApiError(error);
+			toast.error(
+				formatted.code
+					? t('toast.artifactDownloadFailedWithCode', { code: formatted.code })
+					: t('toast.artifactDownloadFailed'),
+				{
+					description: formatted.message
+				}
+			);
+		} finally {
+			isDownloadingArtifact = false;
+		}
+	}
+
 	let lastReportedSignature = $state<string | null>(null);
 	let notifiedTerminalJobId = $state<string | null>(null);
 
@@ -124,10 +190,11 @@
 			{#if currentJob}
 				<StatusBadge kind="job" value={currentJob.status} />
 			{/if}
-			{#if showInstanceLink && currentJob?.instance_id && currentJob.kind !== 'delete_instance'}
+			{#if showInstanceLink && currentJob?.instance_id && currentJob.kind !== 'delete_instance' && currentJob.kind !== 'archive_instance'}
 				<Button
 					variant="outline"
 					size="xs"
+					class="min-h-9 sm:min-h-0"
 					href={`/instances/${encodeURIComponent(currentJob.instance_id)}`}
 				>
 					<span>{t('jobPanel.openInstance')}</span>
@@ -137,6 +204,7 @@
 			<Button
 				variant="outline"
 				size="xs"
+				class="min-h-9 sm:min-h-0"
 				disabled={jobQuery.isFetching}
 				onclick={() => jobQuery.refetch()}
 				aria-label={t('jobPanel.refreshAria')}
@@ -152,6 +220,7 @@
 				<Button
 					variant="ghost"
 					size="xs"
+					class="min-h-9 min-w-9 sm:min-h-0 sm:min-w-0"
 					onclick={onDismiss}
 					aria-label={t('jobPanel.dismissAria')}
 				>
@@ -160,7 +229,7 @@
 			{/if}
 		{/snippet}
 
-		<div class="flex flex-col gap-2.5">
+		<div class="flex min-w-0 flex-col gap-2.5">
 			{#if jobQuery.isError && formattedError}
 				<Alert
 					variant="destructive"
@@ -173,7 +242,7 @@
 						<AlertCircleIcon />
 					{/snippet}
 					{#if formattedError.details}
-						<p class="mt-1 font-mono text-[11px]">{formattedError.details}</p>
+						<p class="mt-1 break-all font-mono text-[11px]">{formattedError.details}</p>
 					{/if}
 					{#snippet action()}
 						<Button variant="outline" size="xs" onclick={() => jobQuery.refetch()}>
@@ -186,16 +255,18 @@
 			{#if currentJob}
 				{#if !isTerminalJobStatus(currentJob.status)}
 					<div class="flex flex-col gap-1.5">
-						<div class="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-							<span class="inline-flex items-center gap-1.5">
-								<Spinner class="size-3" />
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground"
+						>
+							<span class="inline-flex min-w-0 items-center gap-1.5 break-words">
+								<Spinner class="size-3 shrink-0" />
 								<span>
 									{currentJob.status === 'pending'
 										? t('jobPanel.pendingStatus')
 										: t('jobPanel.runningStatus')}
 								</span>
 							</span>
-							<span class="font-mono tabular-nums">
+							<span class="shrink-0 font-mono tabular-nums">
 								{t('jobPanel.attempt', { count: formatNumber(currentJob.attempts) })}
 							</span>
 						</div>
@@ -213,30 +284,100 @@
 					</Alert>
 				{:else if currentJob.status === 'succeeded'}
 					<div
-						class="flex flex-wrap items-center justify-between gap-2 border border-border bg-muted/30 px-2.5 py-1.5 text-xs"
+						class="flex flex-col gap-2 border border-border bg-muted/30 px-2.5 py-2 text-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
 					>
-						<span class="inline-flex items-center gap-1.5 font-medium text-foreground">
-							<CircleCheckIcon class="size-3.5 text-foreground" />
-							<span>{t('jobPanel.completed', { kind: formatJobKind(currentJob.kind) })}</span>
-						</span>
-						{#if resultContainerId}
-							<span class="font-mono text-[11px] text-muted-foreground">
-								{t('jobPanel.containerShort', { id: resultContainerId.slice(0, 12) })}
+						<div class="flex min-w-0 flex-col gap-0.5">
+							<span class="inline-flex items-center gap-1.5 font-medium text-foreground">
+								<CircleCheckIcon class="size-3.5 shrink-0 text-foreground" />
+								<span class="break-words">
+									{#if hasDownloadableArtifact && artifactMeta.fileName}
+										{t('jobPanel.artifactReady', { fileName: artifactMeta.fileName })}
+									{:else}
+										{t('jobPanel.completed', { kind: formatJobKind(currentJob.kind) })}
+									{/if}
+								</span>
 							</span>
+							{#if hasDownloadableArtifact}
+								<div
+									class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground"
+								>
+									{#if artifactMeta.sizeBytes !== null}
+										<span class="font-mono tabular-nums">
+											{t('jobPanel.artifactSize', {
+												size: formatBytes(artifactMeta.sizeBytes)
+											})}
+										</span>
+									{/if}
+									<span class="inline-flex items-center gap-1">
+										<ShieldAlertIcon class="size-3 shrink-0" />
+										<span>{t('jobPanel.artifactSecurityNote')}</span>
+									</span>
+								</div>
+							{:else if resultContainerId}
+								<span class="font-mono text-[11px] text-muted-foreground">
+									{t('jobPanel.containerShort', { id: resultContainerId.slice(0, 12) })}
+								</span>
+							{/if}
+						</div>
+
+						{#if hasDownloadableArtifact}
+							<Button
+								variant="default"
+								size="sm"
+								class="min-h-11 w-full shrink-0 sm:min-h-0 sm:w-auto"
+								disabled={isDownloadingArtifact}
+								onclick={() => void handleDownloadArtifact()}
+							>
+								{#if isDownloadingArtifact}
+									<Spinner class="size-3" />
+									<span>{t('actions.downloadingZip')}</span>
+								{:else}
+									<DownloadIcon class="size-3" />
+									<span>{t('actions.downloadZip')}</span>
+								{/if}
+							</Button>
 						{/if}
 					</div>
+
+					{#if downloadError}
+						<Alert
+							variant="destructive"
+							title={downloadError.code
+								? t('jobPanel.artifactDownloadErrorTitleWithCode', {
+										code: downloadError.code
+									})
+								: t('jobPanel.artifactDownloadErrorTitle')}
+							description={downloadError.message}
+						>
+							{#snippet icon()}
+								<AlertCircleIcon />
+							{/snippet}
+							{#if downloadError.details}
+								<p class="mt-1 break-all font-mono text-[11px]">{downloadError.details}</p>
+							{/if}
+							{#snippet action()}
+								<Button
+									variant="outline"
+									size="xs"
+									onclick={() => (rawDownloadError = null)}
+								>
+									{t('common.dismiss')}
+								</Button>
+							{/snippet}
+						</Alert>
+					{/if}
 				{/if}
 
 				<div
-					class="grid grid-cols-2 gap-x-4 gap-y-1 border-t border-border pt-2 text-[11px] text-muted-foreground sm:grid-cols-4"
+					class="grid grid-cols-2 gap-x-4 gap-y-1.5 border-t border-border pt-2 text-[11px] text-muted-foreground sm:grid-cols-4"
 				>
-					<div class="flex flex-col">
+					<div class="flex min-w-0 flex-col">
 						<span class="text-[10px] uppercase tracking-wider">{t('jobPanel.meta.jobId')}</span>
 						<span class="truncate font-mono text-foreground" title={currentJob.id}>
 							{currentJob.id}
 						</span>
 					</div>
-					<div class="flex flex-col">
+					<div class="flex min-w-0 flex-col">
 						<span class="text-[10px] uppercase tracking-wider">
 							{t('jobPanel.meta.attempts')}
 						</span>
@@ -244,21 +385,21 @@
 							{formatNumber(currentJob.attempts)}
 						</span>
 					</div>
-					<div class="flex flex-col">
+					<div class="flex min-w-0 flex-col">
 						<span class="text-[10px] uppercase tracking-wider">{t('jobPanel.meta.created')}</span>
 						<span
-							class="text-foreground tabular-nums"
+							class="truncate text-foreground tabular-nums"
 							title={formatTimestamp(currentJob.created_at)}
 						>
 							{formatRelativeTime(currentJob.created_at)}
 						</span>
 					</div>
-					<div class="flex flex-col">
+					<div class="flex min-w-0 flex-col">
 						<span class="text-[10px] uppercase tracking-wider">
 							{t('jobPanel.meta.finished')}
 						</span>
 						<span
-							class="text-foreground tabular-nums"
+							class="truncate text-foreground tabular-nums"
 							title={formatTimestamp(currentJob.finished_at)}
 						>
 							{currentJob.finished_at ? formatRelativeTime(currentJob.finished_at) : '—'}

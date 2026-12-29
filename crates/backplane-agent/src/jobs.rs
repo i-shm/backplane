@@ -3,19 +3,22 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use backplane_domain::{
     AgentJob, CreateInstanceJobPayload, HERMES_GATEWAY_CMD, InstanceActionJobPayload, InstanceId,
     JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
-    LABEL_MANAGED_TRUE, LABEL_NODE_ID, validate_host_port, validate_instance_name,
+    LABEL_MANAGED_TRUE, LABEL_NODE_ID, RemoveMode, validate_host_port, validate_instance_name,
 };
 use backplane_platform::{
-    ContainerRuntime, CreateContainerSpec, PlatformError, verify_managed_labels,
+    ContainerRuntime, CreateContainerSpec, PlatformError, remove_dir_all_under_root,
+    verify_managed_labels,
 };
 use tokio::time::Instant;
 
+use crate::archive::create_instance_archive;
 use crate::config::AgentConfig;
 
 const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -165,6 +168,120 @@ pub fn resolve_instance_data_dir(
     Ok(canonical_candidate)
 }
 
+/// Resolves an existing instance data directory strictly beneath `data_root` without creating it.
+///
+/// Returns `Ok(None)` when the directory does not exist. Rejects NUL bytes, `..` traversal,
+/// symlinks, non-directories, `data_root` itself, and paths escaping `data_root`.
+///
+/// # Errors
+/// Returns a descriptive error string if the path violates containment rules or cannot be inspected.
+pub fn resolve_existing_instance_data_dir(
+    data_root: &Path,
+    instance_name: &str,
+    requested: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    validate_instance_name(instance_name).map_err(|err| err.to_string())?;
+
+    if !data_root.is_absolute()
+        || data_root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "agent data_root '{}' must be an absolute path without '..' components",
+            data_root.display()
+        ));
+    }
+
+    let candidate = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        None => data_root.join(instance_name),
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err("data_dir must not contain NUL bytes".to_owned());
+            }
+            let req_path = Path::new(raw);
+            if req_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(format!(
+                    "data_dir '{raw}' must not contain parent directory ('..') traversal"
+                ));
+            }
+            if req_path.is_absolute() {
+                req_path.to_path_buf()
+            } else {
+                data_root.join(req_path)
+            }
+        }
+    };
+
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect instance data directory '{}': {err}",
+                candidate.display()
+            ));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "instance data directory '{}' must not be a symlink",
+            candidate.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "instance data path '{}' is not a directory",
+            candidate.display()
+        ));
+    }
+
+    let canonical_root = match fs::canonicalize(data_root) {
+        Ok(root) => root,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !candidate.starts_with(data_root) || candidate == data_root {
+                return Err(format!(
+                    "instance data directory '{}' escapes data root '{}'",
+                    candidate.display(),
+                    data_root.display()
+                ));
+            }
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to canonicalize data root '{}': {err}",
+                data_root.display()
+            ));
+        }
+    };
+
+    let canonical_candidate = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "failed to canonicalize instance data directory '{}': {err}",
+                candidate.display()
+            ));
+        }
+    };
+
+    if !canonical_candidate.starts_with(&canonical_root) || canonical_candidate == canonical_root {
+        return Err(format!(
+            "canonical instance data directory '{}' escapes data root '{}'",
+            canonical_candidate.display(),
+            canonical_root.display()
+        ));
+    }
+
+    Ok(Some(canonical_candidate))
+}
+
 /// Executes a single typed [`AgentJob`] against `runtime` and produces a terminal [`JobResultRequest`].
 ///
 /// Enforces node identity, typed payload validation, data-root containment, managed-label guards,
@@ -201,7 +318,9 @@ pub async fn execute_job_with_readiness(
         JobKind::StartInstance => execute_start_instance(runtime, job, readiness).await,
         JobKind::StopInstance => execute_stop_instance(runtime, job).await,
         JobKind::RestartInstance => execute_restart_instance(runtime, job, readiness).await,
-        JobKind::DeleteInstance => execute_delete_instance(runtime, job).await,
+        JobKind::DeleteInstance => execute_delete_instance(runtime, config, job).await,
+        JobKind::ArchiveInstance => execute_archive_instance(runtime, config, job).await,
+        JobKind::ExportInstance => execute_export_instance(runtime, config, job).await,
     };
 
     match outcome {
@@ -603,25 +722,168 @@ async fn execute_restart_instance(
 
 async fn execute_delete_instance(
     runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
     job: &AgentJob,
 ) -> Result<serde_json::Value, String> {
     let payload = parse_action_payload(job)?;
+    let already_absent = match runtime
+        .remove_container(&payload.name, payload.instance_id.as_str(), true)
+        .await
+    {
+        Ok(()) => false,
+        Err(PlatformError::NotFound { .. }) => true,
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let data_deleted = if payload.delete_data {
+        let data_root = config.data_root.clone();
+        let instance_name = payload.name.clone();
+        let requested_dir = payload.data_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let Some(existing_dir) = resolve_existing_instance_data_dir(
+                &data_root,
+                &instance_name,
+                requested_dir.as_deref(),
+            )?
+            else {
+                return Ok(false);
+            };
+            remove_dir_all_under_root(&data_root, &existing_dir).map_err(|err| {
+                format!(
+                    "failed to remove instance data directory '{}': {err}",
+                    existing_dir.display()
+                )
+            })
+        })
+        .await
+        .map_err(|err| format!("data cleanup task panicked: {err}"))??
+    } else {
+        false
+    };
+
+    Ok(serde_json::json!({
+        "action": "delete",
+        "name": payload.name,
+        "already_absent": already_absent,
+        "delete_data": payload.delete_data,
+        "data_deleted": data_deleted,
+    }))
+}
+
+async fn ensure_container_managed_or_absent(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+) -> Result<(), String> {
+    match runtime.inspect_container(container_name).await {
+        Ok(existing) => {
+            verify_managed_labels(&existing, expected_instance_id).map_err(|err| err.to_string())
+        }
+        Err(PlatformError::NotFound { .. }) => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+async fn execute_archive_instance(
+    runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
+    job: &AgentJob,
+) -> Result<serde_json::Value, String> {
+    let payload = parse_action_payload(job)?;
+    validate_instance_name(&payload.name).map_err(|err| err.to_string())?;
+
+    ensure_container_managed_or_absent(runtime, &payload.name, payload.instance_id.as_str())
+        .await?;
+
+    let data_root = config.data_root.clone();
+    let archive_root = config.resolved_archive_root();
+    let instance_name = payload.name.clone();
+    let requested_dir = payload.data_dir.clone();
+
+    let (data_dir, artifact) = tokio::task::spawn_blocking(move || {
+        let data_dir = resolve_existing_instance_data_dir(
+            &data_root,
+            &instance_name,
+            requested_dir.as_deref(),
+        )?
+        .ok_or_else(|| {
+            format!(
+                "instance data directory for '{instance_name}' does not exist under '{}'",
+                data_root.display()
+            )
+        })?;
+        let artifact = create_instance_archive(
+            &archive_root,
+            &data_dir,
+            &instance_name,
+            RemoveMode::Archive,
+        )?;
+        Ok::<_, String>((data_dir, artifact))
+    })
+    .await
+    .map_err(|err| format!("archive task panicked: {err}"))??;
+
     match runtime
         .remove_container(&payload.name, payload.instance_id.as_str(), true)
         .await
     {
-        Ok(()) => Ok(serde_json::json!({
-            "action": "delete",
-            "name": payload.name,
-            "already_absent": false,
-        })),
-        Err(PlatformError::NotFound { .. }) => Ok(serde_json::json!({
-            "action": "delete",
-            "name": payload.name,
-            "already_absent": true,
-        })),
-        Err(err) => Err(err.to_string()),
+        Ok(()) | Err(PlatformError::NotFound { .. }) => {}
+        Err(err) => return Err(err.to_string()),
     }
+
+    if payload.delete_data {
+        let data_root = config.data_root.clone();
+        tokio::task::spawn_blocking(move || {
+            remove_dir_all_under_root(&data_root, &data_dir).map_err(|err| {
+                format!(
+                    "failed to remove instance data directory '{}': {err}",
+                    data_dir.display()
+                )
+            })
+        })
+        .await
+        .map_err(|err| format!("archive data cleanup task panicked: {err}"))??;
+    }
+
+    serde_json::to_value(&artifact)
+        .map_err(|err| format!("failed to serialize archive result: {err}"))
+}
+
+async fn execute_export_instance(
+    runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
+    job: &AgentJob,
+) -> Result<serde_json::Value, String> {
+    let payload = parse_action_payload(job)?;
+    validate_instance_name(&payload.name).map_err(|err| err.to_string())?;
+
+    ensure_container_managed_or_absent(runtime, &payload.name, payload.instance_id.as_str())
+        .await?;
+
+    let data_root = config.data_root.clone();
+    let archive_root = config.resolved_archive_root();
+    let instance_name = payload.name.clone();
+    let requested_dir = payload.data_dir.clone();
+
+    let artifact = tokio::task::spawn_blocking(move || {
+        let data_dir = resolve_existing_instance_data_dir(
+            &data_root,
+            &instance_name,
+            requested_dir.as_deref(),
+        )?
+        .ok_or_else(|| {
+            format!(
+                "instance data directory for '{instance_name}' does not exist under '{}'",
+                data_root.display()
+            )
+        })?;
+        create_instance_archive(&archive_root, &data_dir, &instance_name, RemoveMode::Export)
+    })
+    .await
+    .map_err(|err| format!("export task panicked: {err}"))??;
+
+    serde_json::to_value(&artifact)
+        .map_err(|err| format!("failed to serialize export result: {err}"))
 }
 
 #[cfg(test)]
@@ -640,6 +902,7 @@ mod tests {
             node_name: "test-node".to_owned(),
             podman_socket: None,
             data_root,
+            archive_root: None,
             interval_secs: 10,
             ready_timeout_secs: 2,
             once: true,
@@ -882,5 +1145,237 @@ mod tests {
             rt.inspect_container("hermes-crashloop").await,
             Err(PlatformError::NotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn export_archive_and_delete_data_jobs_enforce_safety_and_cleanup() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let data_root = temp.path().join("data/instances");
+        let archive_root = temp.path().join("data/archives");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-backup");
+
+        let inst_data = data_root.join("hermes-backup");
+        fs::create_dir_all(inst_data.join("state")).expect("create state dir");
+        fs::write(inst_data.join("config.toml"), b"mode = \"prod\"\n").expect("write config");
+        fs::write(inst_data.join("gateway.lock"), b"lock").expect("write lock");
+        fs::write(inst_data.join("state/gw.heartbeat"), b"hb").expect("write heartbeat");
+
+        let mut cfg = test_config(node_id, data_root.clone());
+        cfg.archive_root = Some(archive_root.clone());
+
+        let managed_container = RuntimeContainer {
+            id: "cid-backup".to_owned(),
+            name: "hermes-backup".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            state: "running".to_owned(),
+            status_text: Some("Up 5m".to_owned()),
+            health: None,
+            ports: Vec::new(),
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                (
+                    LABEL_INSTANCE_ID.to_owned(),
+                    instance_id.as_str().to_owned(),
+                ),
+                (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+            ]),
+            restart_count: None,
+        };
+
+        let platform = FakePlatform::with_containers(vec![managed_container]);
+        let rt = platform.fake_runtime();
+
+        // 1. Export creates ZIP, leaves container running and data intact.
+        let export_job = AgentJob {
+            id: "job-export".to_owned(),
+            kind: JobKind::ExportInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: instance_id.clone(),
+                name: "hermes-backup".to_owned(),
+                host_port: None,
+                data_dir: None,
+                delete_data: false,
+            })
+            .expect("serialize export payload"),
+        };
+        let export_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &export_job, fast_readiness()).await;
+        assert_eq!(export_res.status, JobResultStatus::Succeeded);
+        let export_val = export_res.result.expect("export result JSON");
+        assert_eq!(export_val["mode"], "export");
+        assert!(Path::new(export_val["archive_path"].as_str().expect("archive_path")).is_file());
+        assert!(rt.inspect_container("hermes-backup").await.is_ok());
+        assert!(inst_data.is_dir());
+
+        // 2. Archive with delete_data=true creates ZIP, removes container, and removes data dir.
+        let archive_job = AgentJob {
+            id: "job-archive".to_owned(),
+            kind: JobKind::ArchiveInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: instance_id.clone(),
+                name: "hermes-backup".to_owned(),
+                host_port: None,
+                data_dir: None,
+                delete_data: true,
+            })
+            .expect("serialize archive payload"),
+        };
+        let archive_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &archive_job, fast_readiness()).await;
+        assert_eq!(archive_res.status, JobResultStatus::Succeeded);
+        let archive_val = archive_res.result.expect("archive result JSON");
+        assert_eq!(archive_val["mode"], "archive");
+        assert!(Path::new(archive_val["archive_path"].as_str().expect("archive_path")).is_file());
+        assert!(matches!(
+            rt.inspect_container("hermes-backup").await,
+            Err(PlatformError::NotFound { .. })
+        ));
+        assert!(!inst_data.exists(), "delete_data=true must remove data dir");
+
+        // 3. Archive when data dir is missing returns clear error.
+        let missing_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &archive_job, fast_readiness()).await;
+        assert_eq!(missing_res.status, JobResultStatus::Failed);
+        assert!(
+            missing_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not exist")
+        );
+
+        // 4. Archive when container is already absent still archives existing data dir.
+        let absent_data = data_root.join("hermes-absent");
+        fs::create_dir_all(&absent_data).expect("create absent data");
+        fs::write(absent_data.join("data.txt"), b"orphan-data").expect("write orphan data");
+        let absent_id = InstanceId::deterministic(node_id, "hermes-absent");
+        let absent_archive_job = AgentJob {
+            id: "job-archive-absent".to_owned(),
+            kind: JobKind::ArchiveInstance,
+            node_id,
+            instance_id: Some(absent_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: absent_id.clone(),
+                name: "hermes-absent".to_owned(),
+                host_port: None,
+                data_dir: None,
+                delete_data: false,
+            })
+            .expect("serialize absent archive payload"),
+        };
+        let absent_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &absent_archive_job, fast_readiness())
+                .await;
+        assert_eq!(absent_res.status, JobResultStatus::Succeeded);
+        assert!(absent_data.is_dir(), "delete_data=false keeps data dir");
+
+        // 5. Delete with delete_data=true cleans up data even when container is absent.
+        let delete_absent_job = AgentJob {
+            id: "job-delete-absent".to_owned(),
+            kind: JobKind::DeleteInstance,
+            node_id,
+            instance_id: Some(absent_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: absent_id,
+                name: "hermes-absent".to_owned(),
+                host_port: None,
+                data_dir: None,
+                delete_data: true,
+            })
+            .expect("serialize delete absent payload"),
+        };
+        let del_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &delete_absent_job, fast_readiness())
+                .await;
+        assert_eq!(del_res.status, JobResultStatus::Succeeded);
+        assert_eq!(
+            del_res
+                .result
+                .as_ref()
+                .and_then(|v| v["already_absent"].as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            del_res
+                .result
+                .as_ref()
+                .and_then(|v| v["data_deleted"].as_bool()),
+            Some(true)
+        );
+        assert!(!absent_data.exists());
+    }
+
+    #[tokio::test]
+    async fn unmanaged_container_rejected_for_export_archive_and_delete_with_data() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let data_root = temp.path().join("data/instances");
+        let archive_root = temp.path().join("data/archives");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-dai");
+
+        let inst_data = data_root.join("hermes-dai");
+        fs::create_dir_all(&inst_data).expect("create data dir");
+        fs::write(inst_data.join("keep.txt"), b"do-not-touch").expect("write file");
+
+        let mut cfg = test_config(node_id, data_root);
+        cfg.archive_root = Some(archive_root.clone());
+
+        let platform = FakePlatform::with_containers(vec![RuntimeContainer {
+            id: "cid-unm".to_owned(),
+            name: "hermes-dai".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            state: "running".to_owned(),
+            status_text: Some("Up 1h".to_owned()),
+            health: None,
+            ports: Vec::new(),
+            labels: BTreeMap::new(),
+            restart_count: None,
+        }]);
+        let rt = platform.fake_runtime();
+
+        let payload_json = serde_json::to_string(&InstanceActionJobPayload {
+            instance_id: instance_id.clone(),
+            name: "hermes-dai".to_owned(),
+            host_port: None,
+            data_dir: None,
+            delete_data: true,
+        })
+        .expect("serialize payload");
+
+        for kind in [
+            JobKind::ExportInstance,
+            JobKind::ArchiveInstance,
+            JobKind::DeleteInstance,
+        ] {
+            let job = AgentJob {
+                id: format!("job-unm-{}", kind.as_str()),
+                kind,
+                node_id,
+                instance_id: Some(instance_id.as_str().to_owned()),
+                payload_json: payload_json.clone(),
+            };
+            let res = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+            assert_eq!(res.status, JobResultStatus::Failed, "kind={kind}");
+            assert!(
+                res.error.as_deref().unwrap_or("").contains("not managed"),
+                "expected unmanaged error for {kind}, got {:?}",
+                res.error
+            );
+        }
+
+        assert!(
+            rt.calls().is_empty(),
+            "must never mutate unmanaged container"
+        );
+        assert!(
+            inst_data.join("keep.txt").is_file(),
+            "data dir must remain intact"
+        );
+        assert!(!archive_root.exists(), "no archive should be created");
     }
 }

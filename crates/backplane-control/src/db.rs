@@ -9,7 +9,8 @@ use backplane_domain::{
     CreateInstanceResponse, FleetSnapshot, FleetSummary, HERMES_GATEWAY_PORT, HealthStatus,
     InstanceAction, InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState,
     InstanceSummary, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary, NodeId,
-    NodeStatus, NodeSummary, PlatformCapabilities, PortMapping, ReportedInstance,
+    NodeStatus, NodeSummary, PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode,
+    ReportedInstance,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
@@ -513,6 +514,55 @@ impl Store {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<JobSummary, StoreError> {
+        self.enqueue_managed_instance_job(
+            instance_id,
+            action.into_job_kind(),
+            false,
+            idempotency_key,
+            now,
+        )
+        .await
+    }
+
+    /// Enqueues a `delete`, `archive`, or `export` job for a Backplane-managed instance.
+    ///
+    /// Rejects unmanaged discovered containers and missing/deleted instances. In `export` mode,
+    /// `delete_data` is always normalized to `false` because export never removes containers or
+    /// host data. Replaying an identical `(node_id, idempotency_key)` for the same target, job
+    /// kind, and `delete_data` flag returns the existing job.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the instance is missing, unmanaged, busy with another active job,
+    /// or has an idempotency key conflict.
+    pub async fn enqueue_instance_remove(
+        &self,
+        instance_id: &str,
+        request: RemoveInstanceRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<JobSummary, StoreError> {
+        let delete_data = match request.mode {
+            RemoveMode::Export => false,
+            RemoveMode::Delete | RemoveMode::Archive => request.delete_data,
+        };
+        self.enqueue_managed_instance_job(
+            instance_id,
+            request.mode.into_job_kind(),
+            delete_data,
+            idempotency_key,
+            now,
+        )
+        .await
+    }
+
+    async fn enqueue_managed_instance_job(
+        &self,
+        instance_id: &str,
+        job_kind: JobKind,
+        delete_data: bool,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<JobSummary, StoreError> {
         let key = idempotency_key.trim();
         if key.is_empty() {
             return Err(StoreError::InvalidSpec(
@@ -523,7 +573,6 @@ impl Store {
             ));
         }
 
-        let job_kind = action.into_job_kind();
         let now_str = format_timestamp(now);
 
         let mut tx = self.pool.begin().await?;
@@ -560,14 +609,14 @@ impl Store {
         let name: String = inst_row.try_get("name")?;
         let spec_raw: Option<String> = inst_row.try_get("spec_json")?;
         let ports_raw: String = inst_row.try_get("ports_json")?;
-        let host_port = resolve_instance_host_port(spec_raw.as_deref(), &ports_raw)?;
+        let (host_port, data_dir) = resolve_instance_spec_hints(spec_raw.as_deref(), &ports_raw)?;
 
         // Check idempotency key first so replays return the original job even if it is still active.
         if let Some(existing_row) = sqlx::query(
             r#"
             SELECT
                 id, kind, node_id, instance_id, status, idempotency_key,
-                attempts, error, result_json, created_at, started_at, finished_at
+                payload_json, attempts, error, result_json, created_at, started_at, finished_at
             FROM jobs
             WHERE node_id = ?1 AND idempotency_key = ?2
             "#,
@@ -578,8 +627,14 @@ impl Store {
         .await?
         {
             let existing_job = decode_job_summary(&existing_row)?;
+            let existing_payload_raw: String = existing_row.try_get("payload_json")?;
+            let same_delete_data =
+                serde_json::from_str::<InstanceActionJobPayload>(&existing_payload_raw)
+                    .map(|p| p.delete_data == delete_data)
+                    .unwrap_or(false);
             let same_target = existing_job.kind == job_kind
-                && existing_job.instance_id.as_ref().map(InstanceId::as_str) == Some(instance_id);
+                && existing_job.instance_id.as_ref().map(InstanceId::as_str) == Some(instance_id)
+                && same_delete_data;
             if same_target {
                 tx.commit().await?;
                 return Ok(existing_job);
@@ -615,6 +670,8 @@ impl Store {
             instance_id: InstanceId::new(instance_id),
             name,
             host_port,
+            data_dir,
+            delete_data,
         };
         let payload_json = serde_json::to_string(&payload)?;
 
@@ -763,8 +820,9 @@ impl Store {
     /// - `create_instance` confirms `managed = 1`, `desired_state = 'running'`, `state = 'running'`.
     /// - `start_instance` / `restart_instance` sets `desired_state = 'running'`, `state = 'running'`.
     /// - `stop_instance` sets `desired_state = 'stopped'`, `state = 'stopped'`, `health = 'unknown'`.
-    /// - `delete_instance` sets `desired_state = 'deleted'`, `state = 'deleting'`, hiding the
-    ///   tombstone from [`Store::fleet_snapshot`].
+    /// - `delete_instance` and `archive_instance` set `desired_state = 'deleted'`, `state = 'deleting'`,
+    ///   hiding the tombstone from [`Store::fleet_snapshot`].
+    /// - `export_instance` leaves instance state unchanged and records only `last_job_id`.
     ///
     /// # Errors
     /// Returns [`StoreError::JobNotFound`], [`StoreError::JobNodeMismatch`],
@@ -952,6 +1010,44 @@ impl Store {
                         .bind(InstanceState::Deleting.as_str())
                         .bind(HealthStatus::Unknown.as_str())
                         .bind("deleted")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    JobKind::ArchiveInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET desired_state = ?1,
+                                state = ?2,
+                                health = ?3,
+                                status_text = ?4,
+                                last_job_id = ?5,
+                                updated_at = ?6
+                            WHERE id = ?7
+                            "#,
+                        )
+                        .bind(DESIRED_STATE_DELETED)
+                        .bind(InstanceState::Deleting.as_str())
+                        .bind(HealthStatus::Unknown.as_str())
+                        .bind("archived")
+                        .bind(job_id)
+                        .bind(&now_str)
+                        .bind(inst_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    JobKind::ExportInstance => {
+                        sqlx::query(
+                            r#"
+                            UPDATE instances
+                            SET last_job_id = ?1,
+                                updated_at = ?2
+                            WHERE id = ?3
+                            "#,
+                        )
                         .bind(job_id)
                         .bind(&now_str)
                         .bind(inst_id.as_str())
@@ -1322,13 +1418,13 @@ fn decode_job_summary(row: &SqliteRow) -> Result<JobSummary, StoreError> {
     })
 }
 
-fn resolve_instance_host_port(
+fn resolve_instance_spec_hints(
     spec_raw: Option<&str>,
     ports_raw: &str,
-) -> Result<Option<u16>, StoreError> {
+) -> Result<(Option<u16>, Option<String>), StoreError> {
     if let Some(raw) = spec_raw.map(str::trim).filter(|s| !s.is_empty()) {
         let spec: InstanceSpec = serde_json::from_str(raw)?;
-        return Ok(Some(spec.host_port));
+        return Ok((Some(spec.host_port), spec.data_dir));
     }
 
     if !ports_raw.trim().is_empty() {
@@ -1338,11 +1434,11 @@ fn resolve_instance_host_port(
             .find(|p| p.container_port == HERMES_GATEWAY_PORT)
             .and_then(|p| p.host_port)
         {
-            return Ok(Some(port));
+            return Ok((Some(port), None));
         }
     }
 
-    Ok(None)
+    Ok((None, None))
 }
 
 fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, StoreError> {

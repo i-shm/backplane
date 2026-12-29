@@ -11,7 +11,7 @@
 - **Typography**: SF Pro (`SF Pro Text` / `SF Pro Display`) for Latin/digits with `Noto Sans CJK SC` / `PingFang SC` fallback (Inter font import removed)
 - **Registry inventory source**: `docs/ui/installed-components.json`
 - **Total vendored components**: **62** (all remain installed under `web/src/lib/components/ui/**`)
-- **Product usage**: **25** `active-product`, **36** `installed-unused` (reserved for future phases), **1** `prohibited-by-policy` (`native-select`)
+- **Product usage**: **26** `active-product`, **35** `installed-unused` (reserved for future phases), **1** `prohibited-by-policy` (`native-select`)
 - **Admin catalog status**: Removed from the product UI (`/system/components` navigation, breadcrumbs, and route dependencies have been removed; vendored components remain installed for future phases)
 
 ## Boundary rules
@@ -27,7 +27,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 1 | `accordion` | `web/src/lib/components/ui/accordion` | — | Reserved for Phase 2+ settings/docs | `installed-unused` |
 | 2 | `alert` | `web/src/lib/components/ui/alert` | `app/alert.svelte` | `/`, `/instances/[id]` (API errors, stale node warning, read-only notice, platform limitations) | `active-product` |
-| 3 | `alert-dialog` | `web/src/lib/components/ui/alert-dialog` | `patterns/delete-instance-dialog.svelte` | `/`, `/instances/[id]` (managed instance delete confirmation) | `active-product` |
+| 3 | `alert-dialog` | `web/src/lib/components/ui/alert-dialog` | — | Superseded by unified `patterns/remove-instance-dialog.svelte` (`dialog`); reserved | `installed-unused` |
 | 4 | `aspect-ratio` | `web/src/lib/components/ui/aspect-ratio` | — | Reserved | `installed-unused` |
 | 5 | `attachment` | `web/src/lib/components/ui/attachment` | — | Reserved for Phase 2+ bundles/artifacts | `installed-unused` |
 | 6 | `avatar` | `web/src/lib/components/ui/avatar` | — | Reserved for Phase 3 user/org identity | `installed-unused` |
@@ -40,16 +40,16 @@
 | 13 | `card` | `web/src/lib/components/ui/card` | `app/panel.svelte` | `/`, `/instances/[id]` | `active-product` |
 | 14 | `carousel` | `web/src/lib/components/ui/carousel` | — | Reserved | `installed-unused` |
 | 15 | `chart` | `web/src/lib/components/ui/chart` | — | Reserved for Phase 2+ fleet telemetry | `installed-unused` |
-| 16 | `checkbox` | `web/src/lib/components/ui/checkbox` | — | Reserved for Phase 2+ batch filters/forms | `installed-unused` |
+| 16 | `checkbox` | `web/src/lib/components/ui/checkbox` | `patterns/remove-instance-dialog.svelte` | `/`, `/instances/[id]` (optional `delete_data` toggle in Archive & remove mode) | `active-product` |
 | 17 | `code-block` | `web/src/lib/components/ui/code-block` | — | Reserved for Phase 2+ config/Quadlet inspection | `installed-unused` |
 | 18 | `collapsible` | `web/src/lib/components/ui/collapsible` | — | Reserved | `installed-unused` |
 | 19 | `command` | `web/src/lib/components/ui/command` | — | Reserved for Phase 2+ command palette & searchable comboboxes | `installed-unused` |
 | 20 | `context-menu` | `web/src/lib/components/ui/context-menu` | — | Reserved | `installed-unused` |
-| 21 | `dialog` | `web/src/lib/components/ui/dialog` | `patterns/create-instance-dialog.svelte` | `/` (create managed instance modal) | `active-product` |
+| 21 | `dialog` | `web/src/lib/components/ui/dialog` | `patterns/create-instance-dialog.svelte`, `patterns/remove-instance-dialog.svelte` | `/`, `/instances/[id]` (create managed instance modal; unified remove/archive/export modal) | `active-product` |
 | 22 | `drawer` | `web/src/lib/components/ui/drawer` | — | Reserved for mobile overlays | `installed-unused` |
 | 23 | `dropdown-menu` | `web/src/lib/components/ui/dropdown-menu` | `patterns/instances-table.svelte` | `/` (managed instance row quick actions) | `active-product` |
 | 24 | `empty` | `web/src/lib/components/ui/empty` | `app/empty-state.svelte` | `/`, `/instances/[id]` (empty nodes/instances, not-found/deleted instance, no ports) | `active-product` |
-| 25 | `field` | `web/src/lib/components/ui/field` | `patterns/create-instance-dialog.svelte` | `/` (Superforms + Formsnap create-instance fields & errors) | `active-product` |
+| 25 | `field` | `web/src/lib/components/ui/field` | `patterns/create-instance-dialog.svelte`, `patterns/remove-instance-dialog.svelte` | `/`, `/instances/[id]` (Superforms + Formsnap create-instance & remove/export fields, fieldset/legend, and errors) | `active-product` |
 | 26 | `hover-card` | `web/src/lib/components/ui/hover-card` | — | Reserved | `installed-unused` |
 | 27 | `input` | `web/src/lib/components/ui/input` | `app/input.svelte` | `/` (node & instance search filters, create-instance form) | `active-product` |
 | 28 | `input-group` | `web/src/lib/components/ui/input-group` | — | Reserved | `installed-unused` |
@@ -67,13 +67,13 @@
 | 40 | `popover` | `web/src/lib/components/ui/popover` | — | Reserved for Phase 2+ searchable comboboxes | `installed-unused` |
 | 41 | `progress` | `web/src/lib/components/ui/progress` | `patterns/job-status-panel.svelte` | `/`, `/instances/[id]` (active lifecycle job progress indicator) | `active-product` |
 | 42 | `questionnaire` | `web/src/lib/components/ui/questionnaire` | — | Reserved for Phase 3 onboarding wizards | `installed-unused` |
-| 43 | `radio-group` | `web/src/lib/components/ui/radio-group` | — | Reserved for Phase 2+ policy/mode selectors | `installed-unused` |
+| 43 | `radio-group` | `web/src/lib/components/ui/radio-group` | `patterns/remove-instance-dialog.svelte` | `/`, `/instances/[id]` (removal/archive/export mode selector) | `active-product` |
 | 44 | `range-calendar` | `web/src/lib/components/ui/range-calendar` | — | Reserved for Phase 3 audit/usage date ranges | `installed-unused` |
 | 45 | `resizable` | `web/src/lib/components/ui/resizable` | — | Reserved for Phase 2+ split log/detail panes | `installed-unused` |
 | 46 | `scroll-area` | `web/src/lib/components/ui/scroll-area` | — | Reserved for Phase 2+ log viewports | `installed-unused` |
 | 47 | `select` | `web/src/lib/components/ui/select` | `app/select-filter.svelte`, `app/locale-switcher.svelte`, `patterns/create-instance-dialog.svelte` | Global shell (language switcher), `/` (node status filter, instance state & ownership filters, create-instance target node selector) | `active-product` |
 | 48 | `separator` | `web/src/lib/components/ui/separator` | `app/separator.svelte`, `patterns/app-shell.svelte` | Global shell header | `active-product` |
-| 49 | `sheet` | `web/src/lib/components/ui/sheet` | Indirect via `Sidebar` on mobile | Mobile sidebar drawer (`patterns/app-shell.svelte`) | `active-product` |
+| 49 | `sheet` | `web/src/lib/components/ui/sheet` | `patterns/app-shell.svelte` (and indirect via `Sidebar`) | Mobile navigation drawer (`< md`) across all routes | `active-product` |
 | 50 | `sidebar` | `web/src/lib/components/ui/sidebar` | `patterns/app-shell.svelte` | Global navigation rail across all routes | `active-product` |
 | 51 | `skeleton` | `web/src/lib/components/ui/skeleton` | `app/skeleton.svelte` | `/`, `/instances/[id]` loading states | `active-product` |
 | 52 | `slider` | `web/src/lib/components/ui/slider` | — | Reserved for Phase 2+ CPU/memory limit controls | `installed-unused` |

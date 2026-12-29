@@ -155,18 +155,24 @@
 
 <Dialog.Root bind:open>
 	<Dialog.Content
-		class="max-h-[90vh] overflow-y-auto rounded-none border border-border p-4 ring-0 shadow-none sm:max-w-lg"
+		class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border p-0 ring-0 shadow-none sm:max-w-lg"
 	>
-		<Dialog.Header class="border-b border-border pb-2.5">
+		<Dialog.Header class="shrink-0 border-b border-border px-4 py-3 pr-10">
 			<Dialog.Title class="text-sm font-semibold tracking-tight">
 				{t('createDialog.title')}
 			</Dialog.Title>
-			<Dialog.Description class="text-[11px] text-muted-foreground">
+			<Dialog.Description class="break-words text-[11px] text-muted-foreground">
 				{t('createDialog.description')}
 			</Dialog.Description>
 		</Dialog.Header>
 
-		<form method="POST" use:enhance novalidate class="flex flex-col gap-3">
+		<form
+			method="POST"
+			use:enhance
+			novalidate
+			class="flex min-h-0 flex-1 flex-col overflow-hidden"
+		>
+			<div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3">
 			{#if nodes.length === 0}
 				<Alert
 					variant="destructive"
@@ -194,6 +200,7 @@
 										placeholder={t('createDialog.field.name.placeholder')}
 										autocomplete="off"
 										spellcheck={false}
+										class="min-h-10 sm:min-h-0"
 										disabled={isSubmitting}
 									/>
 								{/snippet}
@@ -238,11 +245,11 @@
 											aria-invalid={props['aria-invalid']}
 											aria-describedby={props['aria-describedby']}
 											disabled={nodes.length === 0 || isSubmitting}
-											class="h-7 w-full rounded-none bg-background text-xs shadow-none"
+											class="h-9 w-full rounded-none bg-background text-xs shadow-none sm:h-7"
 										>
 											<span class="truncate">{selectedNodeLabel}</span>
 										</Select.Trigger>
-										<Select.Content class="rounded-none shadow-none">
+										<Select.Content class="max-w-[calc(100vw-1rem)] rounded-none shadow-none">
 											{#each nodes as node (node.id)}
 												{@const nodeStatusText = formatNodeStatus(node.status)}
 												<Select.Item
@@ -251,7 +258,7 @@
 														name: node.name,
 														status: nodeStatusText
 													})}
-													class="rounded-none text-xs"
+													class="min-h-10 rounded-none text-xs sm:min-h-0"
 												>
 													<span class="flex w-full items-center justify-between gap-2">
 														<span class="truncate">{node.name}</span>
@@ -304,7 +311,7 @@
 										placeholder={t('createDialog.field.image.placeholder')}
 										autocomplete="off"
 										spellcheck={false}
-										class="font-mono"
+										class="min-h-10 font-mono sm:min-h-0"
 										disabled={isSubmitting}
 									/>
 								{/snippet}
@@ -336,7 +343,7 @@
 										bind:value={$formData.host_port}
 										inputmode="numeric"
 										placeholder={t('createDialog.field.hostPort.placeholder')}
-										class="font-mono tabular-nums"
+										class="min-h-10 font-mono tabular-nums sm:min-h-0"
 										disabled={isSubmitting}
 									/>
 								{/snippet}
@@ -563,16 +570,18 @@
 						<AlertCircleIcon />
 					{/snippet}
 					{#if apiError.details}
-						<p class="mt-1 font-mono text-[11px]">{apiError.details}</p>
+						<p class="mt-1 break-all font-mono text-[11px]">{apiError.details}</p>
 					{/if}
 				</Alert>
 			{/if}
+			</div>
 
-			<Dialog.Footer class="border-t border-border pt-3">
+			<Dialog.Footer class="shrink-0 border-t border-border bg-popover px-4 py-3">
 				<Button
 					type="button"
 					variant="outline"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					disabled={isSubmitting}
 					onclick={() => (open = false)}
 				>
@@ -582,6 +591,7 @@
 					type="submit"
 					variant="default"
 					size="sm"
+					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
 					disabled={isSubmitting || nodes.length === 0}
 				>
 					{#if isSubmitting}

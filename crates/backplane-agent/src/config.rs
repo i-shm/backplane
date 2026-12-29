@@ -1,7 +1,7 @@
 //! CLI arguments and environment configuration for `backplane-agent`.
 
 use std::fmt;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use clap::Parser;
 use uuid::Uuid;
@@ -52,6 +52,11 @@ pub struct AgentConfig {
     #[arg(long, env = "BACKPLANE_DATA_ROOT", default_value = DEFAULT_DATA_ROOT)]
     pub data_root: PathBuf,
 
+    /// Optional root directory where instance archive and export ZIP artifacts are written.
+    /// Defaults to `<data_root>/../archives` when omitted.
+    #[arg(long, env = "BACKPLANE_ARCHIVE_ROOT")]
+    pub archive_root: Option<PathBuf>,
+
     /// Interval in seconds between consecutive heartbeats.
     #[arg(long, env = "BACKPLANE_INTERVAL_SECS", default_value_t = DEFAULT_INTERVAL_SECS)]
     pub interval_secs: u64,
@@ -78,6 +83,7 @@ impl fmt::Debug for AgentConfig {
             .field("node_name", &self.node_name)
             .field("podman_socket", &self.podman_socket)
             .field("data_root", &self.data_root)
+            .field("archive_root", &self.archive_root)
             .field("interval_secs", &self.interval_secs)
             .field("ready_timeout_secs", &self.ready_timeout_secs)
             .field("once", &self.once)
@@ -86,6 +92,19 @@ impl fmt::Debug for AgentConfig {
 }
 
 impl AgentConfig {
+    /// Resolves the effective archive root directory.
+    ///
+    /// Returns [`Self::archive_root`] when explicitly configured; otherwise derives
+    /// `<data_root>/../archives` (for example `/home/somhairle/backplane/data/archives`
+    /// when `data_root` is `/home/somhairle/backplane/data/instances`).
+    #[must_use]
+    pub fn resolved_archive_root(&self) -> PathBuf {
+        match &self.archive_root {
+            Some(root) => root.clone(),
+            None => derive_archive_root(&self.data_root),
+        }
+    }
+
     /// Validates required fields and value ranges before starting the agent loop.
     ///
     /// # Errors
@@ -117,18 +136,10 @@ impl AgentConfig {
             });
         }
 
-        if !self.data_root.is_absolute()
-            || self
-                .data_root
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(AgentError::InvalidConfig {
-                message: format!(
-                    "data_root '{}' must be an absolute path without '..' components",
-                    self.data_root.display()
-                ),
-            });
+        validate_absolute_clean_path("data_root", &self.data_root)?;
+
+        if let Some(archive_root) = &self.archive_root {
+            validate_absolute_clean_path("archive_root", archive_root)?;
         }
 
         if self.interval_secs == 0 {
@@ -147,6 +158,27 @@ impl AgentConfig {
     }
 }
 
+/// Derives the default archive root `<data_root>/../archives` from a configured `data_root`.
+#[must_use]
+pub fn derive_archive_root(data_root: &Path) -> PathBuf {
+    match data_root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("archives"),
+        _ => data_root.join("archives"),
+    }
+}
+
+fn validate_absolute_clean_path(field: &str, path: &Path) -> Result<(), AgentError> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(AgentError::InvalidConfig {
+            message: format!(
+                "{field} '{}' must be an absolute path without '..' components",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +191,7 @@ mod tests {
             node_name: "node-01".to_owned(),
             podman_socket: None,
             data_root: PathBuf::from(DEFAULT_DATA_ROOT),
+            archive_root: None,
             interval_secs: 10,
             ready_timeout_secs: DEFAULT_READY_TIMEOUT_SECS,
             once: true,
@@ -204,6 +237,37 @@ mod tests {
         let mut zero_ready_timeout = valid_config();
         zero_ready_timeout.ready_timeout_secs = 0;
         assert!(zero_ready_timeout.validate().is_err());
+
+        let mut rel_archive = valid_config();
+        rel_archive.archive_root = Some(PathBuf::from("relative/archives"));
+        assert!(rel_archive.validate().is_err());
+
+        let mut parent_archive = valid_config();
+        parent_archive.archive_root = Some(PathBuf::from("/var/lib/backplane/../escape"));
+        assert!(parent_archive.validate().is_err());
+    }
+
+    #[test]
+    fn resolves_default_and_explicit_archive_root() {
+        let cfg = valid_config();
+        assert_eq!(
+            cfg.resolved_archive_root(),
+            PathBuf::from("/home/somhairle/backplane/data/archives")
+        );
+
+        let mut custom_data = valid_config();
+        custom_data.data_root = PathBuf::from("/srv/backplane/data/instances");
+        assert_eq!(
+            custom_data.resolved_archive_root(),
+            PathBuf::from("/srv/backplane/data/archives")
+        );
+
+        let mut explicit_archive = custom_data;
+        explicit_archive.archive_root = Some(PathBuf::from("/mnt/archives"));
+        assert_eq!(
+            explicit_archive.resolved_archive_root(),
+            PathBuf::from("/mnt/archives")
+        );
     }
 
     #[test]

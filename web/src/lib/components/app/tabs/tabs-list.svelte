@@ -16,7 +16,7 @@
 	bind:ref
 	{variant}
 	class={cn(
-		'w-full justify-start gap-4 rounded-none border-b border-border bg-transparent p-0',
+		'w-full max-w-full flex-nowrap justify-start gap-4 overflow-x-auto rounded-none border-b border-border bg-transparent p-0',
 		className
 	)}
 	{...restProps}

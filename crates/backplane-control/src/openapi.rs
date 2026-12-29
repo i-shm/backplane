@@ -66,7 +66,9 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
         .routes(routes!(crate::routes::fleet::get_fleet))
         .routes(routes!(crate::routes::instances::post_instance))
         .routes(routes!(crate::routes::instances::post_instance_action))
+        .routes(routes!(crate::routes::instances::post_instance_remove))
         .routes(routes!(crate::routes::jobs::get_job))
+        .routes(routes!(crate::routes::jobs::get_job_artifact))
         .routes(routes!(crate::routes::openapi::get_openapi))
         .split_for_parts();
 
@@ -102,7 +104,9 @@ mod tests {
         assert!(paths.contains_key("/api/v1/fleet"));
         assert!(paths.contains_key("/api/v1/instances"));
         assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
+        assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
         assert!(paths.contains_key("/api/v1/jobs/{id}"));
+        assert!(paths.contains_key("/api/v1/jobs/{id}/artifact"));
         assert!(paths.contains_key("/api/v1/agents/heartbeat"));
         assert!(paths.contains_key("/api/v1/agents/jobs/{job_id}/result"));
         assert!(paths.contains_key("/api/v1/openapi.json"));
@@ -115,6 +119,9 @@ mod tests {
             "CreateInstanceResponse",
             "InstanceActionRequest",
             "InstanceActionResponse",
+            "RemoveMode",
+            "RemoveInstanceRequest",
+            "RemoveInstanceResponse",
             "JobSummary",
             "HeartbeatAck",
             "AgentJob",

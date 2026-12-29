@@ -8,11 +8,12 @@ use backplane_control::config::AuthConfig;
 use backplane_control::db::Store;
 use backplane_control::{AppState, build_router};
 use backplane_domain::{
-    AgentHeartbeat, ApiErrorBody, CreateInstanceRequest, CreateInstanceResponse, FleetSnapshot,
-    HealthStatus, HeartbeatAck, InstanceAction, InstanceActionJobPayload, InstanceActionRequest,
-    InstanceActionResponse, InstanceId, InstanceState, JobKind, JobResultRequest, JobResultStatus,
-    JobStatus, JobSummary, NodeFacts, NodeStatus, OkResponse, OsFamily, PlatformCapabilities,
-    ReportedInstance, RuntimeKind, SupportTier,
+    AgentHeartbeat, ApiErrorBody, ArchiveArtifactResult, CreateInstanceRequest,
+    CreateInstanceResponse, FleetSnapshot, HealthStatus, HeartbeatAck, InstanceAction,
+    InstanceActionJobPayload, InstanceActionRequest, InstanceActionResponse, InstanceId,
+    InstanceState, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary, NodeFacts,
+    NodeStatus, OkResponse, OsFamily, PlatformCapabilities, RemoveInstanceRequest,
+    RemoveInstanceResponse, RemoveMode, ReportedInstance, RuntimeKind, SupportTier,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -37,9 +38,10 @@ fn basic_header(user: &str, pass: &str) -> String {
 async fn test_app() -> (TempDir, AppState, axum::Router) {
     let dir = tempfile::tempdir().expect("create temp dir");
     let db_path = dir.path().join("api-test.db");
+    let archive_root = dir.path().join("archives");
     let url = format!("sqlite://{}", db_path.display());
     let store = Store::connect(&url).await.expect("connect sqlite");
-    let state = AppState::new(store, test_auth());
+    let state = AppState::new(store, test_auth()).with_archive_root(archive_root);
     let router = build_router(state.clone());
     (dir, state, router)
 }
@@ -143,7 +145,12 @@ async fn healthz_is_public() {
 async fn fleet_and_openapi_require_basic_auth() {
     let (_dir, _state, app) = test_app().await;
 
-    for path in ["/api/v1/fleet", "/api/v1/openapi.json", "/api/v1/jobs/j1"] {
+    for path in [
+        "/api/v1/fleet",
+        "/api/v1/openapi.json",
+        "/api/v1/jobs/j1",
+        "/api/v1/jobs/j1/artifact",
+    ] {
         let resp = app
             .clone()
             .oneshot(
@@ -195,7 +202,9 @@ async fn fleet_and_openapi_require_basic_auth() {
     assert!(paths.contains_key("/api/v1/fleet"));
     assert!(paths.contains_key("/api/v1/instances"));
     assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
+    assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
     assert!(paths.contains_key("/api/v1/jobs/{id}"));
+    assert!(paths.contains_key("/api/v1/jobs/{id}/artifact"));
     assert!(paths.contains_key("/api/v1/agents/heartbeat"));
     assert!(paths.contains_key("/api/v1/agents/jobs/{job_id}/result"));
     assert!(paths.contains_key("/api/v1/openapi.json"));
@@ -782,4 +791,418 @@ async fn unknown_api_route_returns_json_404_not_html() {
     let err: ApiErrorBody =
         serde_json::from_slice(&body_bytes(resp).await).expect("parse ApiErrorBody");
     assert_eq!(err.error.code, "not_found");
+}
+
+#[tokio::test]
+async fn remove_export_archive_and_artifact_download_flow() {
+    let (_dir, state, app) = test_app().await;
+    let node_id = Uuid::new_v4();
+    let admin_auth = basic_header("admin-user", "admin-pass-123");
+    let mut hb = sample_heartbeat(node_id, "node-export-api");
+
+    // Seed node with unmanaged hermes-one.
+    let init_hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("seed heartbeat");
+    assert_eq!(init_hb.status(), StatusCode::ACCEPTED);
+
+    // Reject unmanaged instance on /remove with 409 Conflict.
+    let unmanaged_id = InstanceId::deterministic(node_id, "hermes-one");
+    let unm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/instances/{unmanaged_id}/remove"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&RemoveInstanceRequest {
+                        mode: RemoveMode::Export,
+                        delete_data: false,
+                    })
+                    .expect("encode remove"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("unmanaged remove");
+    assert_eq!(unm_resp.status(), StatusCode::CONFLICT);
+    let unm_err: ApiErrorBody =
+        serde_json::from_slice(&body_bytes(unm_resp).await).expect("parse err");
+    assert_eq!(unm_err.error.code, "instance_unmanaged");
+
+    // Create and complete managed instance.
+    let created_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/instances")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&CreateInstanceRequest {
+                        name: "hermes-zip".to_owned(),
+                        node_id,
+                        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+                        host_port: 19240,
+                        data_dir: None,
+                        memory_bytes: None,
+                        cpus: None,
+                        shm_bytes: None,
+                        env: BTreeMap::new(),
+                    })
+                    .expect("encode create"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("create instance");
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created: CreateInstanceResponse =
+        serde_json::from_slice(&body_bytes(created_resp).await).expect("parse create");
+
+    let claim_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim create");
+    assert_eq!(claim_create.status(), StatusCode::ACCEPTED);
+    let done_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/agents/jobs/{}/result", created.job.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::json!({"container_id": "cid-zip"})),
+                        error: None,
+                    })
+                    .expect("encode result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete create");
+    let done_create_ok = done_create.status();
+    assert_eq!(done_create_ok, StatusCode::OK);
+
+    // Next heartbeat reports the newly managed instance (as the real agent would).
+    hb.instances.push(ReportedInstance {
+        name: "hermes-zip".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        state: InstanceState::Running,
+        status_text: Some("Up 1m (healthy)".to_owned()),
+        health: HealthStatus::Healthy,
+        ports: Vec::new(),
+        url: Some("https://zip.example.com".to_owned()),
+    });
+
+    // Wrong job kind on /artifact returns 400 Bad Request.
+    let wrong_kind = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{}/artifact", created.job.id))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("wrong kind artifact");
+    assert_eq!(wrong_kind.status(), StatusCode::BAD_REQUEST);
+    let wrong_kind_err: ApiErrorBody =
+        serde_json::from_slice(&body_bytes(wrong_kind).await).expect("parse err");
+    assert_eq!(wrong_kind_err.error.code, "invalid_job_kind");
+
+    // Enqueue export job via POST /api/v1/instances/{id}/remove.
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/instances/{}/remove", created.instance.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .header("Idempotency-Key", "export-key-1")
+                .body(Body::from(
+                    serde_json::to_vec(&RemoveInstanceRequest {
+                        mode: RemoveMode::Export,
+                        delete_data: false,
+                    })
+                    .expect("encode export"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("enqueue export");
+    assert_eq!(export_resp.status(), StatusCode::ACCEPTED);
+    let export_body: RemoveInstanceResponse =
+        serde_json::from_slice(&body_bytes(export_resp).await).expect("parse export resp");
+    assert_eq!(export_body.job.kind, JobKind::ExportInstance);
+
+    // Artifact before job succeeds returns 409 Conflict.
+    let not_ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{}/artifact", export_body.job.id))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("pending artifact");
+    assert_eq!(not_ready.status(), StatusCode::CONFLICT);
+    let not_ready_err: ApiErrorBody =
+        serde_json::from_slice(&body_bytes(not_ready).await).expect("parse err");
+    assert_eq!(not_ready_err.error.code, "job_not_succeeded");
+
+    // Claim export job and write a ZIP artifact under archive_root.
+    let claim_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim export");
+    let export_ack: HeartbeatAck =
+        serde_json::from_slice(&body_bytes(claim_export).await).expect("parse export ack");
+    assert_eq!(export_ack.jobs.len(), 1);
+    assert_eq!(export_ack.jobs[0].kind, JobKind::ExportInstance);
+
+    std::fs::create_dir_all(&state.archive_root).expect("create archive root");
+    let zip_name = "hermes-zip-20261229T120000Z-abcd1234.zip";
+    let zip_path = state.archive_root.join(zip_name);
+    let zip_bytes =
+        b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    std::fs::write(&zip_path, zip_bytes).expect("write dummy zip");
+    let canonical_zip = std::fs::canonicalize(&zip_path).expect("canonical zip");
+
+    let artifact_meta = ArchiveArtifactResult {
+        archive_path: canonical_zip.display().to_string(),
+        file_name: zip_name.to_owned(),
+        size_bytes: u64::try_from(zip_bytes.len()).expect("len fits u64"),
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+        mode: RemoveMode::Export,
+    };
+
+    let done_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/agents/jobs/{}/result", export_body.job.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::to_value(&artifact_meta).expect("encode meta")),
+                        error: None,
+                    })
+                    .expect("encode result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete export");
+    assert_eq!(done_export.status(), StatusCode::OK);
+
+    // Download artifact succeeds with application/zip + Content-Disposition + exact bytes.
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{}/artifact", export_body.job.id))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("download artifact");
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/zip")
+    );
+    assert_eq!(
+        download
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"hermes-zip-20261229T120000Z-abcd1234.zip\"")
+    );
+    assert_eq!(body_bytes(download).await, zip_bytes);
+
+    // Export leaves managed instance running in fleet.
+    let fleet_after_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("fleet after export");
+    let snap_export: FleetSnapshot =
+        serde_json::from_slice(&body_bytes(fleet_after_export).await).expect("parse fleet");
+    let inst = snap_export
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-zip")
+        .expect("exported instance remains in fleet");
+    assert_eq!(inst.state, InstanceState::Running);
+
+    // Archive job with path escape in result is rejected with 400 on /artifact and hides instance.
+    let archive_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/instances/{}/remove", created.instance.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .header("Idempotency-Key", "archive-key-1")
+                .body(Body::from(
+                    serde_json::to_vec(&RemoveInstanceRequest {
+                        mode: RemoveMode::Archive,
+                        delete_data: true,
+                    })
+                    .expect("encode archive"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("enqueue archive");
+    assert_eq!(archive_resp.status(), StatusCode::ACCEPTED);
+    let archive_body: RemoveInstanceResponse =
+        serde_json::from_slice(&body_bytes(archive_resp).await).expect("parse archive resp");
+    assert_eq!(archive_body.job.kind, JobKind::ArchiveInstance);
+
+    let claim_archive = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim archive");
+    let archive_ack: HeartbeatAck =
+        serde_json::from_slice(&body_bytes(claim_archive).await).expect("parse archive ack");
+    let archive_payload: InstanceActionJobPayload =
+        serde_json::from_str(&archive_ack.jobs[0].payload_json).expect("decode archive payload");
+    assert!(archive_payload.delete_data);
+
+    let outside_path = _dir.path().join("outside.zip");
+    std::fs::write(&outside_path, b"not-allowed").expect("write outside");
+    let done_archive = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/agents/jobs/{}/result",
+                    archive_body.job.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::json!({
+                            "archive_path": outside_path.display().to_string(),
+                            "file_name": "outside.zip",
+                            "size_bytes": 11,
+                            "sha256": "00",
+                            "mode": "archive"
+                        })),
+                        error: None,
+                    })
+                    .expect("encode archive result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete archive");
+    assert_eq!(done_archive.status(), StatusCode::OK);
+
+    let escaped = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{}/artifact", archive_body.job.id))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("escaped artifact");
+    assert_eq!(escaped.status(), StatusCode::BAD_REQUEST);
+    let escaped_err: ApiErrorBody =
+        serde_json::from_slice(&body_bytes(escaped).await).expect("parse err");
+    assert_eq!(escaped_err.error.code, "invalid_artifact_path");
+
+    // Archived instance is hidden from fleet snapshot.
+    let fleet_after_archive = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("fleet after archive");
+    let snap_archive: FleetSnapshot =
+        serde_json::from_slice(&body_bytes(fleet_after_archive).await).expect("parse fleet");
+    assert!(
+        snap_archive
+            .instances
+            .iter()
+            .all(|i| i.name != "hermes-zip"),
+        "archived instance must be hidden from fleet"
+    );
 }

@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceResponses } from './types.gen';
+import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -90,11 +90,56 @@ export const postInstanceAction = <ThrowOnError extends boolean = false>(options
 });
 
 /**
+ * Enqueues a removal, archive, or data export job (`delete`, `archive`, or `export`) for a
+ * Backplane-managed instance.
+ *
+ * - `delete`: removes the managed container (and deletes its host data directory when
+ * `delete_data` is `true`).
+ * - `archive`: packages all regular files in the instance data directory into a ZIP artifact,
+ * removes the managed container, marks the instance deleted on success, and deletes the host
+ * data directory when `delete_data` is `true`.
+ * - `export`: packages all regular files in the instance data directory into a ZIP artifact while
+ * leaving the container running and instance state unchanged.
+ *
+ * Security warning: `archive` and `export` ZIP artifacts contain all regular files in the
+ * instance data directory, including any secrets or credentials stored there.
+ *
+ * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
+ */
+export const postInstanceRemove = <ThrowOnError extends boolean = false>(options: Options<PostInstanceRemoveData, ThrowOnError>): RequestResult<PostInstanceRemoveResponses, PostInstanceRemoveErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceRemoveResponses, PostInstanceRemoveErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/instances/{id}/remove',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
  * Returns the current status, attempts, error, and result payload of a lifecycle job.
  */
 export const getJob = <ThrowOnError extends boolean = false>(options: Options<GetJobData, ThrowOnError>): RequestResult<GetJobResponses, GetJobErrors, ThrowOnError> => (options.client ?? client).get<GetJobResponses, GetJobErrors, ThrowOnError>({
     security: [{ scheme: 'basic', type: 'http' }],
     url: '/api/v1/jobs/{id}',
+    ...options
+});
+
+/**
+ * Downloads the ZIP archive artifact produced by a succeeded `export_instance` or
+ * `archive_instance` job.
+ *
+ * Single-node pilot model: `backplane-control` reads the finalized ZIP directly from the shared
+ * `BACKPLANE_ARCHIVE_ROOT` directory after verifying that its canonical path resides strictly
+ * beneath the configured archive root. Multi-node artifact upload from remote agents is tracked
+ * as future work.
+ *
+ * Security warning: exported ZIP artifacts include all regular files from the instance data
+ * directory, which may contain secrets or credentials.
+ */
+export const getJobArtifact = <ThrowOnError extends boolean = false>(options: Options<GetJobArtifactData, ThrowOnError>): RequestResult<GetJobArtifactResponses, GetJobArtifactErrors, ThrowOnError> => (options.client ?? client).get<GetJobArtifactResponses, GetJobArtifactErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/jobs/{id}/artifact',
     ...options
 });
 

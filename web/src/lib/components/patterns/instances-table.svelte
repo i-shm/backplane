@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { createColumnHelper, renderSnippet } from '@tanstack/svelte-table';
+	import ArrowRightIcon from '@lucide/svelte/icons/arrow-right';
 	import BoxIcon from '@lucide/svelte/icons/box';
 	import EllipsisIcon from '@lucide/svelte/icons/ellipsis';
 	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
@@ -34,7 +35,7 @@
 	} from '$lib/components/app/select-filter.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
-	import DeleteInstanceDialog from '$lib/components/patterns/delete-instance-dialog.svelte';
+	import RemoveInstanceDialog from '$lib/components/patterns/remove-instance-dialog.svelte';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.js';
 	import {
 		formatHealthStatus,
@@ -65,8 +66,8 @@
 	let stateFilter = $state<string>('all');
 	let ownershipFilter = $state<string>('all');
 	let pendingInstanceId = $state<string | null>(null);
-	let deleteTarget = $state<InstanceSummary | null>(null);
-	let deleteDialogOpen = $state(false);
+	let removeTarget = $state<InstanceSummary | null>(null);
+	let removeDialogOpen = $state(false);
 
 	const actionMutation = createMutation(() => ({
 		...postInstanceActionMutation()
@@ -115,9 +116,9 @@
 		}
 	}
 
-	function requestDelete(instance: InstanceSummary) {
-		deleteTarget = instance;
-		deleteDialogOpen = true;
+	function requestRemove(instance: InstanceSummary) {
+		removeTarget = instance;
+		removeDialogOpen = true;
 	}
 
 	const stateOptions = $derived<ReadonlyArray<SelectOption>>([
@@ -221,7 +222,9 @@
 			cell: (info) => renderSnippet(instanceImageCell, { image: info.getValue() })
 		}),
 		columnHelper.accessor(
-			(row) => row.url ?? (row.ports && row.ports.length > 0 ? row.ports.map(formatPortMapping).join(', ') : ''),
+			(row) =>
+				row.url ??
+				(row.ports && row.ports.length > 0 ? row.ports.map(formatPortMapping).join(', ') : ''),
 			{
 				id: 'endpoint',
 				header: t('instances.col.endpoint'),
@@ -357,10 +360,10 @@
 			</DropdownMenu.Trigger>
 			<DropdownMenu.Content
 				align="end"
-				class="w-36 rounded-none border border-border ring-0 shadow-none"
+				class="w-40 rounded-none border border-border ring-0 shadow-none"
 			>
 				<DropdownMenu.Item
-					class="rounded-none text-xs"
+					class="min-h-9 rounded-none text-xs md:min-h-0"
 					disabled={isRowBusy || instance.state === 'running'}
 					onSelect={() => void triggerRowAction(instance, 'start')}
 				>
@@ -368,7 +371,7 @@
 					<span>{t('actions.start')}</span>
 				</DropdownMenu.Item>
 				<DropdownMenu.Item
-					class="rounded-none text-xs"
+					class="min-h-9 rounded-none text-xs md:min-h-0"
 					disabled={isRowBusy || instance.state === 'stopped'}
 					onSelect={() => void triggerRowAction(instance, 'stop')}
 				>
@@ -376,7 +379,7 @@
 					<span>{t('actions.stop')}</span>
 				</DropdownMenu.Item>
 				<DropdownMenu.Item
-					class="rounded-none text-xs"
+					class="min-h-9 rounded-none text-xs md:min-h-0"
 					disabled={isRowBusy}
 					onSelect={() => void triggerRowAction(instance, 'restart')}
 				>
@@ -386,12 +389,12 @@
 				<DropdownMenu.Separator />
 				<DropdownMenu.Item
 					variant="destructive"
-					class="rounded-none text-xs"
+					class="min-h-9 rounded-none text-xs md:min-h-0"
 					disabled={isRowBusy}
-					onSelect={() => requestDelete(instance)}
+					onSelect={() => requestRemove(instance)}
 				>
 					<TrashIcon class="size-3" />
-					<span>{t('actions.delete')}</span>
+					<span>{t('actions.remove')}</span>
 				</DropdownMenu.Item>
 			</DropdownMenu.Content>
 		</DropdownMenu.Root>
@@ -415,13 +418,15 @@
 >
 	{#snippet actions()}
 		{#if instances.length > 0}
-			<div class="flex flex-wrap items-center gap-2">
+			<div
+				class="grid w-full grid-cols-1 gap-2 sm:grid-cols-2 md:flex md:w-auto md:flex-wrap md:items-center"
+			>
 				<Input
 					bind:value={search}
 					type="search"
 					placeholder={t('instances.filter.searchPlaceholder')}
 					aria-label={t('instances.filter.searchAria')}
-					class="w-44"
+					class="min-h-9 w-full sm:col-span-2 md:col-span-1 md:min-h-0 md:w-44"
 				/>
 				<SelectFilter
 					bind:value={ownershipFilter}
@@ -434,7 +439,14 @@
 					ariaLabel={t('instances.filter.stateAria')}
 				/>
 				{#if hasActiveFilters}
-					<Button variant="ghost" size="sm" onclick={clearFilters}>{t('common.clear')}</Button>
+					<Button
+						variant="ghost"
+						size="sm"
+						class="min-h-9 w-full sm:col-span-2 md:min-h-0 md:w-auto"
+						onclick={clearFilters}
+					>
+						{t('common.clear')}
+					</Button>
 				{/if}
 			</div>
 		{/if}
@@ -452,22 +464,182 @@
 			</EmptyState>
 		</div>
 	{:else}
-		<DataTable data={filteredInstances} {columns} initialSorting={[{ id: 'name', desc: false }]}>
-			{#snippet empty()}
-				<div class="flex items-center justify-between gap-2 py-2">
+		<!-- Desktop table (md+) -->
+		<div class="hidden md:block">
+			<DataTable data={filteredInstances} {columns} initialSorting={[{ id: 'name', desc: false }]}>
+				{#snippet empty()}
+					<div class="flex items-center justify-between gap-2 py-2">
+						<span class="text-xs text-muted-foreground">{t('instances.empty.filtered')}</span>
+						<Button variant="outline" size="sm" onclick={clearFilters}>
+							{t('common.resetFilters')}
+						</Button>
+					</div>
+				{/snippet}
+			</DataTable>
+		</div>
+
+		<!-- Mobile stacked cards (< md) -->
+		<div class="divide-y divide-border md:hidden">
+			{#if filteredInstances.length === 0}
+				<div class="flex flex-col gap-2.5 p-3">
 					<span class="text-xs text-muted-foreground">{t('instances.empty.filtered')}</span>
-					<Button variant="outline" size="sm" onclick={clearFilters}>
+					<Button variant="outline" size="sm" class="min-h-11 w-full" onclick={clearFilters}>
 						{t('common.resetFilters')}
 					</Button>
 				</div>
-			{/snippet}
-		</DataTable>
+			{:else}
+				{#each filteredInstances as instance (instance.id)}
+					{@const host = nodeById.get(instance.node_id)}
+					{@const imageParts = splitImageReference(instance.image)}
+					{@const portsText =
+						instance.ports && instance.ports.length > 0
+							? instance.ports.map(formatPortMapping).join(', ')
+							: null}
+					{@const isRowBusy =
+						pendingInstanceId === instance.id ||
+						actionMutation.isPending ||
+						instance.state === 'deleting'}
+					<article class="flex min-w-0 flex-col gap-2.5 p-3">
+						<div class="flex min-w-0 flex-col gap-1.5">
+							<div class="flex min-w-0 items-start justify-between gap-2">
+								<a
+									href={`/instances/${encodeURIComponent(instance.id)}`}
+									class="flex min-h-11 min-w-0 flex-1 flex-col justify-center leading-snug outline-none focus-visible:ring-2 focus-visible:ring-ring"
+								>
+									<span class="break-words text-xs font-semibold text-foreground underline-offset-2 hover:underline">
+										{instance.name}
+									</span>
+									<span class="break-all font-mono text-[11px] text-muted-foreground">
+										{instance.id}
+									</span>
+								</a>
+								<Button
+									variant="outline"
+									size="sm"
+									href={`/instances/${encodeURIComponent(instance.id)}`}
+									class="min-h-11 shrink-0 px-2.5"
+								>
+									<span>{t('actions.viewDetails')}</span>
+									<ArrowRightIcon class="size-3" />
+								</Button>
+							</div>
+
+							<div class="flex flex-wrap items-center gap-1.5">
+								<StatusBadge kind="managed" value={Boolean(instance.managed)} />
+								<StatusBadge kind="instance" value={instance.state} />
+								<StatusBadge kind="health" value={instance.health} />
+							</div>
+						</div>
+
+						<dl class="grid grid-cols-2 gap-x-3 gap-y-2 border-t border-border pt-2 text-xs">
+							<div class="flex min-w-0 flex-col gap-0.5">
+								<dt class="text-[11px] text-muted-foreground">{t('instances.col.node')}</dt>
+								<dd class="flex min-w-0 flex-wrap items-center gap-1 text-foreground">
+									<span class="truncate">{host?.name ?? instance.node_id}</span>
+									{#if host && host.status !== 'online'}
+										<StatusBadge kind="node" value={host.status} />
+									{/if}
+								</dd>
+							</div>
+
+							<div class="flex min-w-0 flex-col gap-0.5 tabular-nums">
+								<dt class="text-[11px] text-muted-foreground">{t('instances.col.updated')}</dt>
+								<dd class="truncate text-foreground" title={formatTimestamp(instance.updated_at)}>
+									{formatRelativeTime(instance.updated_at)}
+								</dd>
+							</div>
+
+							<div class="col-span-2 flex min-w-0 flex-col gap-0.5">
+								<dt class="text-[11px] text-muted-foreground">{t('instances.col.image')}</dt>
+								<dd class="break-all font-mono text-[11px] text-foreground" title={instance.image}>
+									{imageParts.shortName}{#if imageParts.tag}:{imageParts.tag}{/if}
+								</dd>
+							</div>
+
+							{#if instance.url || portsText}
+								<div class="col-span-2 flex min-w-0 flex-col gap-0.5">
+									<dt class="text-[11px] text-muted-foreground">{t('instances.col.endpoint')}</dt>
+									<dd class="flex min-w-0 flex-col gap-0.5 font-mono text-[11px]">
+										{#if instance.url}
+											<a
+												href={instance.url}
+												target="_blank"
+												rel="noopener noreferrer"
+												class="inline-flex min-w-0 items-center gap-1 break-all text-foreground underline underline-offset-2"
+											>
+												<span class="break-all">{instance.url}</span>
+												<ExternalLinkIcon class="size-3 shrink-0" />
+											</a>
+										{/if}
+										{#if portsText}
+											<span class="break-all text-muted-foreground">{portsText}</span>
+										{/if}
+									</dd>
+								</div>
+							{/if}
+						</dl>
+
+						{#if instance.managed === true}
+							<div class="grid grid-cols-2 gap-2 border-t border-border pt-2.5">
+								<Button
+									variant="outline"
+									size="sm"
+									class="min-h-11 w-full"
+									disabled={isRowBusy || instance.state === 'running'}
+									onclick={() => void triggerRowAction(instance, 'start')}
+								>
+									{#if pendingInstanceId === instance.id}
+										<Spinner class="size-3" />
+									{:else}
+										<PlayIcon class="size-3" />
+									{/if}
+									<span>{t('actions.start')}</span>
+								</Button>
+								<Button
+									variant="outline"
+									size="sm"
+									class="min-h-11 w-full"
+									disabled={isRowBusy || instance.state === 'stopped'}
+									onclick={() => void triggerRowAction(instance, 'stop')}
+								>
+									<SquareIcon class="size-3" />
+									<span>{t('actions.stop')}</span>
+								</Button>
+								<Button
+									variant="outline"
+									size="sm"
+									class="min-h-11 w-full"
+									disabled={isRowBusy}
+									onclick={() => void triggerRowAction(instance, 'restart')}
+								>
+									<RotateCwIcon class="size-3" />
+									<span>{t('actions.restart')}</span>
+								</Button>
+								<Button
+									variant="destructive"
+									size="sm"
+									class="min-h-11 w-full"
+									disabled={isRowBusy}
+									onclick={() => requestRemove(instance)}
+								>
+									<TrashIcon class="size-3" />
+									<span>{t('actions.remove')}</span>
+								</Button>
+							</div>
+						{:else}
+							<div class="border-t border-border pt-2 text-[11px] text-muted-foreground">
+								{t('instances.actions.readOnlyTooltip')}
+							</div>
+						{/if}
+					</article>
+				{/each}
+			{/if}
+		</div>
 	{/if}
 </Panel>
 
-<DeleteInstanceDialog
-	bind:open={deleteDialogOpen}
-	instance={deleteTarget}
-	pending={actionMutation.isPending}
-	onConfirm={(target) => void triggerRowAction(target, 'delete')}
+<RemoveInstanceDialog
+	bind:open={removeDialogOpen}
+	instance={removeTarget}
+	onSubmitted={(job, target) => onJobStarted?.(job, target.name)}
 />

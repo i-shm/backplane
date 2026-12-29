@@ -10,6 +10,9 @@ export const en = {
 	'shell.breadcrumb.instanceFallback': 'Instance',
 	'shell.languageSwitcher': 'Switch display language',
 	'shell.toggleSidebar': 'Toggle sidebar',
+	'shell.openNavigation': 'Open navigation menu',
+	'shell.navigationTitle': 'Navigation',
+	'shell.navigationDesc': 'Navigate Backplane console views',
 
 	// Page Titles
 	'title.fleet': 'Fleet — Backplane',
@@ -78,13 +81,24 @@ export const en = {
 	'actions.stop': 'Stop',
 	'actions.restart': 'Restart',
 	'actions.delete': 'Delete',
+	'actions.remove': 'Remove',
+	'actions.exportZip': 'Export ZIP',
+	'actions.downloadZip': 'Download ZIP',
+	'actions.downloadingZip': 'Downloading...',
+	'actions.viewDetails': 'Details',
 	'actions.createInstance': 'Create Instance',
+
+	'removeMode.delete': 'Delete',
+	'removeMode.archive': 'Archive & remove',
+	'removeMode.export': 'Export ZIP',
 
 	'job.kind.create': 'Create instance',
 	'job.kind.start': 'Start instance',
 	'job.kind.stop': 'Stop instance',
 	'job.kind.restart': 'Restart instance',
 	'job.kind.delete': 'Delete instance',
+	'job.kind.archive': 'Archive & remove instance',
+	'job.kind.export': 'Export instance ZIP',
 	'job.kind.generic': 'Lifecycle job',
 
 	// API Error Messages
@@ -105,6 +119,10 @@ export const en = {
 		'Another lifecycle job is already in progress for this instance.',
 	'errors.api.jobNodeMismatch': 'This job belongs to a different node.',
 	'errors.api.jobNotRunning': 'This job is no longer in the running state.',
+	'errors.api.invalidJobKind': 'This job type does not produce a downloadable archive.',
+	'errors.api.jobNotSucceeded': 'The archive is only available after the job succeeds.',
+	'errors.api.artifactNotFound': 'The archive file was not found on the control plane.',
+	'errors.api.invalidArtifactPath': 'The archive artifact path failed security validation.',
 	'errors.api.internalError': 'The control plane encountered an internal error.',
 	'errors.api.network': 'Network request to the control plane failed.',
 	'errors.api.unknown': 'The control plane rejected the request.',
@@ -253,6 +271,46 @@ export const en = {
 		'This enqueues a delete_instance job to stop and remove the Backplane-managed container on node {nodeId}. Only containers carrying backplane.managed=true and matching this instance ID can be deleted.',
 	'deleteDialog.confirm': 'Delete Instance',
 
+	// Unified Remove / Archive / Export Dialog
+	'removeDialog.title': 'Remove or export "{name}"',
+	'removeDialog.description':
+		'Choose how to remove or back up Backplane-managed instance "{name}" on node {nodeId}.',
+	'removeDialog.modeLabel': 'Operation Mode',
+	'removeDialog.mode.deleteKeep.title': 'Delete container (keep data)',
+	'removeDialog.mode.deleteKeep.desc':
+		'Stops and removes the managed container while keeping its host data directory on disk.',
+	'removeDialog.mode.deleteAll.title': 'Delete container and data',
+	'removeDialog.mode.deleteAll.desc':
+		'Stops and removes the container, then permanently deletes the host data directory.',
+	'removeDialog.mode.archive.title': 'Archive & remove',
+	'removeDialog.mode.archive.desc':
+		'Packages instance data into a downloadable ZIP archive (contains full data and secrets; admin-only), then removes the container.',
+	'removeDialog.mode.export.title': 'Export ZIP',
+	'removeDialog.mode.export.desc':
+		'Packages instance data into a downloadable ZIP archive (contains full data and secrets; admin-only) while keeping the container running.',
+	'removeDialog.securityNotice.title': 'Admin-only sensitive archive',
+	'removeDialog.securityNotice.desc':
+		'Exported ZIP files contain all regular files from the instance data directory, including any secrets, tokens, or credentials stored there.',
+	'removeDialog.deleteAllWarning.title': 'Permanent data deletion',
+	'removeDialog.deleteAllWarning.desc':
+		'This permanently erases the host data directory for "{name}". This action cannot be undone.',
+	'removeDialog.confirmName.label': 'Type "{name}" to confirm permanent deletion',
+	'removeDialog.confirmName.placeholder': '{name}',
+	'removeDialog.validation.confirmNameMismatch':
+		'Type "{name}" exactly to confirm deleting container and data.',
+	'removeDialog.archiveDeleteData.label':
+		'Also delete host data directory after creating the ZIP',
+	'removeDialog.archiveDeleteData.warningTitle': 'Host data will be deleted after archiving',
+	'removeDialog.archiveDeleteData.warningDesc':
+		'Once the ZIP archive is finalized and the container is removed, the host data directory will be permanently erased. Download the ZIP promptly after completion.',
+	'removeDialog.errorTitle': 'Request failed',
+	'removeDialog.errorTitleWithCode': 'Request rejected ({code})',
+	'removeDialog.submitting': 'Submitting...',
+	'removeDialog.submit.deleteKeep': 'Delete Container',
+	'removeDialog.submit.deleteAll': 'Delete Container & Data',
+	'removeDialog.submit.archive': 'Archive & Remove',
+	'removeDialog.submit.export': 'Export ZIP',
+
 	// Instance Actions Bar
 	'actionsBar.title': 'Lifecycle Actions',
 	'actionsBar.descOnline': 'Actions enqueue durable jobs pulled by the hosting node agent.',
@@ -283,6 +341,12 @@ export const en = {
 	'jobPanel.failedNoDetails': 'The node agent reported a failure without details.',
 	'jobPanel.completed': '{kind} completed',
 	'jobPanel.containerShort': 'container {id}',
+	'jobPanel.artifactReady': 'ZIP archive ready ({fileName})',
+	'jobPanel.artifactSize': 'Size {size}',
+	'jobPanel.artifactSecurityNote':
+		'Admin-only download: contains full instance data and any stored secrets.',
+	'jobPanel.artifactDownloadErrorTitle': 'Failed to download ZIP',
+	'jobPanel.artifactDownloadErrorTitleWithCode': 'Failed to download ZIP ({code})',
 	'jobPanel.meta.jobId': 'Job ID',
 	'jobPanel.meta.attempts': 'Attempts',
 	'jobPanel.meta.created': 'Created',
@@ -301,13 +365,23 @@ export const en = {
 	'toast.createFailedWithCode': 'Failed to create instance ({code})',
 	'toast.actionFailed': '{action} failed',
 	'toast.actionFailedWithCode': '{action} failed ({code})',
+	'toast.removeQueued': '{mode} queued for {name}',
+	'toast.removeFailed': '{mode} failed',
+	'toast.removeFailedWithCode': '{mode} failed ({code})',
 	'toast.instanceDeleted': 'Deleted instance "{name}"',
+	'toast.instanceArchived': 'Archived and removed "{name}"',
+	'toast.artifactDownloaded': 'Downloaded {fileName}',
+	'toast.artifactDownloadFailed': 'Failed to download archive',
+	'toast.artifactDownloadFailedWithCode': 'Failed to download archive ({code})',
 
 	// Instance Detail Page (/instances/[id])
 	'detail.titleFallback': 'Instance Detail',
 	'detail.deleted.title': 'Instance deleted',
 	'detail.deleted.description':
 		'Managed instance "{name}" has been removed from the fleet.',
+	'detail.archived.title': 'Instance archived and removed',
+	'detail.archived.description':
+		'Managed instance "{name}" was archived and removed from the fleet.',
 	'detail.notFound.title': 'Instance not found',
 	'detail.notFound.description':
 		'No instance with ID "{id}" is present in the current fleet snapshot.',

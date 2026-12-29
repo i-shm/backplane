@@ -382,8 +382,12 @@ pub enum JobKind {
     StopInstance,
     /// Restart an existing Backplane-managed container.
     RestartInstance,
-    /// Remove an existing Backplane-managed container.
+    /// Remove an existing Backplane-managed container (and optionally its data directory).
     DeleteInstance,
+    /// Create a ZIP archive of an instance's data directory, then remove its container (and optionally its data directory).
+    ArchiveInstance,
+    /// Create a ZIP archive of an instance's data directory while keeping the container running.
+    ExportInstance,
 }
 
 impl JobKind {
@@ -396,6 +400,8 @@ impl JobKind {
             Self::StopInstance => "stop_instance",
             Self::RestartInstance => "restart_instance",
             Self::DeleteInstance => "delete_instance",
+            Self::ArchiveInstance => "archive_instance",
+            Self::ExportInstance => "export_instance",
         }
     }
 }
@@ -416,6 +422,8 @@ impl FromStr for JobKind {
             "stop_instance" => Ok(Self::StopInstance),
             "restart_instance" => Ok(Self::RestartInstance),
             "delete_instance" => Ok(Self::DeleteInstance),
+            "archive_instance" => Ok(Self::ArchiveInstance),
+            "export_instance" => Ok(Self::ExportInstance),
             _ => Err(DomainError::InvalidJobKind {
                 value: s.to_owned(),
             }),
@@ -497,6 +505,104 @@ pub struct InstanceActionResponse {
     pub job: JobSummary,
 }
 
+/// Operation mode requested via `POST /api/v1/instances/{id}/remove`.
+///
+/// Archives and exports package all regular files inside the instance's persistent data directory,
+/// which may contain secrets, API keys, or credentials. Treat exported ZIP artifacts as sensitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveMode {
+    /// Remove the managed container (and optionally its data directory when `delete_data` is true).
+    Delete,
+    /// Package the instance's data directory into a ZIP archive, remove the container, and mark
+    /// the instance deleted (optionally removing the data directory when `delete_data` is true).
+    Archive,
+    /// Package the instance's data directory into a ZIP archive while leaving the container running
+    /// and instance state unchanged.
+    Export,
+}
+
+impl RemoveMode {
+    /// Returns the canonical snake_case wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Archive => "archive",
+            Self::Export => "export",
+        }
+    }
+
+    /// Maps the removal mode to its corresponding [`JobKind`].
+    #[must_use]
+    pub const fn into_job_kind(self) -> JobKind {
+        match self {
+            Self::Delete => JobKind::DeleteInstance,
+            Self::Archive => JobKind::ArchiveInstance,
+            Self::Export => JobKind::ExportInstance,
+        }
+    }
+}
+
+impl fmt::Display for RemoveMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RemoveMode {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "delete" => Ok(Self::Delete),
+            "archive" => Ok(Self::Archive),
+            "export" => Ok(Self::Export),
+            _ => Err(DomainError::InvalidRemoveMode {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Request body for `POST /api/v1/instances/{id}/remove`.
+///
+/// Note: `archive` and `export` ZIP artifacts contain all regular files from the instance data
+/// directory (including any secrets or credentials stored there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RemoveInstanceRequest {
+    /// Removal or backup operation mode (`delete`, `archive`, or `export`).
+    pub mode: RemoveMode,
+    /// When `true` (for `delete` or `archive`), delete the instance's persistent host data
+    /// directory after container removal (and after ZIP creation in `archive` mode).
+    /// Ignored in `export` mode.
+    #[serde(default)]
+    pub delete_data: bool,
+}
+
+/// Response body returned by `POST /api/v1/instances/{id}/remove`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RemoveInstanceResponse {
+    /// Enqueued (or idempotently replayed) removal, archive, or export job.
+    pub job: JobSummary,
+}
+
+/// Structured job result payload reported by the node agent upon completing an `archive_instance`
+/// or `export_instance` job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ArchiveArtifactResult {
+    /// Canonical filesystem path of the created ZIP artifact inside the configured archive root.
+    pub archive_path: String,
+    /// Safe download filename (`<instance-name>-<UTC timestamp>-<short uuid>.zip`).
+    pub file_name: String,
+    /// Exact size of the finalized ZIP archive in bytes.
+    pub size_bytes: u64,
+    /// Lowercase hexadecimal SHA-256 digest of the finalized ZIP archive.
+    pub sha256: String,
+    /// Operation mode that produced this archive (`archive` or `export`).
+    pub mode: RemoveMode,
+}
+
 /// Response body returned by `POST /api/v1/instances`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CreateInstanceResponse {
@@ -570,7 +676,8 @@ pub struct CreateInstanceJobPayload {
     pub spec: InstanceSpec,
 }
 
-/// Typed JSON payload serialized in [`AgentJob::payload_json`] for start/stop/restart/delete jobs.
+/// Typed JSON payload serialized in [`AgentJob::payload_json`] for start/stop/restart/delete,
+/// archive, and export jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InstanceActionJobPayload {
     /// Deterministic instance identifier (`<node_id>:<name>`).
@@ -581,6 +688,14 @@ pub struct InstanceActionJobPayload {
     /// readiness probing. Optional for backwards-compatible deserialization of legacy job payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_port: Option<u16>,
+    /// Optional host data directory override from the stored [`InstanceSpec`], used by
+    /// `delete_instance`, `archive_instance`, and `export_instance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    /// Whether to delete the instance's persistent host data directory after container removal
+    /// (used by `delete_instance` and `archive_instance`; defaults to `false` for legacy payloads).
+    #[serde(default)]
+    pub delete_data: bool,
 }
 
 /// Terminal execution status reported by a node agent in [`JobResultRequest`].
@@ -738,6 +853,8 @@ mod tests {
             JobKind::StopInstance,
             JobKind::RestartInstance,
             JobKind::DeleteInstance,
+            JobKind::ArchiveInstance,
+            JobKind::ExportInstance,
         ] {
             let parsed: JobKind = kind.as_str().parse().expect("parse JobKind");
             assert_eq!(parsed, kind);
@@ -757,6 +874,39 @@ mod tests {
             let parsed: InstanceAction = action.as_str().parse().expect("parse InstanceAction");
             assert_eq!(parsed, action);
         }
+
+        for (mode, expected_kind) in [
+            (RemoveMode::Delete, JobKind::DeleteInstance),
+            (RemoveMode::Archive, JobKind::ArchiveInstance),
+            (RemoveMode::Export, JobKind::ExportInstance),
+        ] {
+            assert_eq!(mode.into_job_kind(), expected_kind);
+            let parsed: RemoveMode = mode.as_str().parse().expect("parse RemoveMode");
+            assert_eq!(parsed, mode);
+            assert_eq!(
+                serde_json::to_string(&mode).expect("serialize RemoveMode"),
+                format!("\"{}\"", mode.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn remove_instance_request_defaults_delete_data_to_false() {
+        let minimal: RemoveInstanceRequest =
+            serde_json::from_str(r#"{"mode":"archive"}"#).expect("deserialize minimal remove req");
+        assert_eq!(minimal.mode, RemoveMode::Archive);
+        assert!(!minimal.delete_data);
+
+        let with_delete: RemoveInstanceRequest =
+            serde_json::from_str(r#"{"mode":"delete","delete_data":true}"#)
+                .expect("deserialize remove req with delete_data");
+        assert_eq!(with_delete.mode, RemoveMode::Delete);
+        assert!(with_delete.delete_data);
+
+        let export_req: RemoveInstanceRequest =
+            serde_json::from_str(r#"{"mode":"export"}"#).expect("deserialize export req");
+        assert_eq!(export_req.mode, RemoveMode::Export);
+        assert!(!export_req.delete_data);
     }
 
     #[test]
@@ -768,23 +918,44 @@ mod tests {
     }
 
     #[test]
-    fn action_job_payload_deserializes_with_and_without_host_port() {
+    fn action_job_payload_deserializes_with_and_without_optional_fields() {
         let legacy: InstanceActionJobPayload = serde_json::from_str(
             r#"{"instance_id":"11111111-2222-3333-4444-555555555555:hermes-a","name":"hermes-a"}"#,
         )
         .expect("deserialize legacy action payload");
         assert_eq!(legacy.name, "hermes-a");
         assert_eq!(legacy.host_port, None);
+        assert_eq!(legacy.data_dir, None);
+        assert!(!legacy.delete_data);
 
-        let with_port = InstanceActionJobPayload {
+        let extended = InstanceActionJobPayload {
             instance_id: InstanceId::new("11111111-2222-3333-4444-555555555555:hermes-a"),
             name: "hermes-a".to_owned(),
             host_port: Some(19125),
+            data_dir: Some("custom/hermes-a".to_owned()),
+            delete_data: true,
         };
-        let encoded = serde_json::to_string(&with_port).expect("serialize action payload");
+        let encoded = serde_json::to_string(&extended).expect("serialize action payload");
         let decoded: InstanceActionJobPayload =
-            serde_json::from_str(&encoded).expect("deserialize action payload with host_port");
-        assert_eq!(decoded, with_port);
+            serde_json::from_str(&encoded).expect("deserialize extended action payload");
+        assert_eq!(decoded, extended);
         assert_eq!(HERMES_GATEWAY_CMD, &["gateway", "run"]);
+    }
+
+    #[test]
+    fn archive_artifact_result_roundtrips_json() {
+        let artifact = ArchiveArtifactResult {
+            archive_path:
+                "/home/somhairle/backplane/data/archives/hermes-a-20261229T120000Z-12345678.zip"
+                    .to_owned(),
+            file_name: "hermes-a-20261229T120000Z-12345678.zip".to_owned(),
+            size_bytes: 4096,
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+            mode: RemoveMode::Archive,
+        };
+        let encoded = serde_json::to_string(&artifact).expect("serialize archive artifact");
+        let decoded: ArchiveArtifactResult =
+            serde_json::from_str(&encoded).expect("deserialize archive artifact");
+        assert_eq!(decoded, artifact);
     }
 }

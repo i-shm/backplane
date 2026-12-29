@@ -7,8 +7,8 @@ use backplane_control::error::StoreError;
 use backplane_domain::{
     AgentHeartbeat, CreateInstanceRequest, HealthStatus, InstanceAction, InstanceActionJobPayload,
     InstanceId, InstanceState, JobKind, JobResultRequest, JobResultStatus, JobStatus, NodeFacts,
-    NodeStatus, OsFamily, PlatformCapabilities, PortMapping, ReportedInstance, RuntimeKind,
-    SupportTier,
+    NodeStatus, OsFamily, PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode,
+    ReportedInstance, RuntimeKind, SupportTier,
 };
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
@@ -784,4 +784,227 @@ async fn action_job_payload_includes_host_port_from_stored_spec() {
             .await
             .expect("complete action");
     }
+}
+
+#[tokio::test]
+async fn remove_modes_enqueue_idempotency_and_completion_semantics() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    let unmanaged = ReportedInstance {
+        name: "hermes-unmanaged".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        state: InstanceState::Running,
+        status_text: Some("Up 1h".to_owned()),
+        health: HealthStatus::Healthy,
+        ports: Vec::new(),
+        url: None,
+    };
+    store
+        .upsert_heartbeat(&sample_heartbeat(node_id, "node-rem", vec![unmanaged]), t0)
+        .await
+        .expect("seed node");
+
+    let unmanaged_id = InstanceId::deterministic(node_id, "hermes-unmanaged");
+    for mode in [RemoveMode::Delete, RemoveMode::Archive, RemoveMode::Export] {
+        let err = store
+            .enqueue_instance_remove(
+                unmanaged_id.as_str(),
+                RemoveInstanceRequest {
+                    mode,
+                    delete_data: true,
+                },
+                &format!("unm-{}", mode.as_str()),
+                t0,
+            )
+            .await;
+        assert!(matches!(err, Err(StoreError::InstanceUnmanaged { .. })));
+    }
+
+    let mut req = sample_create_request(node_id, "hermes-rem", 19230);
+    req.data_dir = Some("custom/hermes-rem".to_owned());
+    let created = store
+        .enqueue_create_instance(req, "k-create-rem", t0 + Duration::seconds(1))
+        .await
+        .expect("enqueue create");
+    let claimed_create = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(2))
+        .await
+        .expect("claim create")
+        .expect("create job");
+    store
+        .complete_job(
+            &claimed_create.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: None,
+                error: None,
+            },
+            t0 + Duration::seconds(3),
+        )
+        .await
+        .expect("complete create");
+
+    // 1. Export normalizes delete_data=false, carries data_dir, and preserves instance Running state.
+    let export_job = store
+        .enqueue_instance_remove(
+            created.instance.id.as_str(),
+            RemoveInstanceRequest {
+                mode: RemoveMode::Export,
+                delete_data: true,
+            },
+            "k-export-1",
+            t0 + Duration::seconds(4),
+        )
+        .await
+        .expect("enqueue export");
+    assert_eq!(export_job.kind, JobKind::ExportInstance);
+
+    let claimed_export = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(5))
+        .await
+        .expect("claim export")
+        .expect("export job");
+    let export_payload: InstanceActionJobPayload =
+        serde_json::from_str(&claimed_export.payload_json).expect("decode export payload");
+    assert_eq!(
+        export_payload.data_dir.as_deref(),
+        Some("custom/hermes-rem")
+    );
+    assert!(!export_payload.delete_data, "export must never delete data");
+
+    store
+        .complete_job(
+            &claimed_export.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: Some(serde_json::json!({
+                    "archive_path": "/tmp/fake.zip",
+                    "file_name": "fake.zip",
+                    "size_bytes": 22,
+                    "sha256": "deadbeef",
+                    "mode": "export"
+                })),
+                error: None,
+            },
+            t0 + Duration::seconds(6),
+        )
+        .await
+        .expect("complete export");
+
+    let snap_after_export = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(6),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after export");
+    let inst_after_export = snap_after_export
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-rem")
+        .expect("exported instance must remain in fleet");
+    assert_eq!(inst_after_export.state, InstanceState::Running);
+    assert_eq!(inst_after_export.desired_state.as_deref(), Some("running"));
+    assert_eq!(
+        inst_after_export.last_job_id.as_deref(),
+        Some(export_job.id.as_str())
+    );
+
+    // 2. Archive supports idempotency replay and detects delete_data mismatch conflicts.
+    let archive_job = store
+        .enqueue_instance_remove(
+            created.instance.id.as_str(),
+            RemoveInstanceRequest {
+                mode: RemoveMode::Archive,
+                delete_data: true,
+            },
+            "k-archive-1",
+            t0 + Duration::seconds(7),
+        )
+        .await
+        .expect("enqueue archive");
+    assert_eq!(archive_job.kind, JobKind::ArchiveInstance);
+
+    let archive_replay = store
+        .enqueue_instance_remove(
+            created.instance.id.as_str(),
+            RemoveInstanceRequest {
+                mode: RemoveMode::Archive,
+                delete_data: true,
+            },
+            "k-archive-1",
+            t0 + Duration::seconds(7),
+        )
+        .await
+        .expect("replay archive");
+    assert_eq!(archive_replay.id, archive_job.id);
+
+    let archive_mismatch = store
+        .enqueue_instance_remove(
+            created.instance.id.as_str(),
+            RemoveInstanceRequest {
+                mode: RemoveMode::Archive,
+                delete_data: false,
+            },
+            "k-archive-1",
+            t0 + Duration::seconds(7),
+        )
+        .await;
+    assert!(matches!(
+        archive_mismatch,
+        Err(StoreError::IdempotencyKeyConflict { .. })
+    ));
+
+    let claimed_archive = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(8))
+        .await
+        .expect("claim archive")
+        .expect("archive job");
+    let archive_payload: InstanceActionJobPayload =
+        serde_json::from_str(&claimed_archive.payload_json).expect("decode archive payload");
+    assert!(archive_payload.delete_data);
+    assert_eq!(
+        archive_payload.data_dir.as_deref(),
+        Some("custom/hermes-rem")
+    );
+
+    store
+        .complete_job(
+            &claimed_archive.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: Some(serde_json::json!({
+                    "archive_path": "/tmp/fake-archive.zip",
+                    "file_name": "fake-archive.zip",
+                    "size_bytes": 100,
+                    "sha256": "cafebabe",
+                    "mode": "archive"
+                })),
+                error: None,
+            },
+            t0 + Duration::seconds(9),
+        )
+        .await
+        .expect("complete archive");
+
+    // Archived instance becomes deleted tombstone and disappears from fleet.
+    let snap_after_archive = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(9),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after archive");
+    assert!(
+        snap_after_archive
+            .instances
+            .iter()
+            .all(|i| i.name != "hermes-rem"),
+        "archived instance must be hidden from fleet like deleted"
+    );
 }

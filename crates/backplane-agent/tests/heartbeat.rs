@@ -13,10 +13,10 @@ use backplane_agent::config::AgentConfig;
 use backplane_agent::error::AgentError;
 use backplane_agent::run_agent;
 use backplane_domain::{
-    AgentHeartbeat, AgentJob, CreateInstanceJobPayload, HERMES_GATEWAY_CMD, HealthStatus,
-    HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState, JobKind,
-    JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE,
-    LABEL_NODE_ID, OkResponse, OsFamily, PortMapping, SupportTier,
+    AgentHeartbeat, AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, HERMES_GATEWAY_CMD,
+    HealthStatus, HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceSpec, InstanceState,
+    JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
+    LABEL_MANAGED_TRUE, LABEL_NODE_ID, OkResponse, OsFamily, PortMapping, RemoveMode, SupportTier,
 };
 use backplane_platform::{
     ContainerRuntime, FakePlatform, FakeRuntimeCall, PlatformError, RuntimeContainer,
@@ -204,6 +204,7 @@ async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
         node_name: "edge-node-1".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 2,
         once: true,
@@ -258,6 +259,7 @@ async fn agent_once_fails_when_control_plane_returns_non_2xx() {
         node_name: "edge-node-2".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 2,
         once: true,
@@ -327,6 +329,7 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: data_root.clone(),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 3,
         once: true,
@@ -444,6 +447,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_container_exits_after_s
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 2,
         once: true,
@@ -535,6 +539,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_http_stays_503() {
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 1,
         once: true,
@@ -589,6 +594,8 @@ async fn agent_start_and_restart_report_failed_without_removing_container_on_rea
         instance_id: instance_id.clone(),
         name: "hermes-flaky".to_owned(),
         host_port: Some(host_port),
+        data_dir: None,
+        delete_data: false,
     })
     .expect("serialize action payload");
 
@@ -627,6 +634,7 @@ async fn agent_start_and_restart_report_failed_without_removing_container_on_rea
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 1,
         once: true,
@@ -711,6 +719,8 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
         instance_id: instance_id.clone(),
         name: "hermes-dai".to_owned(),
         host_port: None,
+        data_dir: None,
+        delete_data: false,
     })
     .expect("serialize stop payload");
 
@@ -749,6 +759,7 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 2,
         once: true,
@@ -830,6 +841,7 @@ async fn agent_rejects_data_dir_outside_data_root_without_calling_runtime() {
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 2,
         once: true,
@@ -865,6 +877,8 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
         instance_id: instance_id.clone(),
         name: "hermes-del".to_owned(),
         host_port: Some(host_port),
+        data_dir: None,
+        delete_data: false,
     })
     .expect("serialize delete payload");
 
@@ -908,6 +922,7 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
         data_root: temp.path().join("instances"),
+        archive_root: None,
         interval_secs: 10,
         ready_timeout_secs: 2,
         once: true,
@@ -962,4 +977,160 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
             .and_then(|v| v["already_absent"].as_bool()),
         Some(true)
     );
+}
+
+#[tokio::test]
+async fn agent_executes_export_and_archive_jobs_without_readiness_probe() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let data_root = temp.path().join("data/instances");
+    let archive_root = temp.path().join("data/archives");
+    let inst_dir = data_root.join("hermes-arc");
+    std::fs::create_dir_all(inst_dir.join("state")).expect("create state dir");
+    std::fs::write(inst_dir.join("notes.txt"), b"backup-me").expect("write file");
+    std::fs::write(inst_dir.join("gateway.lock"), b"lock").expect("write lock");
+    std::fs::write(inst_dir.join("state/a.heartbeat"), b"hb").expect("write heartbeat");
+
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-arc");
+
+    // Export and archive must not probe HTTP even when host_port returns 503.
+    let (host_port, probe_hits) =
+        spawn_instance_http_fixture(vec![StatusCode::SERVICE_UNAVAILABLE]).await;
+
+    let mock_state = MockControlState::default();
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+
+    let platform = Arc::new(FakePlatform::with_containers(vec![RuntimeContainer {
+        id: "cid-arc".to_owned(),
+        name: "hermes-arc".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        state: "running".to_owned(),
+        status_text: Some("Up 5m".to_owned()),
+        health: Some(HealthStatus::Healthy),
+        ports: Vec::new(),
+        labels: BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+            (
+                LABEL_INSTANCE_ID.to_owned(),
+                instance_id.as_str().to_owned(),
+            ),
+            (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+        ]),
+        restart_count: None,
+    }]));
+    let rt = platform.fake_runtime();
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "agent-secret".to_owned(),
+        node_id,
+        node_name: "pangolin-test".to_owned(),
+        podman_socket: None,
+        data_root: data_root.clone(),
+        archive_root: Some(archive_root.clone()),
+        interval_secs: 10,
+        ready_timeout_secs: 2,
+        once: true,
+    };
+    let client = no_proxy_client(&control_url, &config.agent_token);
+
+    // 1. Export job keeps container running and produces ZIP artifact metadata.
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-export-1".to_owned(),
+            kind: JobKind::ExportInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: instance_id.clone(),
+                name: "hermes-arc".to_owned(),
+                host_port: Some(host_port),
+                data_dir: None,
+                delete_data: false,
+            })
+            .expect("serialize export payload"),
+        });
+
+    run_agent(
+        platform.clone(),
+        config.clone(),
+        client.clone(),
+        std::future::pending(),
+    )
+    .await
+    .expect("export job succeeds");
+    assert!(rt.inspect_container("hermes-arc").await.is_ok());
+    assert!(inst_dir.is_dir());
+
+    // 2. Archive job with delete_data=true creates ZIP, removes container, and removes data dir.
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-archive-1".to_owned(),
+            kind: JobKind::ArchiveInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: instance_id.clone(),
+                name: "hermes-arc".to_owned(),
+                host_port: Some(host_port),
+                data_dir: None,
+                delete_data: true,
+            })
+            .expect("serialize archive payload"),
+        });
+
+    run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect("archive job succeeds");
+
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        0,
+        "export/archive jobs must not probe instance HTTP readiness"
+    );
+    assert!(matches!(
+        rt.inspect_container("hermes-arc").await,
+        Err(PlatformError::NotFound { .. })
+    ));
+    assert!(
+        !inst_dir.exists(),
+        "archive with delete_data=true must delete data dir"
+    );
+
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 2);
+
+    let export_artifact: ArchiveArtifactResult = serde_json::from_value(
+        results[0]
+            .payload
+            .result
+            .clone()
+            .expect("export result JSON"),
+    )
+    .expect("decode export artifact result");
+    assert_eq!(export_artifact.mode, RemoveMode::Export);
+    assert!(std::path::Path::new(&export_artifact.archive_path).is_file());
+    assert_eq!(export_artifact.sha256.len(), 64);
+
+    let archive_artifact: ArchiveArtifactResult = serde_json::from_value(
+        results[1]
+            .payload
+            .result
+            .clone()
+            .expect("archive result JSON"),
+    )
+    .expect("decode archive artifact result");
+    assert_eq!(archive_artifact.mode, RemoveMode::Archive);
+    assert!(std::path::Path::new(&archive_artifact.archive_path).is_file());
+    assert_eq!(archive_artifact.sha256.len(), 64);
 }
