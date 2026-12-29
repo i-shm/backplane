@@ -70,6 +70,7 @@ trap cleanup EXIT INT TERM
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"
 mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 0755 "${XDG_RUNTIME_DIR}"
+if id -u hermes >/dev/null 2>&1; then chown hermes:hermes "${XDG_RUNTIME_DIR}" 2>/dev/null || true; fi
 export XDG_RUNTIME_DIR
 
 # 1. Start an isolated D-Bus session bus.
