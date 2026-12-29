@@ -97,6 +97,7 @@ async fn healthz_is_public() {
     let (_dir, _state, app) = test_app().await;
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/healthz")
@@ -109,6 +110,33 @@ async fn healthz_is_public() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: OkResponse = serde_json::from_slice(&body_bytes(response).await).expect("parse ok");
     assert!(body.ok);
+
+    // Only exact `GET /healthz` is exempted from console Basic auth.
+    for (method, path) in [("POST", "/healthz"), ("GET", "/healthz/extra")] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "method={method} path={path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Basic realm=\"Backplane\""),
+            "method={method} path={path}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -127,6 +155,13 @@ async fn fleet_and_openapi_require_basic_auth() {
             .await
             .expect("call router");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+        assert_eq!(
+            resp.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Basic realm=\"Backplane\""),
+            "path={path}"
+        );
         assert_eq!(
             resp.headers()
                 .get(header::CACHE_CONTROL)
@@ -173,7 +208,7 @@ async fn heartbeat_requires_bearer_and_populates_fleet_with_platform() {
     let hb = sample_heartbeat(node_id, "node-api-1");
     let payload = serde_json::to_vec(&hb).expect("serialize heartbeat");
 
-    // Missing Bearer token -> 401 JSON.
+    // Missing Bearer token -> 401 JSON with Bearer challenge (not blocked by console Basic auth).
     let unauth = app
         .clone()
         .oneshot(
@@ -187,6 +222,13 @@ async fn heartbeat_requires_bearer_and_populates_fleet_with_platform() {
         .await
         .expect("call router");
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer realm=\"Backplane\"")
+    );
 
     // Valid Bearer token -> 202 Accepted with empty jobs list.
     let accepted = app
@@ -670,10 +712,46 @@ async fn fleet_marks_stale_node_offline_after_threshold() {
 async fn unknown_api_route_returns_json_404_not_html() {
     let (_dir, _state, app) = test_app().await;
 
+    // Unknown non-agent `/api/*` paths are gated by the global console Basic auth layer first so
+    // unauthenticated callers cannot probe API paths; once authenticated, they return JSON 404.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/does-not-exist")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call router");
+
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Basic realm=\"Backplane\"")
+    );
+    assert_eq!(
+        unauth
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let unauth_err: ApiErrorBody =
+        serde_json::from_slice(&body_bytes(unauth).await).expect("parse ApiErrorBody");
+    assert_eq!(unauth_err.error.code, "unauthorized");
+
     let resp = app
         .oneshot(
             Request::builder()
                 .uri("/api/v1/does-not-exist")
+                .header(
+                    header::AUTHORIZATION,
+                    basic_header("admin-user", "admin-pass-123"),
+                )
                 .body(Body::empty())
                 .expect("build request"),
         )
@@ -689,6 +767,12 @@ async fn unknown_api_route_returns_json_404_not_html() {
     assert!(
         content_type.contains("application/json"),
         "expected JSON content-type, got {content_type}"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
     );
     let err: ApiErrorBody =
         serde_json::from_slice(&body_bytes(resp).await).expect("parse ApiErrorBody");

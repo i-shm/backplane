@@ -41,6 +41,13 @@ impl AppState {
 }
 
 /// Builds the complete Axum router with API routes mounted ahead of the embedded SPA fallback.
+///
+/// [`auth::require_console_basic`] is layered across the full router (including the static/SPA
+/// fallback) so that every non-exempt request requires HTTP Basic admin credentials and prompts
+/// browsers via `WWW-Authenticate: Basic realm="Backplane"`. Only `GET /healthz` (exact path) and
+/// `/api/v1/agents/*` (Bearer-authenticated) are exempted. Admin API routes also retain their
+/// route-level Basic middleware, and unknown non-agent `/api/*` paths are Basic auth-gated first
+/// and return JSON `404 Not Found` once authenticated.
 pub fn build_router(state: AppState) -> Router {
     let (public_router, _) = OpenApiRouter::<AppState>::new()
         .routes(utoipa_routes!(routes::health::healthz))
@@ -72,6 +79,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(agent_router)
         .merge(admin_router)
         .fallback(static_assets::fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_console_basic,
+        ))
         .layer(middleware::from_fn(
             static_assets::security_headers_middleware,
         ))

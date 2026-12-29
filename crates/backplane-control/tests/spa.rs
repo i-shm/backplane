@@ -1,13 +1,26 @@
-//! Integration tests for embedded SPA fallback routing, HEAD handling, and security headers.
+//! Integration tests for console Basic auth gating, embedded SPA fallback routing, HEAD handling, and security headers.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use backplane_control::config::AuthConfig;
 use backplane_control::db::Store;
 use backplane_control::{AppState, build_router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use http_body_util::BodyExt;
 use tempfile::TempDir;
 use tower::ServiceExt;
+
+const TEST_ADMIN_USER: &str = "ops";
+const TEST_ADMIN_PASSWORD: &str = "secret";
+
+fn basic_header(user: &str, pass: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
+}
+
+fn admin_basic_header() -> String {
+    basic_header(TEST_ADMIN_USER, TEST_ADMIN_PASSWORD)
+}
 
 async fn test_router() -> (TempDir, axum::Router) {
     let dir = tempfile::tempdir().expect("create temp dir");
@@ -15,17 +28,110 @@ async fn test_router() -> (TempDir, axum::Router) {
     let url = format!("sqlite://{}", db_path.display());
     let store = Store::connect(&url).await.expect("connect sqlite");
     let auth = AuthConfig {
-        admin_user: "ops".to_owned(),
-        admin_password: "secret".to_owned(),
+        admin_user: TEST_ADMIN_USER.to_owned(),
+        admin_password: TEST_ADMIN_PASSWORD.to_owned(),
         agent_token: "token".to_owned(),
     };
     let router = build_router(AppState::new(store, auth));
     (dir, router)
 }
 
+fn extract_embedded_app_asset_path(html: &str) -> Option<String> {
+    const PREFIX: &str = "_app/immutable/";
+    let mut cursor = html;
+    while let Some(idx) = cursor.find(PREFIX) {
+        let candidate_rest = &cursor[idx..];
+        let end = candidate_rest
+            .find(|c: char| ['"', '\'', ')', '>', '`', ' ', '\t', '\n', '\r'].contains(&c))
+            .unwrap_or(candidate_rest.len());
+        let candidate = &candidate_rest[..end];
+        let last = candidate.rsplit('/').next().unwrap_or("");
+        if matches!(last.rfind('.'), Some(dot) if dot > 0 && dot + 1 < last.len()) {
+            return Some(format!("/{candidate}"));
+        }
+        cursor = &candidate_rest[PREFIX.len()..];
+    }
+    None
+}
+
+#[tokio::test]
+async fn console_routes_and_assets_require_basic_auth() {
+    let (_dir, app) = test_router().await;
+
+    for path in [
+        "/",
+        "/instances/123",
+        "/system/components",
+        "/_app/immutable/missing-bundle.js",
+        "/favicon.ico",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+        assert_eq!(
+            resp.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Basic realm=\"Backplane\""),
+            "path={path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "path={path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "path={path}"
+        );
+    }
+
+    // Wrong Basic password and agent Bearer tokens must not unlock the console.
+    for auth_value in [
+        basic_header(TEST_ADMIN_USER, "wrong"),
+        "Bearer token".to_owned(),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::AUTHORIZATION, &auth_value)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "auth={auth_value}");
+        assert_eq!(
+            resp.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Basic realm=\"Backplane\""),
+            "auth={auth_value}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn root_and_deep_link_serve_embedded_index_html_with_security_headers() {
     let (_dir, app) = test_router().await;
+    let auth = admin_basic_header();
 
     for path in ["/", "/instances/123", "/system/components"] {
         let resp = app
@@ -33,6 +139,7 @@ async fn root_and_deep_link_serve_embedded_index_html_with_security_headers() {
             .oneshot(
                 Request::builder()
                     .uri(path)
+                    .header(header::AUTHORIZATION, &auth)
                     .body(Body::empty())
                     .expect("build request"),
             )
@@ -84,6 +191,95 @@ async fn root_and_deep_link_serve_embedded_index_html_with_security_headers() {
 }
 
 #[tokio::test]
+async fn embedded_static_asset_requires_basic_auth_and_serves_when_authenticated() {
+    let (_dir, app) = test_router().await;
+    let auth = admin_basic_header();
+
+    let index_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("build index request"),
+        )
+        .await
+        .expect("call router for index");
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let index_bytes = index_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read index body")
+        .to_bytes();
+    let index_html = String::from_utf8(index_bytes.to_vec()).expect("valid utf8 html");
+
+    let (asset_path, expected_cache_control) = match extract_embedded_app_asset_path(&index_html) {
+        Some(path) => (path, "public, max-age=31536000, immutable"),
+        None => ("/index.html".to_owned(), "no-cache"),
+    };
+
+    let unauth_asset = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&asset_path)
+                .body(Body::empty())
+                .expect("build unauth asset request"),
+        )
+        .await
+        .expect("call router for unauth asset");
+    assert_eq!(
+        unauth_asset.status(),
+        StatusCode::UNAUTHORIZED,
+        "asset_path={asset_path}"
+    );
+    assert_eq!(
+        unauth_asset
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Basic realm=\"Backplane\""),
+        "asset_path={asset_path}"
+    );
+
+    let auth_asset = app
+        .oneshot(
+            Request::builder()
+                .uri(&asset_path)
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("build auth asset request"),
+        )
+        .await
+        .expect("call router for auth asset");
+    assert_eq!(
+        auth_asset.status(),
+        StatusCode::OK,
+        "asset_path={asset_path}"
+    );
+    assert_eq!(
+        auth_asset
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some(expected_cache_control),
+        "asset_path={asset_path}"
+    );
+    let asset_body = auth_asset
+        .into_body()
+        .collect()
+        .await
+        .expect("read asset body")
+        .to_bytes();
+    assert!(
+        !asset_body.is_empty(),
+        "expected non-empty body for embedded asset {asset_path}"
+    );
+}
+
+#[tokio::test]
 async fn head_request_returns_headers_with_empty_body() {
     let (_dir, app) = test_router().await;
 
@@ -92,6 +288,7 @@ async fn head_request_returns_headers_with_empty_body() {
             Request::builder()
                 .method(Method::HEAD)
                 .uri("/instances/abc")
+                .header(header::AUTHORIZATION, admin_basic_header())
                 .body(Body::empty())
                 .expect("build HEAD request"),
         )
@@ -117,6 +314,7 @@ async fn missing_asset_with_extension_returns_404_not_html() {
         .oneshot(
             Request::builder()
                 .uri("/_app/immutable/missing-bundle.js")
+                .header(header::AUTHORIZATION, admin_basic_header())
                 .body(Body::empty())
                 .expect("build request"),
         )
@@ -156,6 +354,7 @@ async fn csp_allows_embedded_sveltekit_inline_bootstrap_script() {
         .oneshot(
             Request::builder()
                 .uri("/")
+                .header(header::AUTHORIZATION, admin_basic_header())
                 .body(Body::empty())
                 .expect("build request"),
         )
