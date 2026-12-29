@@ -1,3 +1,4 @@
+<!-- Global navigation shell for the Phase 1 console: Fleet, read-only instance detail, and the admin component catalog. -->
 <script lang="ts">
 	import { page } from '$app/state';
 	import ComponentIcon from '@lucide/svelte/icons/component';

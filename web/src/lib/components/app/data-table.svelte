@@ -1,3 +1,4 @@
+<!-- Reusable dense table wrapper: TanStack Table v9 owns row/sort state; shadcn-svelte Table renders the markup. Callers own column definitions and empty-state snippets. -->
 <script lang="ts" module>
 	import {
 		createSortedRowModel,

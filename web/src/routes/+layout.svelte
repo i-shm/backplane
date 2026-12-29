@@ -1,3 +1,4 @@
+<!-- Root providers: configure the same-origin generated API client once, then provide TanStack Query and the app shell. -->
 <script lang="ts">
 	import './layout.css';
 	import { QueryClient, QueryClientProvider } from '@tanstack/svelte-query';

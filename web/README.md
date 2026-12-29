@@ -1,54 +1,71 @@
-# sv
+# Backplane Web Console
 
-Everything you need to build a Svelte project, powered by [`sv`](https://github.com/sveltejs/cli).
+Svelte 5 + SvelteKit static SPA for the Backplane fleet console. The production build is embedded into the Rust control-plane binary with `rust-embed`; there is no Node server in production.
 
-## Creating a project
+## Pages
 
-If you're seeing this, you've probably already done this step. Congrats!
+- `/` — fleet overview (nodes and Hermes instances from `GET /api/v1/fleet`).
+- `/instances/[id]` — read-only instance detail.
+- `/system/components` — admin design-system and regression catalog rendering all 62 installed shadcn-svelte components.
 
-```sh
-# create a new project
-npx sv create my-app
+## Prerequisites
+
+- Node.js 22 or newer
+- pnpm
+- The Rust control plane running locally for API data (see root [README](../README.md))
+
+## Development
+
+```bash
+pnpm install
+pnpm dev
 ```
 
-To recreate this project with the same configuration:
+Vite proxies `/api` and `/healthz` to `http://127.0.0.1:8080`. Keep the Rust side running with the environment variables documented in the root README.
 
-```sh
-# recreate this project
-npx sv@1.12.1 create --template minimal --types ts --add tailwindcss="plugins:none" sveltekit-adapter="adapter:static" --no-install web
+## Checks and build
+
+```bash
+pnpm check     # svelte-kit sync + svelte-check
+pnpm build     # static SPA output to web/build
 ```
 
-## Adding features
+From the repository root, use `bash scripts/check.sh` for the full Rust + web + API contract drift check, and `bash scripts/build-web.sh && cargo build --release -p backplane-control` to embed the latest build in the binary.
 
-Add features to your project with `sv add`:
+## API client contract
 
-```sh
-npx sv add
-```
+Rust types and handlers are the source of truth. The generated client lives in `src/lib/api/generated/` and is produced by `@hey-api/openapi-ts` with:
 
-For example, to add Tailwind CSS:
+- `@hey-api/client-fetch`
+- `@hey-api/typescript`
+- `@hey-api/sdk`
+- `@tanstack/svelte-query`
 
-```sh
-npx sv add tailwindcss
-```
+Regenerate with `bash scripts/gen-sdk.sh` from the repository root. Do not edit files under `src/lib/api/generated/` or hand-write fetch paths and response interfaces.
 
-## Developing
+`src/lib/api/client.ts` configures the generated client for same-origin relative requests and formats `ApiErrorBody` responses; it is called once from the root layout.
 
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
+## UI architecture
 
-```sh
-npm run dev
+- `src/lib/components/ui/**` — vendored shadcn-svelte source (62 components). Do not add business logic or page-specific styles here.
+- `src/lib/components/app/**` — project wrappers (status badges, panels, data table, buttons, inputs, alerts, etc.).
+- `src/lib/components/patterns/**` — composed workbench patterns such as the app shell and fleet tables.
+- Business routes import only `app/**` and `patterns/**`, never `ui/**` directly.
+- `/system/components` imports every vendored component to keep the full inventory reachable and testable; see [the component usage matrix](../docs/ui/component-usage.md).
 
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
-```
+Data rules:
 
-## Building
+- Server state uses generated `@tanstack/svelte-query` options and `createQuery`/`createMutation` from `@tanstack/svelte-query`.
+- Tables use `@tanstack/svelte-table` v9 logic with shadcn-svelte `Table` markup.
+- Forms use shadcn-svelte Form + Formsnap + Superforms.
+- SvelteKit owns routing; do not add TanStack Router, React, or SSR/server load functions for app data.
 
-To create a production version of your app:
+## Theme and density
 
-```sh
-npm run build
-```
+The console uses the shadcn-svelte `mira` style, neutral base, radius `0rem`; Tailwind CSS 4; SF Pro for Latin/digits with Noto Sans CJK SC/PingFang SC fallback. Keep the interface flat and dense (28–30px controls, 32–36px table rows, 13px body, 12px table/meta, 11px labels) with visible keyboard focus and validation feedback. Avoid decorative gradients, shadows, glass effects, and arbitrary call-site style tokens.
 
-You can preview the production build with `npm run preview`.
+## Generated files and static assets
+
+- `src/routes/+layout.ts` disables SSR and prerendering (`ssr = false`, `prerender = false`); `vite.config.ts` configures `@sveltejs/adapter-static` with `fallback: 'index.html'` and the dev proxy.
+- `web/build/` is created by `pnpm build` and read by the Rust `rust-embed` macro at compile time. Rebuild the Rust control-plane binary after any web change.
+- The root HTML embeds a SvelteKit bootstrap script; the Rust server computes a SHA-256 CSP hash for it from the embedded `index.html`. See `crates/backplane-control/src/static_assets.rs`.

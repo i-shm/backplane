@@ -7,6 +7,7 @@ export default defineConfig({
 	plugins: [
 		tailwindcss(),
 		sveltekit({
+			// SvelteKit 3 removed the implicit $lib alias; vendored shadcn-svelte imports still rely on it.
 			alias: {
 				$lib: 'src/lib'
 			},
@@ -15,11 +16,13 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
+			// Static SPA: the Rust control plane serves index.html for extensionless routes.
 			adapter: adapter({
 				fallback: 'index.html'
 			})
 		})
 	],
+	// Local development forwards API and health traffic to the default control-plane bind.
 	server: {
 		proxy: {
 			'/api': {
