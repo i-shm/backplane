@@ -60,6 +60,9 @@ RUN set -eux; \
         if command -v hermes >/dev/null 2>&1; then \
             hermes computer-use install || \
                 echo "WARNING: 'hermes computer-use install' failed or is unavailable in base image; verify cua-driver with 'hermes computer-use doctor'." >&2; \
+            mkdir -p /opt/hermes-cua-tools; \
+            cp -a /opt/data/tools/. /opt/hermes-cua-tools/ 2>/dev/null || true; \
+            find /opt/hermes-cua-tools -maxdepth 2 -type f -name cua-driver -exec ln -sf {} /usr/local/bin/cua-driver \; ; \
         else \
             echo "WARNING: 'hermes' binary not found on PATH during build; skipping 'hermes computer-use install'." >&2; \
         fi; \

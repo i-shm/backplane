@@ -26,6 +26,15 @@ DISPLAY_NUM="${BASH_REMATCH[1]}"
 unset XAUTHORITY
 export DISPLAY NO_AT_BRIDGE BACKPLANE_PROFILE
 
+# Seed the pinned cua-driver into the persistent Hermes data directory because
+# runtime bind mounts hide /opt/data baked during image build.
+if [ -d /opt/hermes-cua-tools ] && [ -w /opt/data ]; then
+    mkdir -p /opt/data/tools
+    if [ ! -f /opt/data/tools/facts.json ]; then
+        cp -a /opt/hermes-cua-tools/. /opt/data/tools/ || true
+    fi
+fi
+
 declare -a PIDS=()
 CLEANUP_DONE=0
 
@@ -60,7 +69,7 @@ trap cleanup EXIT INT TERM
 # Prepare private runtime directory for D-Bus and desktop tools.
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"
 mkdir -p "${XDG_RUNTIME_DIR}"
-chmod 0700 "${XDG_RUNTIME_DIR}"
+chmod 0755 "${XDG_RUNTIME_DIR}"
 export XDG_RUNTIME_DIR
 
 # 1. Start an isolated D-Bus session bus.
@@ -162,9 +171,13 @@ else
     echo "WARNING: at-spi-bus-launcher not found; AT-SPI accessibility bus was not started." >&2
 fi
 
+# Allow the Hermes runtime user (non-root) to reach the session bus and AT-SPI sockets.
+chmod 0755 "${XDG_RUNTIME_DIR}" "${XDG_RUNTIME_DIR}/at-spi" "${XDG_RUNTIME_DIR}/dbus-1" "${XDG_RUNTIME_DIR}/dconf" 2>/dev/null || true
+find "${XDG_RUNTIME_DIR}" -maxdepth 2 -type s -exec chmod 0777 {} + 2>/dev/null || true
+
 # Persist session environment for container healthchecks (`healthcheck.sh`).
 (
-    umask 077
+    umask 022
     cat > "${RUNTIME_ENV_FILE}" <<EOF
 export DISPLAY='${DISPLAY}'
 export NO_AT_BRIDGE='${NO_AT_BRIDGE}'
