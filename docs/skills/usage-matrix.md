@@ -8,14 +8,14 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 
 ## Always-on core and review
 
-- [ ] `rust-router` — route every Rust design/error/code question through the three-layer router. Phase 1 gate.
-- [ ] `rust-skills` — 268-rule category index; scan task categories and cite rule ids in review. Phase 1 gate.
-- [ ] `rust-best-practices` — idiomatic API, error, async, docs and Cargo practices. Phase 1 gate.
-- [ ] `rust-core` — core implementation checklist. Phase 1 gate.
-- [ ] `coding-guidelines` — naming, formatting, clippy/rustfmt conventions. Phase 1 gate.
-- [ ] `rust-review` — prioritized review report for each Rust slice before acceptance. Phase 1 gate.
-- [ ] `m15-anti-pattern` — anti-pattern scan during review. Phase 1 gate.
-- [ ] `general-security` — secret/unsafe audit of Rust code and repo. Phase 1 gate.
+- [x] `rust-router` — `applied`: routed Phase 1 backend architecture through L3 (`domain-web`, `domain-cloud-native`, `domain-cli`) -> L2 (`m13-domain-error`, `m15-anti-pattern`) -> L1 (`m05-type-driven`, `m06-error-handling`, `m07-concurrency`); Rust 2024 + MSRV 1.85 configured in `Cargo.toml`.
+- [x] `rust-skills` — `applied`: workspace deps/lints (`Cargo.toml`), `thiserror` error types, `BTreeMap` deterministic JSON output, `#[must_use]` and doc comments across `crates/backplane-{domain,platform,control,agent}`.
+- [x] `rust-best-practices` — `applied`: `unsafe_code = "forbid"`, `missing_docs = "warn"`, redacted `Debug` on secrets (`crates/backplane-control/src/config.rs`, `crates/backplane-agent/src/config.rs`), `FromStr`/`Display` impls (`crates/backplane-domain/src/state.rs`).
+- [x] `rust-core` — `applied`: idiomatic safe Rust implementation across all four workspace crates (`crates/backplane-{domain,platform,control,agent}`).
+- [x] `coding-guidelines` — `applied`: Rust naming conventions (no `get_` getters, `as_str`/`from_str`), `format!` over string `+`, `///`/`//!` docs across all crates.
+- [x] `rust-review` — `applied`: pre-handoff self-review caught MSRV 1.85 `let_chains` risk, `clippy::collapsible_if`, `too_many_arguments` (`HeartbeatContext`), and stale-node instance degradation semantics.
+- [x] `m15-anti-pattern` — `applied`: eliminated production `unwrap()`/`expect()`, avoided `HashMap` iteration order in API models, avoided `std::env::set_var` via lookup closures (`crates/backplane-control/src/config.rs`).
+- [x] `general-security` — `applied`: `unsafe_code = "forbid"`, constant-time auth checks with `subtle` (`crates/backplane-control/src/auth.rs`), fail-closed auth startup, secret redaction in `Debug`/logs, container ID validation (`crates/backplane-platform/src/podman.rs`).
 - [ ] `general-debug` — systematic logic-error isolation when tests fail. Phase 1 as needed.
 - [ ] `general-syntax` — compiler/syntax error triage. Phase 1 as needed.
 - [ ] `lint-hunter` — clippy/compiler error tracing. Phase 1 as needed.
@@ -26,21 +26,21 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 - [ ] `m02-resource` — Box/Rc/Arc/Weak and heap ownership choices. Phase 1.
 - [ ] `m03-mutability` — interior mutability and borrow conflicts. Phase 1.
 - [ ] `m04-zero-cost` — generics/traits/static vs dynamic dispatch for store and clients. Phase 1.
-- [ ] `m05-type-driven` — newtypes/type-state/illegal-state prevention in IDs, paths, resource specs. Phase 1.
-- [ ] `m06-error-handling` — Result/Option, thiserror/anyhow boundaries, no panic on runtime data. Phase 1.
-- [ ] `m07-concurrency` — tokio tasks, Send/Sync, locks, cancellation in control plane and agent. Phase 1.
+- [x] `m05-type-driven` — `applied`: `InstanceId` newtype, explicit `InstanceState`/`HealthStatus`/`NodeStatus`/`OsFamily`/`SupportTier`/`RuntimeKind`/`RuntimeEndpoint` enums (`crates/backplane-domain/src/{model,state,platform}.rs`, `crates/backplane-platform/src/types.rs`).
+- [x] `m06-error-handling` — `applied`: typed `thiserror` error hierarchies (`DomainError`, `PlatformError`, `ConfigError`, `StoreError`, `ControlError`, `AgentError`) mapped cleanly at boundaries; no production `unwrap()`/`expect()`.
+- [x] `m07-concurrency` — `applied`: `Send + Sync` platform/runtime traits, Tokio async HTTP + Unix socket I/O with timeouts, short non-awaiting locks in `FakeRuntime`, graceful shutdown via `tokio::select!`.
 - [ ] `m09-domain` — aggregates, invariants, value objects for Node/Instance/DesiredState. Phase 1.
 - [ ] `m10-performance` — allocation, cache and hot-path reviews; baseline budgets. Phase 1 budget, Phase 2 benchmark.
 - [ ] `m11-ecosystem` — crate selection, features, workspace dependency policy. Phase 1.
 - [ ] `m12-lifecycle` — connection pools, cleanup, RAII guards, graceful shutdown. Phase 1.
-- [ ] `m13-domain-error` — error hierarchy, retry/backoff/transient vs permanent classification. Phase 1.
+- [x] `m13-domain-error` — `applied`: categorized API boundary errors (`crates/backplane-control/src/error.rs`) and transient vs permanent `AgentError::is_retryable()` with capped exponential backoff (`crates/backplane-agent/src/{error,report}.rs`).
 - [ ] `m14-mental-model` — document ownership/concurrency mental model for maintainers. Phase 1 docs.
 
 ## Domain and application
 
-- [ ] `domain-web` — axum/HTTP/API/auth/middleware/WebSocket design. Phase 1.
-- [ ] `domain-cloud-native` — agent/container/observability/deployment design. Phase 1.
-- [ ] `domain-cli` — `backplane-agent` CLI flags, config, signals and exit codes. Phase 1.
+- [x] `domain-web` — `applied`: stateless Axum handlers with `State<AppState>`, JSON `IntoResponse` errors, Basic/Bearer Tower middleware, `TraceLayer`, and security/cache headers (`crates/backplane-control/src/`).
+- [x] `domain-cloud-native` — `applied`: 12-factor env configuration, `/healthz` liveness route, structured `tracing` logs, SIGINT/SIGTERM graceful shutdown, ADR 0002 platform capability reporting (`crates/backplane-{platform,control,agent}`).
+- [x] `domain-cli` — `applied`: `clap` derive CLI + `BACKPLANE_*` env layering, explicit config validation, stderr error reporting, and non-zero `ExitCode` on `--once`/startup failure (`crates/backplane-agent/src/{config,main}.rs`, `crates/backplane-control/src/bin/backplane-openapi.rs`).
 - [ ] `domain-embedded` — N/A for Phase 1 server/agent; explicit check for no `no_std`/embedded assumptions.
 - [ ] `domain-fintech` — N/A for Phase 1 (no money/decimal ledger); re-check when billing arrives.
 - [ ] `domain-iot` — N/A for Phase 1 (no MQTT/sensor edge); re-check if edge devices join.
@@ -48,7 +48,7 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 
 ## Safety, testing and tooling
 
-- [ ] `unsafe-checker` — every phase: verify no unsafe/FFI or review any unsafe introduced. Phase 1 audit.
+- [x] `unsafe-checker` — `applied`: audited all four crates for zero `unsafe` blocks/FFI and enforced `[workspace.lints.rust] unsafe_code = "forbid"` in `Cargo.toml`.
 - [ ] `cargo-fuzz` — protocol/parser fuzz target plan; exercise in Phase 2 when agent protocol stabilizes. Phase 2.
 - [ ] `rust-learner` — verify versions/APIs of chosen crates (axum, utoipa, sqlx, rust-embed). Phase 1 dependency task.
 - [ ] `rust-deps-visualizer` — dependency graph review before merge. Phase 1.
@@ -71,9 +71,10 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 
 ## Packaging and process skills
 
-- [ ] `rust-sveltekit-single-binary` — packaging the SvelteKit build in the Rust binary, OpenAPI/SDK generation, embed fallback and drift checks. Phase 1 gate (not one of the 51 Rust skills; vendored separately).
+- [x] `rust-sveltekit-single-binary` — `applied`: `utoipa` + `utoipa-axum` OpenAPI export (`backplane-openapi`), `rust-embed` static asset serving and extension-aware SPA fallback mounted after API routes (`crates/backplane-control/src/{openapi,static_assets}.rs`), and `scripts/{build-web,gen-sdk,check}.sh`.
 - [x] `shadcn-dense-ui-theme` — dense UI, shadcn-svelte boundaries, all-component inventory requirement. Imported 2026-12-29.
 
 ## Phase log
 
 - 2026-12-29: snapshot imported; 51 Rust skills linked; no phase accepted yet.
+- 2026-12-29: Phase 1 backend/platform/agent Rust foundation pass applied 16 Rust skills + `rust-sveltekit-single-binary`; awaiting Hermes build/test verification and Phase 1 frontend pass.

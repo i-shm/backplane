@@ -1,0 +1,17 @@
+[Unit]
+Description=Backplane node agent (pangolin)
+After=network-online.target backplane-control.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/somhairle/backplane
+EnvironmentFile=/home/somhairle/backplane/agent.env
+ExecStart=/home/somhairle/backplane/bin/backplane-agent
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

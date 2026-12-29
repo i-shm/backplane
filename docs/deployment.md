@@ -1,0 +1,105 @@
+# Backplane deployment (Phase 1)
+
+This is the production deployment used for the Phase 1 read-only slice on `pangolin` (Linux). Phase 1 is **read-only** and uses pilot Basic auth for the console/API and a Bearer token for the node agent. Do not expose it without TLS + the configured auth, and replace pilot auth with OIDC/RBAC in Phase 3.
+
+## Host prerequisites
+
+- Linux x86_64/arm64, Rust toolchain, `pnpm`/Node for building the embedded UI.
+- Rootless Podman with the user API socket enabled:
+
+```bash
+systemctl --user enable --now podman.socket
+```
+
+- A user with lingering enabled so user services survive logout/reboot.
+- Port `8787` reachable only from trusted networks or a tunnel; `BACKPLANE_BIND=0.0.0.0:8787` is a LAN pilot setting.
+
+## Build
+
+```bash
+# Web: static SPA embedded into the Rust binary
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web check
+pnpm --dir web build
+bash scripts/gen-sdk.sh
+
+# Rust release binaries
+cargo build --release -p backplane-control -p backplane-agent
+```
+
+The control-plane binary embeds `web/build` at compile time. Rebuild `backplane-control` after any web or CSP/static change.
+
+## Layout on the host
+
+```text
+/home/somhairle/backplane/
+  bin/backplane-control
+  bin/backplane-agent
+  backplane.env       # 0600, control-plane config (Basic admin + agent token)
+  agent.env           # 0600, agent config (control URL + token + node identity)
+  data/backplane.db   # SQLite (WAL)
+  logs/
+```
+
+## Environment
+
+`backplane.env` (mode 0600):
+
+```dotenv
+BACKPLANE_BIND=0.0.0.0:8787
+BACKPLANE_DATABASE_URL=sqlite:///home/somhairle/backplane/data/backplane.db
+BACKPLANE_ADMIN_USER=admin
+BACKPLANE_ADMIN_PASSWORD=<random>
+BACKPLANE_AGENT_TOKEN=<random>
+```
+
+`agent.env` (mode 0600):
+
+```dotenv
+BACKPLANE_CONTROL_URL=http://127.0.0.1:8787
+BACKPLANE_AGENT_TOKEN=<same token as control plane>
+BACKPLANE_NODE_ID=<uuid>
+BACKPLANE_NODE_NAME=pangolin
+BACKPLANE_PODMAN_SOCKET=/run/user/1000/podman/podman.sock
+BACKPLANE_INTERVAL_SECS=15
+```
+
+Never commit these files or print secret values.
+
+## Services
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/backplane-control.service deploy/systemd/backplane-agent.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now backplane-control.service backplane-agent.service
+systemctl --user status backplane-control.service backplane-agent.service --no-pager
+journalctl --user -u backplane-control.service -u backplane-agent.service -n 50 --no-pager
+```
+
+## Verification
+
+With credentials supplied by the operator (do not print the password in logs):
+
+```bash
+# Health and fleet API (Basic auth for fleet; /healthz is public)
+curl -fsS http://127.0.0.1:8787/healthz
+curl -fsS -u "$BACKPLANE_ADMIN_USER:$BACKPLANE_ADMIN_PASSWORD" http://127.0.0.1:8787/api/v1/fleet
+
+# Browser
+# http://<host>:8787/              fleet dashboard
+# http://<host>:8787/system/components  all 62 shadcn-svelte components regardless of API
+# http://<host>:8787/instances/<id>     read-only instance detail
+```
+
+The fleet should list the node `pangolin` as `online` and containers discovered through the rootless Podman socket. A node with no heartbeat for 30 seconds becomes `offline`.
+
+## CSP and auth notes
+
+- Static HTML responses receive a CSP whose `script-src` includes SHA-256 hashes of inline scripts extracted from the embedded `index.html` (SvelteKit's bootstrap). Rebuild `backplane-control` whenever `web/build` changes.
+- Basic auth is a Phase 1 pilot gate for both console and API. Keep the service on a trusted network or behind a TLS tunnel; do not put Cloudflare Access in front of Hermes instance URLs (the console itself may be behind a tunnel with TLS).
+- The control plane never proxies Hermes user chat traffic.
+
+## Rollback
+
+Stop the user services and restore the previous binary and database copy. SQLite migrations are additive; keep a copy of `data/backplane.db` before upgrades.

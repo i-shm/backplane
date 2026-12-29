@@ -1,0 +1,17 @@
+[Unit]
+Description=Backplane control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/somhairle/backplane
+EnvironmentFile=/home/somhairle/backplane/backplane.env
+ExecStart=/home/somhairle/backplane/bin/backplane-control
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
