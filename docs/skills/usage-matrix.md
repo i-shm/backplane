@@ -69,6 +69,11 @@ The matrix is a phase gate: before a phase is accepted, every row is updated. No
 - [ ] `core-dynamic-skills` — internal crate-skill management; invoke only when explicitly syncing crate skills.
 - [ ] `core-fix-skill-docs` — internal skill-doc maintenance; N/A unless fixing generated skill docs.
 
+## Packaging and process skills
+
+- [ ] `rust-sveltekit-single-binary` — packaging the SvelteKit build in the Rust binary, OpenAPI/SDK generation, embed fallback and drift checks. Phase 1 gate (not one of the 51 Rust skills; vendored separately).
+- [x] `shadcn-dense-ui-theme` — dense UI, shadcn-svelte boundaries, all-component inventory requirement. Imported 2026-12-29.
+
 ## Phase log
 
 - 2026-12-29: snapshot imported; 51 Rust skills linked; no phase accepted yet.

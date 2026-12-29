@@ -7,6 +7,7 @@ This repository is at the **planning and skill-bootstrap stage**. Application co
 ## Documents
 
 - [Product and architecture spec](docs/specs/backplane-product-spec.md)
+- [Platform abstraction and OS tiers (ADR 0002)](docs/adr/0002-platform-abstraction.md)
 - [Phase 1 implementation plan](docs/superpowers/plans/2026-12-29-backplane-phase-1-foundation.md)
 - [Agent constraints](AGENTS.md)
 - [Skill inventory](docs/skills/README.md)

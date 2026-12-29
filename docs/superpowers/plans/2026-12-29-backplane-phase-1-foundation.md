@@ -19,6 +19,7 @@
 - All official shadcn-svelte components must be installed with `pnpm dlx shadcn-svelte@latest add --all` (Chart included) during frontend bootstrap, then listed in `docs/ui/component-usage.md` and reachable in `/system/components` and/or real product screens. Do not use fake marketing pages.
 - `$lib/components/ui/**` is vendored source; business code imports only `$lib/components/app/*` and `$lib/components/patterns/*`. Do not introduce TanStack Form, TanStack Router or React.
 - All 51 Rust skills stay linked under `.agents/skills/`; consult `rust-router`, `rust-skills`, `rust-best-practices`, `rust-core`, `coding-guidelines` and relevant focused skills; update `docs/skills/usage-matrix.md` after each phase.
+- Platform abstraction is mandatory (`docs/adr/0002-platform-abstraction.md`): OS-specific code only in `backplane-platform`; business crates must not branch on `cfg!(target_os)`. Linux/macOS are Tier 1, Windows/FreeBSD Tier 2. Every heartbeat reports a platform capability block.
 - No secrets, `.env*`, real patient data or repository-external files in generated code/tests.
 - Build must be reproducible offline after dependencies are installed: web build first, then Rust embed; `scripts/check.sh` regenerates OpenAPI/SDK and fails on diff.
 
@@ -36,6 +37,12 @@
 Cargo.toml                                  workspace
 rust-toolchain.toml                         stable toolchain pin
 crates/backplane-domain/src/lib.rs          shared types, InstanceState mapping, API errors
+crates/backplane-platform/src/lib.rs        HostPlatform traits, capabilities, paths, tiers
+crates/backplane-platform/src/linux.rs      Tier 1 Linux adapter (rootless Podman/systemd)
+crates/backplane-platform/src/macos.rs      Tier 1 macOS detection/paths/launchd adapter
+crates/backplane-platform/src/windows.rs    Tier 2 capability stub/adapter
+crates/backplane-platform/src/freebsd.rs    Tier 2 capability stub/adapter
+crates/backplane-platform/src/fake.rs       deterministic test platform/runtime
 crates/backplane-control/src/main.rs        server entrypoint + config
 crates/backplane-control/src/lib.rs         router assembly, AppState
 crates/backplane-control/src/config.rs      env config
@@ -107,6 +114,34 @@ pub struct ApiErrorBody { pub error: ApiErrorDetail }
 
 **Verification:** `cargo test -p backplane-domain` passes.
 
+### Task 2B: Platform abstraction crate and Tier 1 Linux adapter
+
+**Files:** `crates/backplane-platform/src/{lib.rs,capabilities.rs,paths.rs,endpoint.rs,linux.rs,macos.rs,windows.rs,freebsd.rs,fake.rs}`, `Cargo.toml`, unit tests.
+
+**Interfaces (see ADR 0002 for full contract):**
+
+```rust
+pub enum OsFamily { Linux, Macos, Windows, Freebsd, Unknown }
+pub enum SupportTier { Tier1, Tier2, Unsupported }
+pub enum RuntimeKind { PodmanRootless, PodmanMachine, PodmanWsl2, PodmanRemote }
+pub trait HostPlatform: Send + Sync {
+    fn capabilities(&self) -> PlatformCapabilities;
+    fn paths(&self) -> &PlatformPaths;
+    fn runtime(&self) -> Arc<dyn ContainerRuntime>;
+    fn service_manager(&self) -> Arc<dyn ServiceManager>;
+    fn ingress(&self) -> Arc<dyn IngressConnector>;
+}
+pub fn detect_platform() -> Arc<dyn HostPlatform>;
+```
+
+- [ ] Implement `PlatformCapabilities` with `os`, `arch`, `tier`, `runtime_kinds`, `runtime_kind`, `runtime_version`, `service_manager`, `ingress_kind`, `capabilities`, `limitations`; all serializable and included in heartbeat.
+- [ ] Implement `HostPlatform`/`ContainerRuntime`/`ServiceManager`/`IngressConnector`/`SystemProbe` trait boundaries and `RuntimeEndpoint` (`UnixSocket`, `NamedPipe`, `TcpTls`, `Ssh`).
+- [ ] Implement **Linux Tier 1** adapter: XDG paths, `/proc`/`/sys` host facts, rootless Podman socket discovery (`$XDG_RUNTIME_DIR/podman/podman.sock` or configured), systemd user/Quadlet service metadata; no shell.
+- [ ] Implement macOS Tier 1 detection/paths (launchd, Application Support, Podman machine endpoint descriptor) without requiring Podman machine in unit tests; Windows/FreeBSD adapters report their tier and documented limitation descriptors only in Phase 1 (do not claim full runtime support).
+- [ ] Implement `FakePlatform`/`FakeRuntime` for agent/control tests; tests assert tier descriptions and endpoint serialization. Agent uses `HostPlatform`/`ContainerRuntime`, not a private Podman trait.
+
+**Verification:** `cargo test -p backplane-platform` passes; Linux detection test runs with temp paths; no OS-specific code exists outside this crate.
+
 ### Task 3: Control-plane storage and migrations
 
 **Files:** `crates/backplane-control/migrations/0001_init.sql`, `src/db.rs`, `src/config.rs`, `tests/store.rs`.
@@ -171,10 +206,10 @@ pub trait PodmanClient: Send + Sync {
 }
 ```
 
-- Implement HTTP/1.1 GET over `tokio::net::UnixStream` (`hyper` + `hyper-util`) for `/v4.0.0/libpod/version` and `/v4.0.0/libpod/containers/json?all=true`; parse only required JSON fields with serde; no shell.
-- `build_heartbeat(node_id, node_name, cpu/mem from `/proc`, podman version, containers)` -> `AgentHeartbeat` with `ReportedContainer` mapping names/images/status/ports/health.
+- Implement Podman REST over `RuntimeEndpoint` from `backplane-platform` (`hyper`/`http-body-util`; Unix socket on Linux); `version` and `containers` use Podman REST paths; no shell.
+- `build_heartbeat(node_id, node_name, host facts, runtime version, PlatformCapabilities, containers)` -> `AgentHeartbeat` with `ReportedContainer` mapping names/images/status/ports/health; include the `platform` block in every heartbeat.
 - Run loop posts heartbeat every interval, retries with exponential backoff capped at 60s, logs with tracing; `--once` exits after one attempt with non-zero on failure.
-- Unit tests use a fake `PodmanClient` and local tiny Unix HTTP fixture; integration test runs `--once` against a local axum mock control server and asserts POST body + Bearer header. Use a fixed UUID fixture and no real containers.
+- Unit tests use `FakePlatform`/`FakeRuntime` and a local tiny Unix HTTP fixture; integration test runs `--once` against a local axum mock control server and asserts POST body + Bearer header. Use a fixed UUID fixture and no real containers.
 
 **Verification:** `cargo test -p backplane-agent` passes; `cargo run -p backplane-agent -- --help` shows flags.
 
@@ -243,6 +278,7 @@ plugins: [
 
 - [ ] Run the complete check pipeline; fix only failures in this plan’s scope. Report honestly if a check cannot run (dependency/network) instead of marking it passed.
 - [ ] Update `docs/skills/usage-matrix.md` for Phase 1: mark applied/triggered skills with evidence paths; record explicit `N/A` for unused domain skills with reason. All 51 rows remain present.
-- [ ] Final acceptance: single binary serves embedded UI + API; fleet endpoint returns fixture/heartbeat state; dashboard and component catalog render; OpenAPI/SDK drift check passes; all component inventory accounted for.
+- [ ] Add a Phase 1 platform acceptance note: Linux adapter tested; macOS detection/path tests; Windows/FreeBSD capability manifests compile; `docs/skills/usage-matrix.md` updated (especially `domain-cloud-native`, `m05-type-driven`, `m13-domain-error`).
+- [ ] Final acceptance: single binary serves embedded UI + API; fleet endpoint returns fixture/heartbeat state including platform block; dashboard and component catalog render; OpenAPI/SDK drift check passes; all component inventory accounted for.
 
 **Verification:** `scripts/check.sh` passes or has a written, itemized failure report.

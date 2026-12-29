@@ -6,6 +6,7 @@ This directory vendors the skills that coding agents must consult while working 
 
 - `docs/skills/rust/` — all 51 skills from `~/.hermes/skills/rust/` (Rust core, m01–m15, domain, general, LSP, fuzz, unsafe, internal support).
 - `docs/skills/shadcn-dense-ui-theme/` — the user's dense shadcn-svelte workbench rules.
+- `docs/skills/rust-sveltekit-single-binary/` — packaging SvelteKit UI into a Rust binary (utoipa/OpenAPI/Hey API/rust-embed), from `~/.hermes/skills/software-development/`.
 - `docs/skills/superpowers/` — process skills copied from `~/.hermes/plugins/superpowers/skills/` (TDD, debugging, plans, verification, code review).
 
 ## Rules

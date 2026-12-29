@@ -75,6 +75,14 @@ Hermes official `-desktop` image per instance
 - Install/update the cloudflared connector route for the node and report connection health.
 - Support Linux x86_64/arm64 first; rootless Podman user services and lingering.
 
+### Platform abstraction and support tiers
+
+See `docs/adr/0002-platform-abstraction.md` for the detailed contract. All OS-specific code lives in the `backplane-platform` crate behind `HostPlatform`, `ContainerRuntime`, `ServiceManager`, `IngressConnector` and `SystemProbe` traits; control-plane business logic never branches on `cfg!(target_os)`.
+
+- **Tier 1:** Linux (x86_64/arm64) and macOS. Full support, release-gated builds/tests and smoke path. Linux uses rootless Podman + systemd user/Quadlet; macOS uses Podman machine (Linux VM) + launchd.
+- **Tier 2:** Windows and FreeBSD. Build/check and a documented subset; not release-gating. Windows uses WSL2/Podman machine + Windows SCM; FreeBSD uses a Linux VM/remote Podman endpoint + rc.d/daemon.
+- Heartbeats report a `platform` capability block (os, arch, tier, runtime kind/version, service manager, ingress, limits). The control plane stores it, exposes it in the fleet API and fails closed when a node cannot satisfy an instance requirement.
+
 ## 4. Domain model
 
 Phase 1 entities (SQLite; UUID/opaque ids; timestamps UTC):
