@@ -21,6 +21,13 @@ const MAX_ERROR_BODY_LEN: usize = 256;
 const MAX_CPUS: f64 = 1024.0;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
 
+/// Explicit container command for Backplane-managed Hermes gateway containers.
+///
+/// Hermes images default to the interactive `hermes` CLI when no `Cmd` is passed, which exits
+/// immediately in non-TTY containers. Passing `["gateway", "run"]` explicitly avoids relying on
+/// image defaults and starts the headless gateway on [`HERMES_GATEWAY_PORT`].
+pub const HERMES_GATEWAY_CMD: &[&str] = &["gateway", "run"];
+
 /// Podman container runtime client communicating over a [`RuntimeEndpoint`].
 #[derive(Debug, Clone)]
 pub struct PodmanRuntime {
@@ -374,6 +381,8 @@ struct CompatHostConfig {
 struct CompatCreateContainerRequest {
     #[serde(rename = "Image")]
     image: String,
+    #[serde(rename = "Cmd")]
+    cmd: &'static [&'static str],
     #[serde(rename = "Env")]
     env: Vec<String>,
     #[serde(rename = "ExposedPorts")]
@@ -418,6 +427,9 @@ fn cpus_to_nano_cpus(cpus: Option<f64>) -> Result<Option<u64>, PlatformError> {
 }
 
 /// Builds the Docker-compatible `/v4.0.0/containers/create` JSON body from [`CreateContainerSpec`].
+///
+/// Explicitly serializes `"Cmd"` as [`HERMES_GATEWAY_CMD`] (`["gateway", "run"]`) because
+/// Backplane creates Hermes gateway containers and must not rely on image defaults.
 pub(crate) fn build_create_container_body(
     spec: &CreateContainerSpec,
 ) -> Result<Vec<u8>, PlatformError> {
@@ -440,6 +452,7 @@ pub(crate) fn build_create_container_body(
 
     let body = CompatCreateContainerRequest {
         image: spec.image.clone(),
+        cmd: HERMES_GATEWAY_CMD,
         env,
         exposed_ports,
         labels: spec.labels.clone(),
@@ -772,6 +785,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
 
         assert_eq!(parsed["Image"], "ghcr.io/hermes/hermes-desktop:latest");
+        assert_eq!(parsed["Cmd"], serde_json::json!(["gateway", "run"]));
         assert_eq!(parsed["Env"], serde_json::json!(["HERMES_ENV=pilot"]));
         assert_eq!(parsed["ExposedPorts"]["9120/tcp"], serde_json::json!({}));
         assert_eq!(parsed["Labels"][LABEL_MANAGED], LABEL_MANAGED_TRUE);
@@ -794,6 +808,56 @@ mod tests {
         assert_eq!(parsed["HostConfig"]["Memory"], 2_147_483_648_u64);
         assert_eq!(parsed["HostConfig"]["NanoCpus"], 1_500_000_000_u64);
         assert_eq!(parsed["HostConfig"]["ShmSize"], 67_108_864_u64);
+    }
+
+    #[test]
+    fn create_payload_always_explicitly_sets_hermes_gateway_cmd() {
+        let minimal_spec = CreateContainerSpec {
+            name: "hermes-minimal".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                (
+                    LABEL_INSTANCE_ID.to_owned(),
+                    "11111111-2222-3333-4444-555555555555:hermes-minimal".to_owned(),
+                ),
+                (
+                    LABEL_NODE_ID.to_owned(),
+                    "11111111-2222-3333-4444-555555555555".to_owned(),
+                ),
+            ]),
+            env: BTreeMap::new(),
+            host_port: 19126,
+            data_dir: PathBuf::from("/var/lib/backplane/instances/hermes-minimal"),
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+        };
+
+        let bytes = build_create_container_body(&minimal_spec).expect("build create body");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        let obj = parsed
+            .as_object()
+            .expect("create payload must serialize as a JSON object");
+
+        // Regression guard: Hermes images default to interactive `hermes` when Cmd is omitted,
+        // which exits immediately in non-TTY containers. Cmd must be explicit and exact.
+        let cmd = obj
+            .get("Cmd")
+            .expect("create payload must explicitly include the \"Cmd\" key");
+        let args: Vec<&str> = cmd
+            .as_array()
+            .expect("\"Cmd\" must be a JSON array")
+            .iter()
+            .map(|value| value.as_str().expect("each \"Cmd\" entry must be a string"))
+            .collect();
+        let expected: &[&str] = &["gateway", "run"];
+        assert_eq!(
+            args.as_slice(),
+            expected,
+            "Backplane-managed Hermes containers must run `gateway run`, got {args:?}"
+        );
+        assert_eq!(HERMES_GATEWAY_CMD, expected);
     }
 
     #[test]
@@ -1068,6 +1132,7 @@ mod tests {
         );
         let create_json: serde_json::Value =
             serde_json::from_str(&captured[0].1).expect("parse create body");
+        assert_eq!(create_json["Cmd"], serde_json::json!(["gateway", "run"]));
         assert_eq!(create_json["Labels"][LABEL_MANAGED], LABEL_MANAGED_TRUE);
         assert!(
             captured

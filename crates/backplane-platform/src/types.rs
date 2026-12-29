@@ -130,7 +130,11 @@ pub struct RuntimeContainer {
     pub labels: BTreeMap<String, String>,
 }
 
-/// Typed specification for creating a Backplane-managed Hermes container.
+/// Typed specification for creating a Backplane-managed Hermes gateway container.
+///
+/// Backplane currently provisions Hermes gateway containers only, so runtime adapters explicitly
+/// pass [`crate::podman::HERMES_GATEWAY_CMD`] (`["gateway", "run"]`) as part of the creation
+/// contract rather than accepting arbitrary user-supplied commands or relying on image defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateContainerSpec {
     /// Container name (`[a-z0-9][a-z0-9-]{0,30}`).
