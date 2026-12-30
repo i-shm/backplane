@@ -29,6 +29,7 @@ use crate::archive::{
 use crate::config::AgentConfig;
 
 const HERMES_EXEC_USER: &str = "hermes";
+const HERMES_EXEC_PATH: &str = "/opt/hermes/bin/hermes";
 const CONTAINER_DATA_MOUNT: &str = "/opt/data";
 const MAX_EXEC_STDERR_DETAIL_LEN: usize = 256;
 
@@ -643,7 +644,7 @@ async fn provision_webapp(
         (
             "config set webapp.enabled",
             vec![
-                "hermes".to_owned(),
+                HERMES_EXEC_PATH.to_owned(),
                 "config".to_owned(),
                 "set".to_owned(),
                 "webapp.enabled".to_owned(),
@@ -653,7 +654,7 @@ async fn provision_webapp(
         (
             "config set webapp.host",
             vec![
-                "hermes".to_owned(),
+                HERMES_EXEC_PATH.to_owned(),
                 "config".to_owned(),
                 "set".to_owned(),
                 "webapp.host".to_owned(),
@@ -663,7 +664,7 @@ async fn provision_webapp(
         (
             "config set webapp.port",
             vec![
-                "hermes".to_owned(),
+                HERMES_EXEC_PATH.to_owned(),
                 "config".to_owned(),
                 "set".to_owned(),
                 "webapp.port".to_owned(),
@@ -676,7 +677,7 @@ async fn provision_webapp(
         config_steps.push((
             "config set webapp.public_url",
             vec![
-                "hermes".to_owned(),
+                HERMES_EXEC_PATH.to_owned(),
                 "config".to_owned(),
                 "set".to_owned(),
                 "webapp.public_url".to_owned(),
@@ -704,7 +705,7 @@ async fn provision_webapp(
         expected_instance_id,
         "webapp password",
         vec![
-            "hermes".to_owned(),
+            HERMES_EXEC_PATH.to_owned(),
             "webapp".to_owned(),
             "password".to_owned(),
             "--username".to_owned(),
@@ -738,7 +739,7 @@ async fn probe_runtime_metadata(
 
     if version.is_none() {
         let probe_spec = ExecSpec {
-            cmd: vec!["hermes".to_owned(), "--version".to_owned()],
+            cmd: vec![HERMES_EXEC_PATH.to_owned(), "--version".to_owned()],
             user: Some(HERMES_EXEC_USER.to_owned()),
             stdin: None,
         };
@@ -2430,16 +2431,16 @@ mod tests {
         assert_eq!(exec_calls.len(), 5);
         assert_eq!(
             exec_calls[0].cmd,
-            vec!["hermes", "config", "set", "webapp.enabled", "true"]
+            vec![HERMES_EXEC_PATH, "config", "set", "webapp.enabled", "true"]
         );
         assert_eq!(exec_calls[0].user.as_deref(), Some("hermes"));
         assert_eq!(
             exec_calls[1].cmd,
-            vec!["hermes", "config", "set", "webapp.host", "0.0.0.0"]
+            vec![HERMES_EXEC_PATH, "config", "set", "webapp.host", "0.0.0.0"]
         );
         assert_eq!(
             exec_calls[2].cmd,
-            vec!["hermes", "config", "set", "webapp.port", "9120"]
+            vec![HERMES_EXEC_PATH, "config", "set", "webapp.port", "9120"]
         );
         assert_eq!(
             exec_calls[3].cmd,
