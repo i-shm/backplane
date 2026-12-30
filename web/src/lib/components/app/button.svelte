@@ -15,7 +15,7 @@
 
 <UiButton
 	bind:ref
-	class={cn('rounded-none shadow-none', className)}
+	class={cn('bp-transition rounded-none font-medium shadow-none', className)}
 	{...restProps}
 >
 	{@render children?.()}

@@ -31,18 +31,20 @@
 	<Select.Trigger
 		aria-label={ariaLabel}
 		class={cn(
-			'h-9 w-full min-w-0 rounded-none bg-background text-xs shadow-none md:h-7 md:w-auto md:min-w-32',
+			'bp-transition h-9 w-full min-w-0 rounded-none border-border bg-background font-mono text-[11px] text-foreground shadow-none focus-visible:border-primary md:h-7 md:w-auto md:min-w-32',
 			className
 		)}
 	>
 		<span class="truncate">{selectedLabel}</span>
 	</Select.Trigger>
-	<Select.Content class="max-w-[calc(100vw-1rem)] rounded-none shadow-none">
+	<Select.Content
+		class="max-w-[calc(100vw-1rem)] rounded-none border border-border bg-popover ring-0 shadow-none"
+	>
 		{#each options as option (option.value)}
 			<Select.Item
 				value={option.value}
 				label={option.label}
-				class="min-h-10 rounded-none text-xs md:min-h-0"
+				class="min-h-10 rounded-none font-mono text-[11px] md:min-h-0"
 			>
 				{option.label}
 			</Select.Item>

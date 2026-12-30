@@ -16,6 +16,9 @@
 <UiTextarea
 	bind:ref
 	bind:value
-	class={cn('min-h-16 rounded-none bg-background text-xs shadow-none', className)}
+	class={cn(
+		'bp-transition min-h-16 rounded-none border-border bg-background text-xs text-foreground placeholder:text-muted-foreground/80 shadow-none focus-visible:border-primary focus-visible:ring-1 focus-visible:ring-primary/40',
+		className
+	)}
 	{...restProps}
 />

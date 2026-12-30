@@ -17,7 +17,10 @@
 <UiBadge
 	bind:ref
 	{variant}
-	class={cn('rounded-none px-1.5 py-0 text-[11px] font-medium tabular-nums', className)}
+	class={cn(
+		'rounded-none border-border px-1.5 py-0 font-mono text-[10px] font-medium tracking-[0.04em] tabular-nums',
+		className
+	)}
 	{...restProps}
 >
 	{@render children?.()}

@@ -1,28 +1,43 @@
 # Backplane Web Console
 
-Svelte 5 + SvelteKit static SPA for the Backplane fleet console. The production build is embedded into the Rust control-plane binary with `rust-embed`; there is no Node server in production.
+Svelte 5 + SvelteKit static SPA for the Backplane fleet console, designed in the **Signal Backplane** hardware-bus visual language. The production build is embedded into the Rust control-plane binary with `rust-embed`; there is no Node server in production.
 
-## Pages
+## Design direction: Signal Backplane
 
-- `/` — fleet operations overview with summary counters (nodes online/offline, total and managed instances, running/stopped and degraded/failed counts), fleet version drift alerts, searchable and filterable instances and nodes views (dense tables on desktop `md+`, stacked touch-friendly cards on mobile `< md`) showing runtime profile badges (`Headless`/`Desktop`), Hermes version, image, short digest with copy/tooltip, image creation time, desktop/computer-use readiness, and version drift warnings, Create Instance dialog (with `Headless`/`Desktop` profile selector and Desktop resource hints), managed lifecycle quick actions, and live job status tracking with ZIP artifact download.
-- `/instances/[id]` — instance detail with a compact overview strip (host node, spec/revision/profile/version, endpoint/ports, freshness), Runtime & Desktop metadata panel (profile, Hermes version, image, copyable digest, image created time, desktop/computer-use readiness, version drift), lifecycle controls (`Start`, `Stop`, `Restart`, `Update Hermes` dialog, `Edit resources` dialog, and unified `Remove` dialog), live job status with admin-only ZIP download (`GET /api/v1/jobs/{id}/artifact`), read-only notices for externally discovered containers, host platform capabilities/limitations, and published ports (table on desktop, stacked cards on mobile).
+- **Surface & color tokens:** Dark-primary matte near-black graphite (`#080A0B`) background, `#0E1113` panels/rails, `#1E2524` 1px hairline borders, `#E7ECE8` primary ink, `#75817B` secondary ink; acid signal green (`#C8FF3D`) for online/selected/primary signal states, amber (`#FFB020`) for warnings/degraded/drift, red (`#FF4D4D`) for danger/offline/failed, and restrained cyan (`#4CE6F2`) for Desktop / Computer-Use accents. A light-graphite theme mode is also available from the shell rail/drawer toggle (`localStorage` key `backplane.theme`).
+- **Geometry & typography:** Flat, shadowless, square-cornered (`0rem`) 1px wireframe panels without decorative gradients, glassmorphism, or glow blobs. Monospace (`SF Mono` / `JetBrains Mono` fallback) for technical labels, slot tags (`NODE 01`, `PORT 19122`, `PROFILE DESKTOP`), digests, and counters; `SF Pro` with `Noto Sans CJK SC` / `PingFang SC` fallback for prose.
+- **Signature bus motif:** Nodes render as interactive hardware **Bus Rails** (`NODE 01`, `NODE 02`, ...); instances render as docked **Modules** with live status LED dots (`bp-led-pulse`, disabled under `prefers-reduced-motion`). Selecting or hovering an instance lights up a 1px acid-green **Signal Trace** linking its host node rail to the docked module.
+
+## Pages & shell
+
+- **App shell (`patterns/app-shell.svelte`):**
+  - **Desktop (`md+`):** 64px left signal rail with geometric Backplane mark + live status LED, `Fleet` and `Activity` navigation (with tooltips), compact `EN`/`中` language switcher, dark/light theme toggle, and phase/status readout; sticky top command bar with `BACKPLANE` wordmark, breadcrumb, live system status ticker, global fleet search input, and primary `Create Instance` command button.
+  - **Activity sheet:** Right slide-over `Sheet` showing active tracked jobs and recent managed-instance job references (`last_job_id`) with inline `JobStatusPanel` inspection and ZIP artifact download.
+- **`/` (Fleet):**
+  - **System Bus Header (`app/fleet-summary.svelte`):** Replaces generic KPI cards with a hardware telemetry header showing large `NODES ONLINE`, `INSTANCES RUNNING`, and `ATTENTION` counters, hairline scale ticks, snapshot freshness, and refresh control.
+  - **Node Bus Rail (`patterns/nodes-table.svelte`):** Interactive host bus rails showing slot ID (`NODE 01`), live LED, status/tier badges, CPU/RAM/disk capacity, OS/arch/runtime version, docked module counts, and heartbeat freshness (or stale `>30s` alert). Clicking a node toggles node-scoped filtering on the Instance Bus; hovering/pinning an instance illuminates its hosting node rail.
+  - **Instance Bus (`patterns/instances-table.svelte`):** Dense bus-docked TanStack Table rows on desktop (`md+`) and touch-friendly module strips on mobile (`< md`), with attention-first sorting (`failed`/`degraded`/`unhealthy`/offline host/version drift raised to the top with a 2px rail marker and `ATTN` tag), live node-to-module **Signal Trace** bar, runtime profile (`Headless`/`Desktop`), Hermes version, drift warnings, copyable short image digest, image creation time, desktop/computer-use status, port/URL tags, and managed lifecycle quick actions (`Start`, `Stop`, `Restart`, `Remove`).
+- **`/instances/[id]` (Instance Detail — Device Panel):**
+  - Device faceplate with large instance name, live pulsing LED, bus path (`NODE 01 // PORT 19122`), and status badges; 5-bay **Spec Rail** (Host Rail, Profile/Version/Revision, Copyable Image Digest/Created, Port/Endpoint, Resources/Sync); dedicated **Desktop & Computer-Use Readout** panel; **Action Command Bar** (`Start`, `Stop`, `Restart`, `Update Hermes`, `Edit resources`, `Remove`, or read-only lock notice for discovered containers); 4-stage **Job Execution Timeline** (`QUEUED` -> `CLAIMED` -> `EXECUTING` -> `COMPLETE`/`FAILED`) with admin-only ZIP artifact download; and tabbed metadata, Host & Platform capabilities/limitations, and Network & Ports views.
+- **Command sheets (Lifecycle dialogs):**
+  - `Create Instance`, `Update Hermes`, `Edit Resources`, and unified `Remove / Archive / Export` dialogs styled as flat Signal Backplane command sheets (`CMD // ...`) backed by Formsnap + Superforms + Zod 4 validation, idempotency keys, typed-name confirmation for permanent deletion, and archive `delete_data` warnings.
 
 ## Mobile responsive layout
 
-The console supports phone viewports (~360–430px wide) using Tailwind CSS responsive utilities without custom JS viewport listeners while preserving the desktop workbench layout:
+The console supports phone viewports (~360–430px wide) using Tailwind CSS responsive utilities with zero horizontal overflow:
 
-- **Navigation shell:** on `< md`, the desktop sidebar collapses into a compact top bar with a localized hamburger button opening a slide-over `Sheet` navigation drawer (auto-closing on route change), brand link, quick `Fleet` link on detail pages, and language switcher.
-- **Dashboard & detail views:** summary counters wrap into a 2-column grid on mobile; wide nodes, instances, and ports tables switch to stacked cards (`md:hidden`) with `>= 44px` touch targets; search/filter controls expand to full width; header and lifecycle action buttons wrap/stack cleanly.
-- **Dialogs:** Create Instance, Update Hermes, Edit Resources, and Remove/Export dialogs clamp to `max-w-[calc(100vw-1rem)]` and `max-h-[calc(100dvh-1rem)]` with scrollable bodies and sticky footers that stack full-width buttons on small screens.
+- **Mobile shell (`< md`):** Desktop 64px left rail is hidden; a compact top brand bar displays `BACKPLANE` + live LED, compact language switcher, and quick `+ New` action. A fixed bottom navigation bar provides `>= 44px` touch targets for `Fleet`, `Activity`, `New`, and `Menu` (opening a slide-over `Sheet` drawer with navigation, language switcher, theme switcher, and bus status).
+- **Responsive data views:** System Bus bays, Node Bus Rails, Instance Bus module strips, Device Spec Rail, and Ports stack cleanly on small viewports with `>= 44px` touch targets; search and filters expand to full width.
+- **Command sheets:** All dialogs clamp to `max-w-[calc(100vw-1rem)]` and `max-h-[calc(100dvh-1rem)]` with scrollable bodies and sticky footers that stack full-width buttons on small screens.
 
 ## Internationalization (i18n)
 
 The console ships with a lightweight, dependency-free i18n layer under `src/lib/i18n/` supporting English (`en`) and Simplified Chinese (`zh-CN`):
 
 - **Locale resolution & persistence:** reads `localStorage` key `backplane.locale` when valid; otherwise falls back to `navigator.language` (`zh*` -> `zh-CN`, all others -> `en`).
-- **Live switching:** both desktop and mobile headers include the language switcher (`app/locale-switcher.svelte`) backed by reactive Svelte 5 `$state` runes (`src/lib/i18n/state.svelte.ts`) that updates all visible copy, removal mode descriptions and security warnings, form validation messages, API/artifact download error mappings, mobile navigation labels, and `document.documentElement.lang` immediately without reloading.
+- **Live switching:** both the desktop 64px rail and mobile header/drawer include the language switcher (`app/locale-switcher.svelte`) backed by reactive Svelte 5 `$state` runes (`src/lib/i18n/state.svelte.ts`) that updates all visible copy, bus labels, removal mode descriptions and security warnings, form validation messages, API/artifact download error mappings, and `document.documentElement.lang` immediately without reloading.
 - **Type safety:** `src/lib/i18n/en.ts` defines the canonical `MessageKey` union and `src/lib/i18n/zh-CN.ts` is checked against `Record<MessageKey, string>`, so missing keys fail `svelte-check`.
-- **Locale-aware formatting:** `src/lib/format.ts` formats numbers, byte capacities (consistent `B`/`KiB`/`MiB`/`GiB`/`TiB` units), timestamps, and relative times with `Intl.NumberFormat`, `Intl.DateTimeFormat`, and `Intl.RelativeTimeFormat`.
+- **Locale-aware formatting:** `src/lib/format.ts` formats numbers, byte capacities (`B`/`KiB`/`MiB`/`GiB`/`TiB`), timestamps, relative times, hardware node slots, and primary port tags.
 
 ## Prerequisites
 
@@ -64,11 +79,11 @@ Regenerate with `bash scripts/gen-sdk.sh` from the repository root. Do not edit 
 ## UI architecture
 
 - `src/lib/components/ui/**` — vendored shadcn-svelte source (all 62 official components remain installed). Do not add business logic or page-specific styles here.
-- `src/lib/components/app/**` — project wrappers (status badges, panels, fleet summary, locale switcher, data table, buttons, inputs, alerts, etc.).
-- `src/lib/components/patterns/**` — composed workbench patterns such as the responsive app shell, fleet tables/cards, lifecycle dialogs (`create-instance-dialog.svelte`, `update-instance-dialog.svelte`, `edit-resources-dialog.svelte`, `remove-instance-dialog.svelte`), and job status panel with ZIP artifact download.
-- `src/lib/state/active-job.svelte.ts` — reactive client state handing off succeeded `archive_instance` jobs when navigating from `/instances/[id]` back to `/` so the Download ZIP action remains immediately accessible.
+- `src/lib/components/app/**` — project wrappers (`status-led`, `status-badge`, `badge`, `panel`, `fleet-summary` System Bus header, `locale-switcher`, `data-table`, `metadata-grid`, `copy-digest`, `button`, `input`, `textarea`, `select-filter`, `alert`, `empty-state`, `skeleton`, `spinner`, `toaster`, `tabs/*`).
+- `src/lib/components/patterns/**` — composed Signal Backplane patterns (`app-shell.svelte`, `nodes-table.svelte` Node Bus Rail, `instances-table.svelte` Instance Bus, `instance-actions-bar.svelte`, `job-status-panel.svelte`, and lifecycle command sheets: `create-instance-dialog.svelte`, `update-instance-dialog.svelte`, `edit-resources-dialog.svelte`, `remove-instance-dialog.svelte`).
+- `src/lib/state/` — reactive Svelte 5 client state modules: `active-job.svelte.ts` (active job handoff across routes), `fleet-ui.svelte.ts` (top bar search, node bus filter, instance signal trace focus, Activity & Create sheet state), and `theme.svelte.ts` (dark-primary / light-graphite theme persistence).
 - Business routes import only `app/**` and `patterns/**`, never `ui/**` directly.
-- The temporary admin component catalog route was removed from the product UI; see [the component usage matrix](../docs/ui/component-usage.md) for the current inventory of all 62 vendored components and their active product usage.
+- See [the component usage matrix](../docs/ui/component-usage.md) for the full inventory of all 62 vendored components and their active product usage.
 
 Data rules:
 
@@ -76,10 +91,6 @@ Data rules:
 - Tables use `@tanstack/svelte-table` v9 logic with shadcn-svelte `Table` markup.
 - Forms use shadcn-svelte Form + Formsnap + Superforms.
 - SvelteKit owns routing; do not add TanStack Router, React, or SSR/server load functions for app data.
-
-## Theme and density
-
-The console uses the shadcn-svelte `mira` style, neutral base, radius `0rem`; Tailwind CSS 4; SF Pro for Latin/digits with Noto Sans CJK SC/PingFang SC fallback. Keep the interface flat and dense (28–30px controls, 32–36px table rows, 13px body, 12px table/meta, 11px labels) with visible keyboard focus and validation feedback. Avoid decorative gradients, shadows, glass effects, and arbitrary call-site style tokens.
 
 ## Generated files and static assets
 

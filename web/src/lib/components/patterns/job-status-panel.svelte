@@ -1,3 +1,4 @@
+<!-- Signal Backplane Job Execution Timeline & Telemetry Panel: live polling, 4-stage bus timeline, mono trace/log area, and admin-only ZIP artifact download. -->
 <script lang="ts">
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
@@ -19,13 +20,15 @@
 	import Panel from '$lib/components/app/panel.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
+	import StatusLed from '$lib/components/app/status-led.svelte';
 	import { Progress } from '$lib/components/ui/progress/index.js';
 	import {
 		formatBytes,
 		formatJobKind,
 		formatNumber,
 		formatRelativeTime,
-		formatTimestamp
+		formatTimestamp,
+		type SemanticTone
 	} from '$lib/format';
 	import { t } from '$lib/i18n';
 
@@ -87,6 +90,56 @@
 			default:
 				return 15;
 		}
+	});
+
+	interface TimelineStage {
+		id: string;
+		label: string;
+		tone: SemanticTone;
+		pulse: boolean;
+		active: boolean;
+		completed: boolean;
+	}
+
+	const timelineStages = $derived.by((): ReadonlyArray<TimelineStage> => {
+		const status = currentJob?.status ?? 'pending';
+		const claimed = Boolean(currentJob?.started_at) || status !== 'pending';
+		const terminal = status === 'succeeded' || status === 'failed';
+
+		return [
+			{
+				id: 'queued',
+				label: t('jobPanel.stage.queued'),
+				tone: 'ok',
+				pulse: status === 'pending',
+				active: status === 'pending',
+				completed: status !== 'pending'
+			},
+			{
+				id: 'claimed',
+				label: t('jobPanel.stage.claimed'),
+				tone: claimed ? 'ok' : 'muted',
+				pulse: false,
+				active: false,
+				completed: claimed
+			},
+			{
+				id: 'running',
+				label: t('jobPanel.stage.running'),
+				tone: status === 'running' ? 'warn' : terminal ? (status === 'failed' ? 'error' : 'ok') : 'muted',
+				pulse: status === 'running',
+				active: status === 'running',
+				completed: terminal
+			},
+			{
+				id: 'terminal',
+				label: status === 'failed' ? t('jobPanel.stage.failed') : t('jobPanel.stage.succeeded'),
+				tone: status === 'succeeded' ? 'ok' : status === 'failed' ? 'error' : 'muted',
+				pulse: false,
+				active: terminal,
+				completed: terminal
+			}
+		];
 	});
 
 	const resultContainerId = $derived.by(() => {
@@ -181,9 +234,10 @@
 
 {#if jobId}
 	<Panel
+		kicker={t('jobPanel.kicker')}
 		title={instanceName ? `${resolvedTitle} · ${instanceName}` : resolvedTitle}
 		description={currentJob
-			? `${formatJobKind(currentJob.kind)} (${currentJob.id})`
+			? `${formatJobKind(currentJob.kind)} // ${currentJob.id}`
 			: t('jobPanel.polling', { jobId })}
 	>
 		{#snippet actions()}
@@ -194,7 +248,7 @@
 				<Button
 					variant="outline"
 					size="xs"
-					class="min-h-9 sm:min-h-0"
+					class="min-h-9 font-mono text-[10px] sm:min-h-0"
 					href={`/instances/${encodeURIComponent(currentJob.instance_id)}`}
 				>
 					<span>{t('jobPanel.openInstance')}</span>
@@ -204,7 +258,7 @@
 			<Button
 				variant="outline"
 				size="xs"
-				class="min-h-9 sm:min-h-0"
+				class="min-h-9 font-mono text-[10px] sm:min-h-0"
 				disabled={jobQuery.isFetching}
 				onclick={() => jobQuery.refetch()}
 				aria-label={t('jobPanel.refreshAria')}
@@ -229,7 +283,7 @@
 			{/if}
 		{/snippet}
 
-		<div class="flex min-w-0 flex-col gap-2.5">
+		<div class="flex min-w-0 flex-col gap-3">
 			{#if jobQuery.isError && formattedError}
 				<Alert
 					variant="destructive"
@@ -253,13 +307,29 @@
 			{/if}
 
 			{#if currentJob}
-				{#if !isTerminalJobStatus(currentJob.status)}
-					<div class="flex flex-col gap-1.5">
+				<!-- 4-Stage Bus Execution Timeline -->
+				<div class="grid grid-cols-2 gap-px border border-border bg-border sm:grid-cols-4">
+					{#each timelineStages as stage (stage.id)}
 						<div
-							class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground"
+							class="flex items-center gap-2 bg-background/80 px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.06em] {stage.active
+								? 'text-foreground'
+								: stage.completed
+									? 'text-foreground/85'
+									: 'text-muted-foreground'}"
 						>
-							<span class="inline-flex min-w-0 items-center gap-1.5 break-words">
-								<Spinner class="size-3 shrink-0" />
+							<StatusLed tone={stage.tone} pulse={stage.pulse} size="xs" />
+							<span class="truncate">{stage.label}</span>
+						</div>
+					{/each}
+				</div>
+
+				{#if !isTerminalJobStatus(currentJob.status)}
+					<div class="flex flex-col gap-1.5 border border-border bg-background/60 p-2.5">
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground"
+						>
+							<span class="inline-flex min-w-0 items-center gap-1.5 break-words text-foreground">
+								<Spinner class="size-3 shrink-0 bp-signal-text" />
 								<span>
 									{currentJob.status === 'pending'
 										? t('jobPanel.pendingStatus')
@@ -284,11 +354,11 @@
 					</Alert>
 				{:else if currentJob.status === 'succeeded'}
 					<div
-						class="flex flex-col gap-2 border border-border bg-muted/30 px-2.5 py-2 text-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+						class="flex flex-col gap-2.5 border border-primary/40 bg-[var(--bp-signal-dim)] px-3 py-2.5 text-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
 					>
-						<div class="flex min-w-0 flex-col gap-0.5">
-							<span class="inline-flex items-center gap-1.5 font-medium text-foreground">
-								<CircleCheckIcon class="size-3.5 shrink-0 text-foreground" />
+						<div class="flex min-w-0 flex-col gap-1">
+							<span class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-foreground">
+								<CircleCheckIcon class="size-3.5 shrink-0 bp-signal-text" />
 								<span class="break-words">
 									{#if hasDownloadableArtifact && artifactMeta.fileName}
 										{t('jobPanel.artifactReady', { fileName: artifactMeta.fileName })}
@@ -299,22 +369,22 @@
 							</span>
 							{#if hasDownloadableArtifact}
 								<div
-									class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground"
+									class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-muted-foreground"
 								>
 									{#if artifactMeta.sizeBytes !== null}
-										<span class="font-mono tabular-nums">
+										<span class="tabular-nums text-foreground">
 											{t('jobPanel.artifactSize', {
 												size: formatBytes(artifactMeta.sizeBytes)
 											})}
 										</span>
 									{/if}
 									<span class="inline-flex items-center gap-1">
-										<ShieldAlertIcon class="size-3 shrink-0" />
+										<ShieldAlertIcon class="size-3 shrink-0 bp-warn-text" />
 										<span>{t('jobPanel.artifactSecurityNote')}</span>
 									</span>
 								</div>
 							{:else if resultContainerId}
-								<span class="font-mono text-[11px] text-muted-foreground">
+								<span class="font-mono text-[10px] text-muted-foreground">
 									{t('jobPanel.containerShort', { id: resultContainerId.slice(0, 12) })}
 								</span>
 							{/if}
@@ -324,7 +394,7 @@
 							<Button
 								variant="default"
 								size="sm"
-								class="min-h-11 w-full shrink-0 sm:min-h-0 sm:w-auto"
+								class="min-h-11 w-full shrink-0 font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 								disabled={isDownloadingArtifact}
 								onclick={() => void handleDownloadArtifact()}
 							>
@@ -368,25 +438,24 @@
 					{/if}
 				{/if}
 
+				<!-- Monospace Job Telemetry Footer -->
 				<div
-					class="grid grid-cols-2 gap-x-4 gap-y-1.5 border-t border-border pt-2 text-[11px] text-muted-foreground sm:grid-cols-4"
+					class="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-border pt-2.5 font-mono text-[11px] text-muted-foreground sm:grid-cols-5"
 				>
-					<div class="flex min-w-0 flex-col">
-						<span class="text-[10px] uppercase tracking-wider">{t('jobPanel.meta.jobId')}</span>
-						<span class="truncate font-mono text-foreground" title={currentJob.id}>
+					<div class="col-span-2 flex min-w-0 flex-col sm:col-span-1">
+						<span class="bp-kicker">{t('jobPanel.meta.jobId')}</span>
+						<span class="truncate text-foreground" title={currentJob.id}>
 							{currentJob.id}
 						</span>
 					</div>
 					<div class="flex min-w-0 flex-col">
-						<span class="text-[10px] uppercase tracking-wider">
-							{t('jobPanel.meta.attempts')}
-						</span>
-						<span class="font-mono text-foreground tabular-nums">
+						<span class="bp-kicker">{t('jobPanel.meta.attempts')}</span>
+						<span class="text-foreground tabular-nums">
 							{formatNumber(currentJob.attempts)}
 						</span>
 					</div>
 					<div class="flex min-w-0 flex-col">
-						<span class="text-[10px] uppercase tracking-wider">{t('jobPanel.meta.created')}</span>
+						<span class="bp-kicker">{t('jobPanel.meta.created')}</span>
 						<span
 							class="truncate text-foreground tabular-nums"
 							title={formatTimestamp(currentJob.created_at)}
@@ -395,9 +464,16 @@
 						</span>
 					</div>
 					<div class="flex min-w-0 flex-col">
-						<span class="text-[10px] uppercase tracking-wider">
-							{t('jobPanel.meta.finished')}
+						<span class="bp-kicker">{t('jobPanel.meta.started')}</span>
+						<span
+							class="truncate text-foreground tabular-nums"
+							title={formatTimestamp(currentJob.started_at)}
+						>
+							{currentJob.started_at ? formatRelativeTime(currentJob.started_at) : '—'}
 						</span>
+					</div>
+					<div class="flex min-w-0 flex-col">
+						<span class="bp-kicker">{t('jobPanel.meta.finished')}</span>
 						<span
 							class="truncate text-foreground tabular-nums"
 							title={formatTimestamp(currentJob.finished_at)}
@@ -407,7 +483,7 @@
 					</div>
 				</div>
 			{:else if jobQuery.isPending}
-				<div class="flex items-center gap-2 text-xs text-muted-foreground">
+				<div class="flex items-center gap-2 font-mono text-xs text-muted-foreground">
 					<Spinner class="size-3.5" />
 					<span>{t('jobPanel.loading')}</span>
 				</div>

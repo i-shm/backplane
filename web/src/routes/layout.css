@@ -4,106 +4,172 @@
 
 @custom-variant dark (&:is(.dark *));
 
-:root {
-	--background: oklch(1 0 0);
-	--foreground: oklch(0.145 0 0);
-	--card: oklch(1 0 0);
-	--card-foreground: oklch(0.145 0 0);
-	--popover: oklch(1 0 0);
-	--popover-foreground: oklch(0.145 0 0);
-	--primary: oklch(0.205 0 0);
-	--primary-foreground: oklch(0.985 0 0);
-	--secondary: oklch(0.97 0 0);
-	--secondary-foreground: oklch(0.205 0 0);
-	--muted: oklch(0.97 0 0);
-	--muted-foreground: oklch(0.556 0 0);
-	--accent: oklch(0.97 0 0);
-	--accent-foreground: oklch(0.205 0 0);
-	--destructive: oklch(0.577 0.245 27.325);
-	--border: oklch(0.922 0 0);
-	--input: oklch(0.922 0 0);
-	--ring: oklch(0.708 0 0);
-	--chart-1: oklch(0.269 0 0);
-	--chart-2: oklch(0.439 0 0);
-	--chart-3: oklch(0.556 0 0);
-	--chart-4: oklch(0.708 0 0);
-	--chart-5: oklch(0.87 0 0);
+/*
+ * Signal Backplane — Dark-primary technical console theme.
+ * Matte near-black graphite surfaces, 1px hairline borders, acid signal green (#C8FF3D),
+ * amber warn (#FFB020), red danger (#FF4D4D), minimal cyan accent (#4CE6F2).
+ * Zero gradients, zero glassmorphism, zero decorative shadows, radius 0px.
+ */
+:root,
+.dark {
+	color-scheme: dark;
+
+	--background: #080a0b;
+	--foreground: #e7ece8;
+	--card: #0e1113;
+	--card-foreground: #e7ece8;
+	--popover: #0e1113;
+	--popover-foreground: #e7ece8;
+	--primary: #c8ff3d;
+	--primary-foreground: #080a0b;
+	--secondary: #14181a;
+	--secondary-foreground: #e7ece8;
+	--muted: #121618;
+	--muted-foreground: #75817b;
+	--accent: #161d1c;
+	--accent-foreground: #e7ece8;
+	--destructive: #ff4d4d;
+	--border: #1e2524;
+	--input: #1e2524;
+	--ring: #c8ff3d;
+
+	--chart-1: #c8ff3d;
+	--chart-2: #4ce6f2;
+	--chart-3: #ffb020;
+	--chart-4: #75817b;
+	--chart-5: #2c3634;
+
 	--radius: 0rem;
-	--sidebar: oklch(0.985 0 0);
-	--sidebar-foreground: oklch(0.145 0 0);
-	--sidebar-primary: oklch(0.205 0 0);
-	--sidebar-primary-foreground: oklch(0.985 0 0);
-	--sidebar-accent: oklch(0.97 0 0);
-	--sidebar-accent-foreground: oklch(0.205 0 0);
-	--sidebar-border: oklch(0.922 0 0);
-	--sidebar-ring: oklch(0.708 0 0);
 
-	/* Semantic status tokens (flat, high-contrast, neutral workbench) */
-	--status-ok-bg: oklch(0.965 0.025 145);
-	--status-ok-fg: oklch(0.35 0.095 145);
-	--status-ok-border: oklch(0.84 0.06 145);
+	--sidebar: #0b0e10;
+	--sidebar-foreground: #e7ece8;
+	--sidebar-primary: #c8ff3d;
+	--sidebar-primary-foreground: #080a0b;
+	--sidebar-accent: #141a19;
+	--sidebar-accent-foreground: #c8ff3d;
+	--sidebar-border: #1e2524;
+	--sidebar-ring: #c8ff3d;
 
-	--status-warn-bg: oklch(0.97 0.03 80);
-	--status-warn-fg: oklch(0.43 0.11 65);
-	--status-warn-border: oklch(0.86 0.075 80);
+	/* Signal Backplane hardware tokens */
+	--bp-surface-0: #080a0b;
+	--bp-surface-1: #0e1113;
+	--bp-surface-2: #14191b;
+	--bp-border-strong: #2c3634;
 
-	--status-error-bg: oklch(0.965 0.025 25);
-	--status-error-fg: oklch(0.48 0.18 25);
-	--status-error-border: oklch(0.85 0.075 25);
+	--bp-signal: #c8ff3d;
+	--bp-signal-dim: rgba(200, 255, 61, 0.1);
+	--bp-signal-border: rgba(200, 255, 61, 0.42);
 
-	--status-muted-bg: oklch(0.965 0 0);
-	--status-muted-fg: oklch(0.44 0 0);
-	--status-muted-border: oklch(0.88 0 0);
+	--bp-warn: #ffb020;
+	--bp-warn-dim: rgba(255, 176, 32, 0.11);
+	--bp-warn-border: rgba(255, 176, 32, 0.45);
+
+	--bp-danger: #ff4d4d;
+	--bp-danger-dim: rgba(255, 77, 77, 0.11);
+	--bp-danger-border: rgba(255, 77, 77, 0.45);
+
+	--bp-cyan: #4ce6f2;
+	--bp-cyan-dim: rgba(76, 230, 242, 0.09);
+	--bp-cyan-border: rgba(76, 230, 242, 0.36);
+
+	--bp-led-muted: #4b5651;
+
+	/* Semantic status badge triples */
+	--status-ok-bg: rgba(200, 255, 61, 0.09);
+	--status-ok-fg: #c8ff3d;
+	--status-ok-border: rgba(200, 255, 61, 0.38);
+
+	--status-warn-bg: rgba(255, 176, 32, 0.1);
+	--status-warn-fg: #ffb020;
+	--status-warn-border: rgba(255, 176, 32, 0.42);
+
+	--status-error-bg: rgba(255, 77, 77, 0.1);
+	--status-error-fg: #ff6b6b;
+	--status-error-border: rgba(255, 77, 77, 0.44);
+
+	--status-muted-bg: #121618;
+	--status-muted-fg: #8c9892;
+	--status-muted-border: #252e2c;
+
+	--status-cyan-bg: rgba(76, 230, 242, 0.09);
+	--status-cyan-fg: #4ce6f2;
+	--status-cyan-border: rgba(76, 230, 242, 0.36);
 }
 
-.dark {
-	--background: oklch(0.145 0 0);
-	--foreground: oklch(0.985 0 0);
-	--card: oklch(0.205 0 0);
-	--card-foreground: oklch(0.985 0 0);
-	--popover: oklch(0.205 0 0);
-	--popover-foreground: oklch(0.985 0 0);
-	--primary: oklch(0.922 0 0);
-	--primary-foreground: oklch(0.205 0 0);
-	--secondary: oklch(0.269 0 0);
-	--secondary-foreground: oklch(0.985 0 0);
-	--muted: oklch(0.269 0 0);
-	--muted-foreground: oklch(0.708 0 0);
-	--accent: oklch(0.269 0 0);
-	--accent-foreground: oklch(0.985 0 0);
-	--destructive: oklch(0.704 0.191 22.216);
-	--border: oklch(1 0 0 / 12%);
-	--input: oklch(1 0 0 / 15%);
-	--ring: oklch(0.556 0 0);
-	--chart-1: oklch(0.87 0 0);
-	--chart-2: oklch(0.708 0 0);
-	--chart-3: oklch(0.556 0 0);
-	--chart-4: oklch(0.439 0 0);
-	--chart-5: oklch(0.32 0 0);
-	--sidebar: oklch(0.18 0 0);
-	--sidebar-foreground: oklch(0.985 0 0);
-	--sidebar-primary: oklch(0.922 0 0);
-	--sidebar-primary-foreground: oklch(0.205 0 0);
-	--sidebar-accent: oklch(0.269 0 0);
-	--sidebar-accent-foreground: oklch(0.985 0 0);
-	--sidebar-border: oklch(1 0 0 / 12%);
-	--sidebar-ring: oklch(0.556 0 0);
+/* Optional high-contrast industrial light graphite mode */
+.light {
+	color-scheme: light;
 
-	--status-ok-bg: oklch(0.24 0.045 145);
-	--status-ok-fg: oklch(0.82 0.11 145);
-	--status-ok-border: oklch(0.38 0.075 145);
+	--background: #f1f4f2;
+	--foreground: #0c100f;
+	--card: #ffffff;
+	--card-foreground: #0c100f;
+	--popover: #ffffff;
+	--popover-foreground: #0c100f;
+	--primary: #0f1613;
+	--primary-foreground: #c8ff3d;
+	--secondary: #e7ece9;
+	--secondary-foreground: #0c100f;
+	--muted: #e8edea;
+	--muted-foreground: #54615b;
+	--accent: #e1e8e4;
+	--accent-foreground: #0c100f;
+	--destructive: #d92d20;
+	--border: #cfd8d3;
+	--input: #c3cec8;
+	--ring: #0f1613;
 
-	--status-warn-bg: oklch(0.25 0.045 75);
-	--status-warn-fg: oklch(0.84 0.12 75);
-	--status-warn-border: oklch(0.4 0.08 75);
+	--sidebar: #e9eeeb;
+	--sidebar-foreground: #0c100f;
+	--sidebar-primary: #0f1613;
+	--sidebar-primary-foreground: #c8ff3d;
+	--sidebar-accent: #dce4df;
+	--sidebar-accent-foreground: #0c100f;
+	--sidebar-border: #cfd8d3;
+	--sidebar-ring: #0f1613;
 
-	--status-error-bg: oklch(0.24 0.055 25);
-	--status-error-fg: oklch(0.8 0.14 25);
-	--status-error-border: oklch(0.4 0.09 25);
+	--bp-surface-0: #f1f4f2;
+	--bp-surface-1: #ffffff;
+	--bp-surface-2: #e8edea;
+	--bp-border-strong: #9aa8a1;
 
-	--status-muted-bg: oklch(0.24 0 0);
-	--status-muted-fg: oklch(0.72 0 0);
-	--status-muted-border: oklch(0.34 0 0);
+	--bp-signal: #3d7a00;
+	--bp-signal-dim: rgba(61, 122, 0, 0.09);
+	--bp-signal-border: rgba(61, 122, 0, 0.38);
+
+	--bp-warn: #b45309;
+	--bp-warn-dim: rgba(180, 83, 9, 0.09);
+	--bp-warn-border: rgba(180, 83, 9, 0.38);
+
+	--bp-danger: #c81e1e;
+	--bp-danger-dim: rgba(200, 30, 30, 0.08);
+	--bp-danger-border: rgba(200, 30, 30, 0.38);
+
+	--bp-cyan: #0e7490;
+	--bp-cyan-dim: rgba(14, 116, 144, 0.08);
+	--bp-cyan-border: rgba(14, 116, 144, 0.35);
+
+	--bp-led-muted: #8a9690;
+
+	--status-ok-bg: rgba(61, 122, 0, 0.09);
+	--status-ok-fg: #2f6000;
+	--status-ok-border: rgba(61, 122, 0, 0.35);
+
+	--status-warn-bg: rgba(180, 83, 9, 0.09);
+	--status-warn-fg: #9a4406;
+	--status-warn-border: rgba(180, 83, 9, 0.35);
+
+	--status-error-bg: rgba(200, 30, 30, 0.08);
+	--status-error-fg: #b91c1c;
+	--status-error-border: rgba(200, 30, 30, 0.36);
+
+	--status-muted-bg: #eef2ef;
+	--status-muted-fg: #54615b;
+	--status-muted-border: #cfd8d3;
+
+	--status-cyan-bg: rgba(14, 116, 144, 0.08);
+	--status-cyan-fg: #0e7490;
+	--status-cyan-border: rgba(14, 116, 144, 0.35);
 }
 
 @theme inline {
@@ -111,7 +177,8 @@
 		'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC',
 		'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
 	--font-mono:
-		'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+		'SF Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+		'Liberation Mono', monospace;
 	--color-sidebar-ring: var(--sidebar-ring);
 	--color-sidebar-border: var(--sidebar-border);
 	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -143,13 +210,13 @@
 	--color-card: var(--card);
 	--color-foreground: var(--foreground);
 	--color-background: var(--background);
-	--radius-sm: calc(var(--radius) * 0.6);
-	--radius-md: calc(var(--radius) * 0.8);
-	--radius-lg: var(--radius);
-	--radius-xl: calc(var(--radius) * 1.4);
-	--radius-2xl: calc(var(--radius) * 1.8);
-	--radius-3xl: calc(var(--radius) * 2.2);
-	--radius-4xl: calc(var(--radius) * 2.6);
+	--radius-sm: 0rem;
+	--radius-md: 0rem;
+	--radius-lg: 0rem;
+	--radius-xl: 0rem;
+	--radius-2xl: 0rem;
+	--radius-3xl: 0rem;
+	--radius-4xl: 0rem;
 }
 
 @layer base {
@@ -160,6 +227,8 @@
 		@apply font-sans antialiased;
 		font-size: 16px;
 		overflow-x: clip;
+		background-color: var(--background);
+		color: var(--foreground);
 	}
 	body {
 		@apply bg-background text-foreground;
@@ -170,7 +239,7 @@
 	}
 }
 
-/* Flat workbench utility classes for semantic statuses (shared theme surface) */
+/* Signal Backplane semantic status badges */
 .bp-status-ok {
 	background-color: var(--status-ok-bg);
 	color: var(--status-ok-fg);
@@ -193,4 +262,125 @@
 	background-color: var(--status-muted-bg);
 	color: var(--status-muted-fg);
 	border-color: var(--status-muted-border);
+}
+
+.bp-status-cyan {
+	background-color: var(--status-cyan-bg);
+	color: var(--status-cyan-fg);
+	border-color: var(--status-cyan-border);
+}
+
+/* Hardware LED indicators */
+.bp-led-ok {
+	background-color: var(--bp-signal);
+}
+.bp-led-warn {
+	background-color: var(--bp-warn);
+}
+.bp-led-error {
+	background-color: var(--bp-danger);
+}
+.bp-led-cyan {
+	background-color: var(--bp-cyan);
+}
+.bp-led-muted {
+	background-color: var(--bp-led-muted);
+}
+
+/* Restrained telemetry pulse (respects prefers-reduced-motion) */
+@keyframes bp-signal-pulse {
+	0%,
+	100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.35;
+	}
+}
+
+.bp-led-pulse {
+	animation: bp-signal-pulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.bp-transition {
+	transition-property: color, background-color, border-color, opacity;
+	transition-duration: 150ms;
+	transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Signal Backplane bus & attention markers */
+.bp-bus-rail-active {
+	border-color: var(--bp-signal);
+	background-color: var(--bp-signal-dim);
+}
+
+.bp-bus-row-linked {
+	background-color: var(--bp-signal-dim);
+}
+
+.bp-bus-row-attn {
+	box-shadow: inset 2px 0 0 0 var(--bp-warn);
+}
+
+.bp-bus-row-danger {
+	box-shadow: inset 2px 0 0 0 var(--bp-danger);
+}
+
+.bp-bus-row-selected {
+	box-shadow: inset 2px 0 0 0 var(--bp-signal);
+}
+
+.bp-signal-text {
+	color: var(--bp-signal);
+}
+
+.bp-warn-text {
+	color: var(--bp-warn);
+}
+
+.bp-danger-text {
+	color: var(--bp-danger);
+}
+
+.bp-cyan-text {
+	color: var(--bp-cyan);
+}
+
+.bp-signal-border {
+	border-color: var(--bp-signal);
+}
+
+.bp-warn-border {
+	border-color: var(--bp-warn-border);
+}
+
+.bp-danger-border {
+	border-color: var(--bp-danger-border);
+}
+
+.bp-cyan-border {
+	border-color: var(--bp-cyan-border);
+}
+
+.bp-surface-elevated {
+	background-color: var(--bp-surface-2);
+}
+
+/* Technical micro-label */
+.bp-kicker {
+	font-family: var(--font-mono);
+	font-size: 10px;
+	line-height: 1.2;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.bp-led-pulse {
+		animation: none;
+	}
+	.bp-transition {
+		transition-duration: 0.01ms;
+	}
 }

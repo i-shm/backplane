@@ -32,11 +32,13 @@
 	import Skeleton from '$lib/components/app/skeleton.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
+	import StatusLed from '$lib/components/app/status-led.svelte';
 	import * as Tabs from '$lib/components/app/tabs/index.js';
 	import InstanceActionsBar from '$lib/components/patterns/instance-actions-bar.svelte';
 	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import {
 		detectVersionDrift,
+		extractPrimaryPort,
 		formatBytes,
 		formatDesiredState,
 		formatDesktopStatus,
@@ -44,6 +46,7 @@
 		formatInstanceProfile,
 		formatInstanceState,
 		formatJobKind,
+		formatNodeSlotNumber,
 		formatNumber,
 		formatOsFamily,
 		formatPortMapping,
@@ -51,7 +54,8 @@
 		formatRuntimeKind,
 		formatSupportTier,
 		formatTimestamp,
-		formatVersionDriftReason
+		formatVersionDriftReason,
+		type SemanticTone
 	} from '$lib/format';
 	import { t } from '$lib/i18n';
 	import { fleetActiveJob } from '$lib/state/active-job.svelte';
@@ -72,11 +76,17 @@
 		fleetQuery.data?.instances.find((item) => item.id === instanceId) ?? null
 	);
 
-	const hostNode = $derived(
-		instance
-			? (fleetQuery.data?.nodes.find((node) => node.id === instance.node_id) ?? null)
-			: null
+	const hostNodeIndex = $derived(
+		instance && fleetQuery.data
+			? fleetQuery.data.nodes.findIndex((node) => node.id === instance.node_id)
+			: -1
 	);
+
+	const hostNode = $derived(
+		hostNodeIndex >= 0 && fleetQuery.data ? (fleetQuery.data.nodes[hostNodeIndex] ?? null) : null
+	);
+
+	const hostNodeSlot = $derived(hostNodeIndex >= 0 ? formatNodeSlotNumber(hostNodeIndex) : null);
 
 	const instanceDrift = $derived(
 		instance && fleetQuery.data
@@ -87,6 +97,27 @@
 	const desktopFormatted = $derived(
 		instance ? formatDesktopStatus(instance.desktop_status, instance.profile) : null
 	);
+
+	const primaryPort = $derived(extractPrimaryPort(instance?.ports));
+
+	const instanceLed = $derived.by((): { tone: SemanticTone; pulse: boolean } => {
+		if (!instance) return { tone: 'muted', pulse: false };
+		switch (instance.state) {
+			case 'running':
+				return instance.health === 'unhealthy'
+					? { tone: 'error', pulse: true }
+					: { tone: 'ok', pulse: true };
+			case 'degraded':
+			case 'provisioning':
+			case 'deleting':
+				return { tone: 'warn', pulse: true };
+			case 'failed':
+				return { tone: 'error', pulse: false };
+			case 'pending':
+			case 'stopped':
+				return { tone: 'muted', pulse: false };
+		}
+	});
 
 	let activeTab = $state('overview');
 	let trackedJob = $state<JobSummary | null>(null);
@@ -477,75 +508,232 @@
 </svelte:head>
 
 <div class="flex min-w-0 flex-col gap-4">
-	<div
-		class="flex flex-col gap-3 border-b border-border pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
-	>
-		<div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-			<Button
-				variant="outline"
-				size="sm"
-				href="/"
-				class="min-h-10 self-start sm:min-h-0 sm:self-auto"
-			>
-				<ArrowLeftIcon class="size-3" />
-				<span>{t('common.fleet')}</span>
-			</Button>
-			{#if instance}
-				<div class="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-					<h1 class="break-words text-sm font-semibold tracking-tight text-foreground">
-						{instance.name}
-					</h1>
-					<StatusBadge kind="managed" value={Boolean(instance.managed)} />
-					<StatusBadge kind="profile" value={instance.profile} />
-					<StatusBadge kind="instance" value={instance.state} />
-					<StatusBadge kind="health" value={instance.health} />
-					{#if instanceDrift}
-						<StatusBadge kind="drift" title={formatVersionDriftReason(instanceDrift)} />
+	<!-- Device Panel Faceplate Header -->
+	<section class="min-w-0 border border-border bg-card">
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background/70 px-3 py-2"
+		>
+			<div class="flex min-w-0 flex-wrap items-center gap-2">
+				<Button
+					variant="outline"
+					size="xs"
+					href="/"
+					class="min-h-8 font-mono text-[10px] uppercase tracking-[0.05em] sm:min-h-0 sm:h-6"
+				>
+					<ArrowLeftIcon class="size-3" />
+					<span>{t('common.fleet')}</span>
+				</Button>
+				<span class="bp-kicker">
+					{hostNodeSlot ? `${t('bus.nodeSlot', { slot: hostNodeSlot })} // ` : ''}{primaryPort != null
+						? `${t('bus.portTag', { port: primaryPort })} // `
+						: ''}{t('detail.deviceKicker')}
+				</span>
+			</div>
+
+			<div class="flex shrink-0 items-center gap-2">
+				{#if instance?.url}
+					<Button
+						variant="outline"
+						size="xs"
+						class="min-h-8 font-mono text-[10px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-6"
+						href={instance.url}
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						<span>{t('common.openUrl')}</span>
+						<ExternalLinkIcon class="size-3" />
+					</Button>
+				{/if}
+				<Button
+					variant="outline"
+					size="xs"
+					class="min-h-8 font-mono text-[10px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-6"
+					disabled={fleetQuery.isFetching}
+					onclick={() => fleetQuery.refetch()}
+				>
+					{#if fleetQuery.isFetching}
+						<Spinner class="size-3" />
+					{:else}
+						<RefreshCwIcon class="size-3" />
 					{/if}
+					<span>{t('common.refresh')}</span>
+				</Button>
+			</div>
+		</div>
+
+		<div class="flex flex-col gap-3 px-3.5 py-3.5">
+			{#if instance}
+				<div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+					<div class="flex min-w-0 items-center gap-2.5">
+						<span
+							class="flex size-8 shrink-0 items-center justify-center border border-border bg-background"
+						>
+							<StatusLed tone={instanceLed.tone} pulse={instanceLed.pulse} size="md" />
+						</span>
+						<div class="flex min-w-0 flex-col">
+							<h1 class="break-words text-lg font-semibold leading-tight tracking-tight text-foreground sm:text-xl">
+								{instance.name}
+							</h1>
+							<span class="break-all font-mono text-[11px] text-muted-foreground">
+								{instance.id}
+							</span>
+						</div>
+					</div>
+
+					<div class="flex flex-wrap items-center gap-1.5">
+						<StatusBadge kind="managed" value={Boolean(instance.managed)} />
+						<StatusBadge kind="profile" value={instance.profile} />
+						<StatusBadge kind="instance" value={instance.state} />
+						<StatusBadge kind="health" value={instance.health} />
+						{#if instanceDrift}
+							<StatusBadge kind="drift" title={formatVersionDriftReason(instanceDrift)} />
+						{/if}
+					</div>
 				</div>
 			{:else}
-				<h1 class="text-sm font-semibold tracking-tight text-foreground">
+				<h1 class="text-base font-semibold tracking-tight text-foreground">
 					{t('detail.titleFallback')}
 				</h1>
 			{/if}
 		</div>
 
-		<div class="flex flex-col gap-2 sm:flex-row sm:items-center">
-			{#if instance?.url}
-				<Button
-					variant="outline"
-					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
-					href={instance.url}
-					target="_blank"
-					rel="noopener noreferrer"
-				>
-					<span>{t('common.openUrl')}</span>
-					<ExternalLinkIcon class="size-3" />
-				</Button>
-			{/if}
-			<Button
-				variant="outline"
-				size="sm"
-				class="min-h-11 w-full sm:min-h-0 sm:w-auto"
-				disabled={fleetQuery.isFetching}
-				onclick={() => fleetQuery.refetch()}
+		<!-- Spec Rail (only when instance resolved) -->
+		{#if instance}
+			<div
+				class="grid grid-cols-1 gap-px border-t border-border bg-border sm:grid-cols-2 xl:grid-cols-5"
 			>
-				{#if fleetQuery.isFetching}
-					<Spinner class="size-3" />
-				{:else}
-					<RefreshCwIcon class="size-3" />
-				{/if}
-				<span>{t('common.refresh')}</span>
-			</Button>
-		</div>
-	</div>
+				<!-- Spec 1: Host Node -->
+				<div class="flex min-w-0 flex-col gap-1 bg-background/70 p-3">
+					<span class="bp-kicker">{t('detail.specRail.host')}</span>
+					<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+						{#if hostNodeSlot}
+							<span
+								class="border border-border bg-card px-1 py-0 font-mono text-[9px] text-muted-foreground"
+							>
+								{t('bus.nodeSlot', { slot: hostNodeSlot })}
+							</span>
+						{/if}
+						<span class="truncate text-xs font-medium text-foreground">
+							{hostNode?.name ?? instance.node_id}
+						</span>
+						{#if hostNode}
+							<StatusBadge kind="node" value={hostNode.status} />
+						{/if}
+					</div>
+					<span class="truncate font-mono text-[10px] text-muted-foreground" title={instance.node_id}>
+						{instance.node_id}
+					</span>
+				</div>
+
+				<!-- Spec 2: Profile & Hermes Version -->
+				<div class="flex min-w-0 flex-col gap-1 bg-background/70 p-3">
+					<span class="bp-kicker">{t('detail.specRail.runtime')}</span>
+					<div class="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-xs">
+						<span class="font-medium text-foreground">
+							{formatInstanceProfile(instance.profile)} · {instance.version?.trim() ||
+								t('runtime.versionUnknown')}
+						</span>
+						<span class="text-[10px] text-muted-foreground">
+							{instance.managed === true
+								? `r${instance.revision ?? 0} · ${formatDesiredState(instance.desired_state)}`
+								: t('detail.summary.readOnly')}
+						</span>
+					</div>
+					<span class="truncate font-mono text-[10px] text-muted-foreground" title={instance.image}>
+						{instance.image}
+					</span>
+				</div>
+
+				<!-- Spec 3: Image Digest & Created -->
+				<div class="flex min-w-0 flex-col gap-1 bg-background/70 p-3">
+					<span class="bp-kicker">{t('detail.specRail.digest')}</span>
+					<div class="min-w-0">
+						<CopyDigest digest={instance.image_digest} />
+					</div>
+					<span
+						class="truncate font-mono text-[10px] text-muted-foreground tabular-nums"
+						title={formatTimestamp(instance.image_created_at)}
+					>
+						{instance.image_created_at
+							? formatRelativeTime(instance.image_created_at)
+							: t('runtime.createdUnknown')}
+					</span>
+				</div>
+
+				<!-- Spec 4: Port / Host Endpoint -->
+				<div class="flex min-w-0 flex-col gap-1 bg-background/70 p-3">
+					<span class="bp-kicker">{t('detail.specRail.endpoint')}</span>
+					{#if instance.url}
+						<a
+							href={instance.url}
+							target="_blank"
+							rel="noopener noreferrer"
+							class="bp-transition inline-flex min-w-0 items-center gap-1 truncate font-mono text-[11px] text-foreground underline decoration-border underline-offset-2 hover:text-primary hover:decoration-primary"
+							title={instance.url}
+						>
+							<span class="truncate">{instance.url}</span>
+							<ExternalLinkIcon class="size-3 shrink-0" />
+						</a>
+					{:else if formattedPortsSummary}
+						<span
+							class="truncate font-mono text-[11px] text-foreground"
+							title={formattedPortsSummary}
+						>
+							{formattedPortsSummary}
+						</span>
+					{:else}
+						<span class="font-mono text-[11px] text-muted-foreground">—</span>
+					{/if}
+					{#if formattedPortsSummary && instance.url}
+						<span
+							class="truncate font-mono text-[10px] text-muted-foreground"
+							title={formattedPortsSummary}
+						>
+							{formattedPortsSummary}
+						</span>
+					{:else if primaryPort != null}
+						<span class="font-mono text-[10px] text-muted-foreground">
+							{t('bus.portTag', { port: primaryPort })}
+						</span>
+					{/if}
+				</div>
+
+				<!-- Spec 5: Resources & Last Updated -->
+				<div class="flex min-w-0 flex-col gap-1 bg-background/70 p-3 tabular-nums sm:col-span-2 xl:col-span-1">
+					<span class="bp-kicker">{t('detail.specRail.resources')}</span>
+					{#if savedResources}
+						<span class="truncate font-mono text-[11px] bp-signal-text">
+							{t('detail.resources.savedShort', {
+								mem: formatBytes(savedResources.memory_bytes),
+								cpus:
+									savedResources.cpus != null
+										? formatNumber(savedResources.cpus, { maximumFractionDigits: 2 })
+										: '—'
+							})}
+						</span>
+					{:else}
+						<span class="truncate font-mono text-[11px] text-foreground">
+							{formatRelativeTime(instance.updated_at)}
+						</span>
+					{/if}
+					<span
+						class="truncate font-mono text-[10px] text-muted-foreground"
+						title={formatTimestamp(instance.updated_at)}
+					>
+						{savedResources
+							? `r${savedResourcesRevision ?? instance.revision ?? 0} · ${formatRelativeTime(instance.updated_at)}`
+							: t('detail.resources.defaultNote')}
+					</span>
+				</div>
+			</div>
+		{/if}
+	</section>
 
 	{#if fleetQuery.isPending}
 		<div class="flex flex-col gap-3">
-			<Skeleton class="h-8 w-full max-w-64" />
-			<Skeleton class="h-36 w-full" />
-			<Skeleton class="h-36 w-full" />
+			<Skeleton class="h-16 w-full" />
+			<Skeleton class="h-28 w-full" />
+			<Skeleton class="h-44 w-full" />
 		</div>
 	{:else if fleetQuery.isError && formattedError}
 		<Alert
@@ -620,94 +808,6 @@
 			</EmptyState>
 		{/if}
 	{:else}
-		<!-- Compact overview strip: host, spec/revision, endpoint/ports, and freshness -->
-		<div class="grid grid-cols-1 gap-px border border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
-			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3">
-				<span class="text-[11px] font-medium text-muted-foreground">
-					{t('detail.summary.hostNode')}
-				</span>
-				<div class="flex min-w-0 flex-wrap items-center gap-1.5">
-					<span class="truncate text-xs font-medium text-foreground">
-						{hostNode?.name ?? instance.node_id}
-					</span>
-					{#if hostNode}
-						<StatusBadge kind="node" value={hostNode.status} />
-					{/if}
-				</div>
-				<span class="truncate font-mono text-[11px] text-muted-foreground" title={instance.node_id}>
-					{instance.node_id}
-				</span>
-			</div>
-
-			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3">
-				<span class="text-[11px] font-medium text-muted-foreground">
-					{t('detail.summary.specRevision')}
-				</span>
-				<div class="flex min-w-0 flex-wrap items-center gap-1.5">
-					{#if instance.managed === true}
-						<span class="font-mono text-xs font-medium text-foreground tabular-nums">
-							r{instance.revision ?? 0} · {formatDesiredState(instance.desired_state)}
-						</span>
-					{:else}
-						<span class="text-xs font-medium text-muted-foreground">
-							{t('detail.summary.readOnly')}
-						</span>
-					{/if}
-					<span class="font-mono text-[11px] text-muted-foreground">
-						{formatInstanceProfile(instance.profile)} · {instance.version?.trim() ||
-							t('runtime.versionUnknown')}
-					</span>
-				</div>
-				<span class="truncate font-mono text-[11px] text-muted-foreground" title={instance.image}>
-					{instance.image}
-				</span>
-			</div>
-
-			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3">
-				<span class="text-[11px] font-medium text-muted-foreground">
-					{t('detail.summary.endpoint')}
-				</span>
-				{#if instance.url}
-					<a
-						href={instance.url}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="inline-flex min-w-0 items-center gap-1 truncate font-mono text-xs text-foreground underline underline-offset-2 hover:text-muted-foreground"
-						title={instance.url}
-					>
-						<span class="truncate">{instance.url}</span>
-						<ExternalLinkIcon class="size-3 shrink-0" />
-					</a>
-				{:else if formattedPortsSummary}
-					<span class="truncate font-mono text-xs text-foreground" title={formattedPortsSummary}>
-						{formattedPortsSummary}
-					</span>
-				{:else}
-					<span class="text-xs text-muted-foreground">—</span>
-				{/if}
-				{#if instance.url && formattedPortsSummary}
-					<span
-						class="truncate font-mono text-[11px] text-muted-foreground"
-						title={formattedPortsSummary}
-					>
-						{formattedPortsSummary}
-					</span>
-				{/if}
-			</div>
-
-			<div class="flex min-w-0 flex-col gap-0.5 bg-card p-3 tabular-nums">
-				<span class="text-[11px] font-medium text-muted-foreground">
-					{t('detail.summary.updated')}
-				</span>
-				<span class="text-xs font-medium text-foreground">
-					{formatRelativeTime(instance.updated_at)}
-				</span>
-				<span class="truncate font-mono text-[11px] text-muted-foreground">
-					{formatTimestamp(instance.updated_at)}
-				</span>
-			</div>
-		</div>
-
 		{#if hostNode?.status === 'offline'}
 			<Alert
 				variant="destructive"
@@ -739,6 +839,87 @@
 			</Alert>
 		{/if}
 
+		<!-- Dedicated Desktop / Computer-Use Hardware Readout -->
+		{#if desktopFormatted}
+			{@const isDesktopProfile = instance.profile === 'desktop'}
+			{@const ds = instance.desktop_status}
+			<Panel
+				kicker={t('detail.desktopPanel.kicker')}
+				title={t('detail.desktopPanel.title')}
+				noPadding
+			>
+				{#snippet actions()}
+					<StatusBadge
+						kind="desktop"
+						value={instance.desktop_status}
+						profile={instance.profile}
+					/>
+				{/snippet}
+				<div
+					class="grid grid-cols-1 gap-px bg-border sm:grid-cols-2 lg:grid-cols-4 font-mono text-xs"
+				>
+					<div class="flex min-w-0 flex-col gap-1 bg-background/60 p-3">
+						<span class="bp-kicker">{t('detail.desktopPanel.runtime')}</span>
+						<span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+							<StatusLed
+								tone={ds?.available ? 'cyan' : isDesktopProfile ? 'warn' : 'muted'}
+								pulse={Boolean(ds?.available)}
+								size="xs"
+							/>
+							<span>
+								{#if ds?.available}
+									{t('detail.desktopPanel.available')}
+								{:else if isDesktopProfile}
+									{t('detail.desktopPanel.unavailable')}
+								{:else}
+									{t('detail.desktopPanel.headless')}
+								{/if}
+							</span>
+						</span>
+					</div>
+
+					<div class="flex min-w-0 flex-col gap-1 bg-background/60 p-3">
+						<span class="bp-kicker">{t('detail.desktopPanel.computerUse')}</span>
+						<span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+							<StatusLed
+								tone={ds?.available && ds?.computer_use_ready
+									? 'ok'
+									: ds?.available || isDesktopProfile
+										? 'warn'
+										: 'muted'}
+								pulse={Boolean(ds?.available && ds?.computer_use_ready)}
+								size="xs"
+							/>
+							<span>
+								{#if ds?.available && ds?.computer_use_ready}
+									{t('detail.desktopPanel.ready')}
+								{:else if ds?.available || isDesktopProfile}
+									{t('detail.desktopPanel.notReady')}
+								{:else}
+									—
+								{/if}
+							</span>
+						</span>
+					</div>
+
+					<div class="flex min-w-0 flex-col gap-1 bg-background/60 p-3">
+						<span class="bp-kicker">{t('detail.desktopPanel.display')}</span>
+						<span class="truncate text-[11px] text-foreground">
+							{desktopFormatted.display ?? '—'}
+						</span>
+					</div>
+
+					<div class="flex min-w-0 flex-col gap-1 bg-background/60 p-3">
+						<span class="bp-kicker">{t('detail.desktopPanel.detail')}</span>
+						<span class="break-words text-[11px] text-muted-foreground">
+							{desktopFormatted.detail ?? desktopFormatted.label}
+						</span>
+					</div>
+				</div>
+			</Panel>
+		{/if}
+
+		<!-- Action Command Bar -->
 		<InstanceActionsBar
 			{instance}
 			hostNodeOffline={hostNode?.status === 'offline'}
@@ -748,6 +929,7 @@
 			onResourcesUpdated={handleResourcesUpdated}
 		/>
 
+		<!-- Job Execution Timeline & Log Telemetry -->
 		{#if effectiveJobId}
 			<JobStatusPanel
 				jobId={effectiveJobId}
@@ -759,6 +941,7 @@
 			/>
 		{/if}
 
+		<!-- Technical Specification Tabs -->
 		<Tabs.Root bind:value={activeTab} class="min-w-0">
 			<Tabs.List>
 				<Tabs.Trigger value="overview">{t('detail.tabs.overview')}</Tabs.Trigger>
@@ -770,7 +953,11 @@
 
 			<Tabs.Content value="overview" class="min-w-0">
 				<div class="flex min-w-0 flex-col gap-4">
-					<Panel title={t('runtime.title')} description={t('runtime.desc')}>
+					<Panel
+						kicker="SPEC // RUNTIME"
+						title={t('runtime.title')}
+						description={t('runtime.desc')}
+					>
 						{#snippet actions()}
 							<StatusBadge kind="profile" value={instance.profile} />
 							{#if instanceDrift}
@@ -782,6 +969,7 @@
 
 					{#if savedResources}
 						<Panel
+							kicker="SPEC // PENDING LIMITS"
 							title={t('runtime.resources.title')}
 							description={t('runtime.resources.desc', {
 								revision: formatNumber(savedResourcesRevision ?? instance.revision ?? 0)
@@ -792,6 +980,7 @@
 					{/if}
 
 					<Panel
+						kicker="SPEC // MODULE"
 						title={t('detail.overview.title')}
 						description={instance.managed === true
 							? t('detail.overview.descManaged')
@@ -806,6 +995,7 @@
 				<div class="flex min-w-0 flex-col gap-4">
 					{#if hostNode}
 						<Panel
+							kicker={hostNodeSlot ? `${t('bus.nodeSlot', { slot: hostNodeSlot })} // HOST` : 'HOST'}
 							title={t('detail.node.panelTitle', { name: hostNode.name })}
 							description={t('detail.node.panelDesc')}
 						>
@@ -820,6 +1010,7 @@
 
 						{#if hostNode.platform}
 							<Panel
+								kicker="PLATFORM // ADR-0002"
 								title={t('detail.platform.panelTitle')}
 								description={t('detail.platform.panelDesc')}
 							>
@@ -827,24 +1018,24 @@
 									<MetadataGrid items={platformMetadata} />
 
 									<div class="flex flex-col gap-1.5">
-										<span class="text-[11px] font-medium text-muted-foreground">
+										<span class="bp-kicker">
 											{t('detail.platform.capabilitiesHeading')}
 										</span>
 										{#if hostNode.platform.capabilities && hostNode.platform.capabilities.length > 0}
 											<div class="flex flex-wrap gap-1.5">
 												{#each hostNode.platform.capabilities as cap (cap)}
-													<Badge variant="outline" class="font-mono">{cap}</Badge>
+													<Badge variant="outline" class="bg-background font-mono">{cap}</Badge>
 												{/each}
 											</div>
 										{:else}
-											<p class="text-xs text-muted-foreground">
+											<p class="font-mono text-xs text-muted-foreground">
 												{t('detail.platform.noCapabilities')}
 											</p>
 										{/if}
 									</div>
 
 									<div class="flex flex-col gap-1.5">
-										<span class="text-[11px] font-medium text-muted-foreground">
+										<span class="bp-kicker">
 											{t('detail.platform.limitationsHeading')}
 										</span>
 										{#if hostNode.platform.limitations && hostNode.platform.limitations.length > 0}
@@ -862,7 +1053,7 @@
 												</ul>
 											</Alert>
 										{:else}
-											<p class="text-xs text-muted-foreground">
+											<p class="font-mono text-xs text-muted-foreground">
 												{t('detail.platform.noLimitations')}
 											</p>
 										{/if}
@@ -887,6 +1078,7 @@
 
 			<Tabs.Content value="ports" class="min-w-0">
 				<Panel
+					kicker="BUS // PORTS"
 					title={t('detail.ports.panelTitle')}
 					description={t('detail.ports.panelDesc')}
 					noPadding
@@ -908,17 +1100,17 @@
 									</div>
 									<div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
 										<div class="flex min-w-0 flex-col">
-											<span>{t('detail.ports.col.containerPort')}</span>
+											<span class="bp-kicker">{t('detail.ports.col.containerPort')}</span>
 											<span class="font-mono text-foreground">{port.container_port}</span>
 										</div>
 										<div class="flex min-w-0 flex-col">
-											<span>{t('detail.ports.col.hostPort')}</span>
+											<span class="bp-kicker">{t('detail.ports.col.hostPort')}</span>
 											<span class="font-mono text-foreground">
 												{port.host_port != null ? port.host_port : '—'}
 											</span>
 										</div>
 										<div class="col-span-2 flex min-w-0 flex-col">
-											<span>{t('detail.ports.col.hostBindIp')}</span>
+											<span class="bp-kicker">{t('detail.ports.col.hostBindIp')}</span>
 											<span class="break-all font-mono text-foreground">
 												{port.host_ip ?? '—'}
 											</span>
