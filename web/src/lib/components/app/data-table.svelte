@@ -37,6 +37,8 @@
 		data,
 		columns,
 		initialSorting = [],
+		getRowClass,
+		onRowHover,
 		empty,
 		class: className
 	}: {
@@ -44,6 +46,8 @@
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		columns: ReadonlyArray<ColumnDef<BackplaneTableFeatures, TData, any>>;
 		initialSorting?: SortingState;
+		getRowClass?: (row: TData) => string;
+		onRowHover?: (row: TData | null) => void;
 		empty?: Snippet;
 		class?: string;
 	} = $props();
@@ -76,28 +80,28 @@
 	<Table.Root class="w-full border-collapse text-xs">
 		<Table.Header>
 			{#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-				<Table.Row class="border-b border-border bg-muted/40 hover:bg-muted/40">
+				<Table.Row class="border-b border-border bg-background/70 hover:bg-background/70">
 					{#each headerGroup.headers as header (header.id)}
 						{@const canSort = !header.isPlaceholder && header.column.getCanSort()}
 						{@const sorted = canSort ? header.column.getIsSorted() : false}
 						<Table.Head
 							colspan={header.colSpan}
-							class="h-8 px-2.5 text-[11px] font-medium tracking-normal text-muted-foreground"
+							class="h-8 px-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-muted-foreground"
 						>
 							{#if !header.isPlaceholder}
 								{#if canSort}
 									<button
 										type="button"
-										class="inline-flex items-center gap-1 text-left font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+										class="bp-transition inline-flex items-center gap-1 text-left font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
 										onclick={(e) => header.column.getToggleSortingHandler()?.(e)}
 									>
 										<FlexRender {header} />
 										{#if sorted === 'asc'}
-											<ArrowUpIcon class="size-3 text-foreground" />
+											<ArrowUpIcon class="size-3 bp-signal-text" />
 										{:else if sorted === 'desc'}
-											<ArrowDownIcon class="size-3 text-foreground" />
+											<ArrowDownIcon class="size-3 bp-signal-text" />
 										{:else}
-											<ArrowUpDownIcon class="size-3 opacity-40" />
+											<ArrowUpDownIcon class="size-2.5 opacity-40" />
 										{/if}
 									</button>
 								{:else}
@@ -116,15 +120,22 @@
 						{#if empty}
 							{@render empty()}
 						{:else}
-							<span class="text-xs text-muted-foreground">{t('common.noRecords')}</span>
+							<span class="font-mono text-xs text-muted-foreground">{t('common.noRecords')}</span>
 						{/if}
 					</Table.Cell>
 				</Table.Row>
 			{:else}
 				{#each rows as row (row.id)}
-					<Table.Row class="h-8 border-b border-border last:border-b-0">
+					<Table.Row
+						class={cn(
+							'bp-transition h-10 border-b border-border last:border-b-0 hover:bg-accent/55',
+							getRowClass ? getRowClass(row.original) : ''
+						)}
+						onmouseenter={() => onRowHover?.(row.original)}
+						onmouseleave={() => onRowHover?.(null)}
+					>
 						{#each row.getAllCells() as cell (cell.id)}
-							<Table.Cell class="px-2.5 py-1.5 text-xs tabular-nums">
+							<Table.Cell class="px-2.5 py-2 text-xs tabular-nums">
 								<FlexRender {cell} />
 							</Table.Cell>
 						{/each}

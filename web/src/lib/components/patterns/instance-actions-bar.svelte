@@ -1,3 +1,4 @@
+<!-- Signal Backplane Device Action Command Bar: lifecycle controls for managed instances or read-only lock notice for discovered containers. -->
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
@@ -115,6 +116,7 @@
 
 {#if instance.managed === true}
 	<Panel
+		kicker="CMD // LIFECYCLE"
 		title={t('actionsBar.title')}
 		description={hostNodeOffline ? t('actionsBar.descOffline') : t('actionsBar.descOnline')}
 	>
@@ -122,12 +124,16 @@
 			<div class="flex flex-wrap items-center gap-1.5">
 				<StatusBadge kind="managed" value={true} />
 				{#if instance.desired_state}
-					<span class="font-mono text-[11px] text-muted-foreground">
+					<span
+						class="border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+					>
 						{t('actionsBar.desired', { state: formatDesiredState(instance.desired_state) })}
 					</span>
 				{/if}
 				{#if instance.revision != null && instance.revision > 0}
-					<span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+					<span
+						class="border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums"
+					>
 						r{instance.revision}
 					</span>
 				{/if}
@@ -137,9 +143,9 @@
 		<div class="flex flex-col gap-3">
 			<div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
 				<Button
-					variant="outline"
+					variant={instance.state === 'stopped' ? 'default' : 'outline'}
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy || instance.state === 'running'}
 					onclick={() => void runAction('start')}
 				>
@@ -154,7 +160,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy || instance.state === 'stopped'}
 					onclick={() => void runAction('stop')}
 				>
@@ -169,7 +175,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy}
 					onclick={() => void runAction('restart')}
 				>
@@ -184,7 +190,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy}
 					onclick={() => (updateDialogOpen = true)}
 				>
@@ -195,7 +201,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy}
 					onclick={() => (resourcesDialogOpen = true)}
 				>
@@ -206,7 +212,7 @@
 				<Button
 					variant="destructive"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto sm:ml-auto"
 					disabled={isBusy}
 					onclick={() => (removeDialogOpen = true)}
 				>
@@ -216,7 +222,7 @@
 
 				{#if busy && !actionMutation.isPending}
 					<span
-						class="col-span-2 inline-flex items-center gap-1.5 text-[11px] text-muted-foreground sm:col-span-1"
+						class="col-span-2 inline-flex items-center gap-1.5 font-mono text-[11px] bp-warn-text sm:col-span-1"
 					>
 						<Spinner class="size-3" />
 						<span>{t('actionsBar.jobInProgress')}</span>

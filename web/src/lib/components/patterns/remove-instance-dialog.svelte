@@ -229,10 +229,15 @@
 {#if instance}
 	<Dialog.Root bind:open>
 		<Dialog.Content
-			class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border p-0 ring-0 shadow-none sm:max-w-lg"
+			class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border border-t-2 bg-card p-0 ring-0 shadow-none sm:max-w-lg {isDestructiveSubmit
+				? 'border-t-destructive'
+				: 'border-t-primary'}"
 		>
-			<Dialog.Header class="shrink-0 border-b border-border px-4 py-3 pr-10">
-				<Dialog.Title class="break-words text-sm font-semibold tracking-tight">
+			<Dialog.Header class="shrink-0 border-b border-border bg-background/80 px-4 py-3 pr-10">
+				<span class="bp-kicker {isDestructiveSubmit ? 'bp-danger-text' : 'bp-signal-text'}">
+					{t('cmd.remove')}
+				</span>
+				<Dialog.Title class="break-words text-sm font-semibold tracking-tight text-foreground">
 					{t('removeDialog.title', { name: instance.name })}
 				</Dialog.Title>
 				<Dialog.Description class="break-words text-[11px] text-muted-foreground">
@@ -278,11 +283,11 @@
 												{@const selected = $formData.choice === opt.value}
 												<label
 													for={opt.id}
-													class="flex min-h-11 cursor-pointer items-start gap-2.5 border p-2.5 transition-colors {selected
+													class="bp-transition flex min-h-11 cursor-pointer items-start gap-2.5 border p-2.5 {selected
 														? opt.destructive
-															? 'border-destructive bg-destructive/5'
-															: 'border-foreground bg-muted/40'
-														: 'border-border bg-card hover:bg-muted/20'} {isSubmitting
+															? 'border-destructive bg-destructive/10'
+															: 'border-primary bg-[var(--bp-signal-dim)]'
+														: 'border-border bg-background/60 hover:bg-accent/40'} {isSubmitting
 														? 'pointer-events-none opacity-60'
 														: ''}"
 												>
@@ -320,7 +325,7 @@
 					{/if}
 
 					{#if $formData.choice === 'archive'}
-						<div class="flex flex-col gap-2 border border-border bg-muted/20 p-2.5">
+						<div class="flex flex-col gap-2 border border-border bg-background/60 p-2.5">
 							<label
 								for="remove-archive-delete-data"
 								class="flex min-h-9 cursor-pointer items-start gap-2.5 text-xs text-foreground"
@@ -425,12 +430,12 @@
 					{/if}
 				</div>
 
-				<Dialog.Footer class="shrink-0 border-t border-border bg-popover px-4 py-3">
+				<Dialog.Footer class="shrink-0 border-t border-border bg-background/80 px-4 py-3">
 					<Button
 						type="button"
 						variant="outline"
 						size="sm"
-						class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+						class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 						disabled={isSubmitting}
 						onclick={() => (open = false)}
 					>
@@ -440,7 +445,7 @@
 						type="submit"
 						variant={isDestructiveSubmit ? 'destructive' : 'default'}
 						size="sm"
-						class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+						class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 						disabled={!canSubmit}
 					>
 						{#if isSubmitting}

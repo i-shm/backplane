@@ -14,7 +14,7 @@
 <UiTabs.Trigger
 	bind:ref
 	class={cn(
-		'min-h-10 flex-none whitespace-nowrap rounded-none border-0 px-1 py-1.5 text-xs font-medium text-muted-foreground data-active:text-foreground md:min-h-0',
+		'bp-transition min-h-10 flex-none whitespace-nowrap rounded-none border-0 px-1 py-2 font-mono text-[11px] font-medium uppercase tracking-[0.06em] text-muted-foreground after:bg-primary hover:text-foreground data-active:text-primary md:min-h-0',
 		className
 	)}
 	{...restProps}

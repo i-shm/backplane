@@ -53,10 +53,15 @@
 </script>
 
 {#if fullDigest && shortDigest}
-	<span class={cn('inline-flex min-w-0 max-w-full items-center gap-1', className)}>
+	<span
+		class={cn(
+			'inline-flex min-w-0 max-w-full items-center gap-1 border border-border bg-background/80 pl-1.5 pr-0.5',
+			className
+		)}
+	>
 		<span
 			class={cn(
-				'font-mono text-[11px] text-muted-foreground',
+				'font-mono text-[10px] tracking-[0.02em] text-muted-foreground tabular-nums',
 				showFull ? 'break-all text-foreground' : 'truncate'
 			)}
 			title={fullDigest}
@@ -67,20 +72,20 @@
 			type="button"
 			variant="ghost"
 			size="icon-xs"
-			class="size-5 shrink-0 text-muted-foreground hover:text-foreground"
+			class="size-5 shrink-0 text-muted-foreground hover:text-primary"
 			aria-label={copied ? t('runtime.copiedDigestAria') : t('runtime.copyDigestAria')}
 			title={copied ? t('common.copied') : t('runtime.copyDigestAria')}
 			onclick={copyDigest}
 		>
 			{#if copied}
-				<CheckIcon class="size-2.5" />
+				<CheckIcon class="size-2.5 bp-signal-text" />
 			{:else}
 				<CopyIcon class="size-2.5" />
 			{/if}
 		</Button>
 	</span>
 {:else}
-	<span class={cn('text-[11px] text-muted-foreground', className)}>
+	<span class={cn('font-mono text-[10px] text-muted-foreground', className)}>
 		{t('runtime.digestUnknown')}
 	</span>
 {/if}

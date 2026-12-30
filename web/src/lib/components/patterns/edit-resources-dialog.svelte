@@ -149,10 +149,11 @@
 {#if instance}
 	<Dialog.Root bind:open>
 		<Dialog.Content
-			class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border p-0 ring-0 shadow-none sm:max-w-lg"
+			class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border border-t-2 border-t-primary bg-card p-0 ring-0 shadow-none sm:max-w-lg"
 		>
-			<Dialog.Header class="shrink-0 border-b border-border px-4 py-3 pr-10">
-				<Dialog.Title class="break-words text-sm font-semibold tracking-tight">
+			<Dialog.Header class="shrink-0 border-b border-border bg-background/80 px-4 py-3 pr-10">
+				<span class="bp-kicker bp-signal-text">{t('cmd.resources')}</span>
+				<Dialog.Title class="break-words text-sm font-semibold tracking-tight text-foreground">
 					{t('resourcesDialog.title', { name: instance.name })}
 				</Dialog.Title>
 				<Dialog.Description class="break-words text-[11px] text-muted-foreground">
@@ -182,8 +183,8 @@
 					</Alert>
 
 					{#if savedResources}
-						<div class="flex flex-col gap-1.5 border border-border bg-muted/30 p-2.5 text-[11px]">
-							<span class="font-medium text-muted-foreground">
+						<div class="flex flex-col gap-1.5 border border-border bg-background/60 p-2.5 text-[11px]">
+							<span class="bp-kicker">
 								{t('resourcesDialog.savedHeading', {
 									revision: formatNumber(instance.revision ?? 0)
 								})}
@@ -394,12 +395,12 @@
 					{/if}
 				</div>
 
-				<Dialog.Footer class="shrink-0 border-t border-border bg-popover px-4 py-3">
+				<Dialog.Footer class="shrink-0 border-t border-border bg-background/80 px-4 py-3">
 					<Button
 						type="button"
 						variant="outline"
 						size="sm"
-						class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+						class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 						disabled={isSubmitting}
 						onclick={() => (open = false)}
 					>
@@ -409,7 +410,7 @@
 						type="submit"
 						variant="default"
 						size="sm"
-						class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+						class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 						disabled={isSubmitting || instance.managed !== true}
 					>
 						{#if isSubmitting}

@@ -9,6 +9,7 @@
 		NodeStatus,
 		SupportTier
 	} from '$lib/api/generated/types.gen';
+	import StatusLed from '$lib/components/app/status-led.svelte';
 	import {
 		formatDesktopStatus,
 		formatHealthStatus,
@@ -42,91 +43,123 @@
 
 	let props: StatusProps = $props();
 
-	const resolved = $derived.by((): { label: string; tone: SemanticTone; title?: string } => {
-		switch (props.kind) {
-			case 'node':
-				switch (props.value) {
-					case 'online':
-						return { label: formatNodeStatus(props.value), tone: 'ok' };
-					case 'degraded':
-						return { label: formatNodeStatus(props.value), tone: 'warn' };
-					case 'offline':
-						return { label: formatNodeStatus(props.value), tone: 'error' };
+	const resolved = $derived.by(
+		(): {
+			label: string;
+			tone: SemanticTone;
+			led?: boolean;
+			pulse?: boolean;
+			title?: string;
+		} => {
+			switch (props.kind) {
+				case 'node':
+					switch (props.value) {
+						case 'online':
+							return { label: formatNodeStatus(props.value), tone: 'ok', led: true, pulse: true };
+						case 'degraded':
+							return { label: formatNodeStatus(props.value), tone: 'warn', led: true, pulse: true };
+						case 'offline':
+							return { label: formatNodeStatus(props.value), tone: 'error', led: true };
+					}
+				case 'instance':
+					switch (props.value) {
+						case 'running':
+							return {
+								label: formatInstanceState(props.value),
+								tone: 'ok',
+								led: true,
+								pulse: true
+							};
+						case 'pending':
+							return { label: formatInstanceState(props.value), tone: 'muted', led: true };
+						case 'provisioning':
+							return {
+								label: formatInstanceState(props.value),
+								tone: 'warn',
+								led: true,
+								pulse: true
+							};
+						case 'degraded':
+							return {
+								label: formatInstanceState(props.value),
+								tone: 'warn',
+								led: true,
+								pulse: true
+							};
+						case 'stopped':
+							return { label: formatInstanceState(props.value), tone: 'muted', led: true };
+						case 'failed':
+							return { label: formatInstanceState(props.value), tone: 'error', led: true };
+						case 'deleting':
+							return {
+								label: formatInstanceState(props.value),
+								tone: 'warn',
+								led: true,
+								pulse: true
+							};
+					}
+				case 'health':
+					switch (props.value) {
+						case 'healthy':
+							return { label: formatHealthStatus(props.value), tone: 'ok', led: true };
+						case 'unhealthy':
+							return { label: formatHealthStatus(props.value), tone: 'error', led: true };
+						case 'unknown':
+							return { label: formatHealthStatus(props.value), tone: 'muted' };
+					}
+				case 'tier':
+					switch (props.value) {
+						case 'tier1':
+							return { label: formatSupportTier(props.value), tone: 'ok' };
+						case 'tier2':
+							return { label: formatSupportTier(props.value), tone: 'warn' };
+						case 'unsupported':
+							return { label: formatSupportTier(props.value), tone: 'error' };
+					}
+				case 'job':
+					switch (props.value) {
+						case 'pending':
+							return { label: formatJobStatus(props.value), tone: 'muted', led: true, pulse: true };
+						case 'running':
+							return { label: formatJobStatus(props.value), tone: 'warn', led: true, pulse: true };
+						case 'succeeded':
+							return { label: formatJobStatus(props.value), tone: 'ok', led: true };
+						case 'failed':
+							return { label: formatJobStatus(props.value), tone: 'error', led: true };
+					}
+				case 'managed':
+					return props.value
+						? { label: t('status.ownership.managed'), tone: 'ok' }
+						: { label: t('status.ownership.discovered'), tone: 'muted' };
+				case 'profile':
+					return {
+						label: t('bus.profileTag', {
+							profile: formatInstanceProfile(props.value).toUpperCase()
+						}),
+						tone: props.value === 'desktop' ? 'cyan' : 'muted'
+					};
+				case 'desktop': {
+					const formatted = formatDesktopStatus(props.value, props.profile);
+					const tooltipParts = [formatted.label];
+					if (formatted.display) {
+						tooltipParts.push(t('runtime.desktop.display', { display: formatted.display }));
+					}
+					if (formatted.detail) {
+						tooltipParts.push(formatted.detail);
+					}
+					return {
+						label: props.compact ? formatted.shortLabel : formatted.label,
+						tone: formatted.tone === 'ok' ? 'cyan' : formatted.tone,
+						led: formatted.tone === 'ok' || formatted.tone === 'warn',
+						pulse: formatted.tone === 'ok',
+						title: tooltipParts.join(' · ')
+					};
 				}
-			case 'instance':
-				switch (props.value) {
-					case 'running':
-						return { label: formatInstanceState(props.value), tone: 'ok' };
-					case 'pending':
-						return { label: formatInstanceState(props.value), tone: 'muted' };
-					case 'provisioning':
-						return { label: formatInstanceState(props.value), tone: 'warn' };
-					case 'degraded':
-						return { label: formatInstanceState(props.value), tone: 'warn' };
-					case 'stopped':
-						return { label: formatInstanceState(props.value), tone: 'muted' };
-					case 'failed':
-						return { label: formatInstanceState(props.value), tone: 'error' };
-					case 'deleting':
-						return { label: formatInstanceState(props.value), tone: 'warn' };
-				}
-			case 'health':
-				switch (props.value) {
-					case 'healthy':
-						return { label: formatHealthStatus(props.value), tone: 'ok' };
-					case 'unhealthy':
-						return { label: formatHealthStatus(props.value), tone: 'error' };
-					case 'unknown':
-						return { label: formatHealthStatus(props.value), tone: 'muted' };
-				}
-			case 'tier':
-				switch (props.value) {
-					case 'tier1':
-						return { label: formatSupportTier(props.value), tone: 'ok' };
-					case 'tier2':
-						return { label: formatSupportTier(props.value), tone: 'warn' };
-					case 'unsupported':
-						return { label: formatSupportTier(props.value), tone: 'error' };
-				}
-			case 'job':
-				switch (props.value) {
-					case 'pending':
-						return { label: formatJobStatus(props.value), tone: 'muted' };
-					case 'running':
-						return { label: formatJobStatus(props.value), tone: 'warn' };
-					case 'succeeded':
-						return { label: formatJobStatus(props.value), tone: 'ok' };
-					case 'failed':
-						return { label: formatJobStatus(props.value), tone: 'error' };
-				}
-			case 'managed':
-				return props.value
-					? { label: t('status.ownership.managed'), tone: 'ok' }
-					: { label: t('status.ownership.discovered'), tone: 'muted' };
-			case 'profile':
-				return {
-					label: formatInstanceProfile(props.value),
-					tone: props.value === 'desktop' ? 'ok' : 'muted'
-				};
-			case 'desktop': {
-				const formatted = formatDesktopStatus(props.value, props.profile);
-				const tooltipParts = [formatted.label];
-				if (formatted.display) {
-					tooltipParts.push(t('runtime.desktop.display', { display: formatted.display }));
-				}
-				if (formatted.detail) {
-					tooltipParts.push(formatted.detail);
-				}
-				return {
-					label: props.compact ? formatted.shortLabel : formatted.label,
-					tone: formatted.tone,
-					title: tooltipParts.join(' · ')
-				};
+				case 'drift':
+					return { label: t('runtime.drift.badge'), tone: 'warn', led: true };
 			}
-			case 'drift':
-				return { label: t('runtime.drift.badge'), tone: 'warn' };
 		}
-	});
+	);
 
 	const toneClass = $derived.by(() => {
 		switch (resolved.tone) {
@@ -136,6 +169,8 @@
 				return 'bp-status-warn';
 			case 'error':
 				return 'bp-status-error';
+			case 'cyan':
+				return 'bp-status-cyan';
 			case 'muted':
 				return 'bp-status-muted';
 		}
@@ -146,10 +181,13 @@
 	variant="outline"
 	title={props.title ?? resolved.title}
 	class={cn(
-		'h-5 rounded-none border px-1.5 py-0 text-[11px] font-medium tracking-normal tabular-nums',
+		'h-5 gap-1.5 rounded-none border px-1.5 py-0 font-mono text-[10px] font-medium uppercase tracking-[0.04em] tabular-nums',
 		toneClass,
 		props.class
 	)}
 >
-	{resolved.label}
+	{#if resolved.led}
+		<StatusLed tone={resolved.tone} pulse={Boolean(resolved.pulse)} size="xs" />
+	{/if}
+	<span>{resolved.label}</span>
 </UiBadge>

@@ -23,15 +23,26 @@
 	} = $props();
 </script>
 
-<UiAlert.Root {variant} class={cn('min-w-0 rounded-none px-3 py-2.5 shadow-none', className)}>
+<UiAlert.Root
+	{variant}
+	class={cn(
+		'min-w-0 rounded-none border border-border px-3 py-2.5 shadow-none',
+		variant === 'destructive'
+			? 'border-l-2 border-l-destructive bg-destructive/8'
+			: 'border-l-2 border-l-[var(--bp-warn)] bg-card',
+		className
+	)}
+>
 	{#if icon}
 		{@render icon()}
 	{/if}
 	{#if title}
-		<UiAlert.Title class="min-w-0 break-words text-xs font-medium">{title}</UiAlert.Title>
+		<UiAlert.Title class="min-w-0 break-words font-mono text-[11px] font-semibold uppercase tracking-[0.04em]">
+			{title}
+		</UiAlert.Title>
 	{/if}
 	{#if description || children}
-		<UiAlert.Description class="min-w-0 break-words text-xs">
+		<UiAlert.Description class="min-w-0 break-words text-xs text-muted-foreground">
 			{#if description}
 				<p class="break-words">{description}</p>
 			{/if}

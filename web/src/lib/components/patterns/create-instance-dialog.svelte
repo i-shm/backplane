@@ -185,10 +185,11 @@
 
 <Dialog.Root bind:open>
 	<Dialog.Content
-		class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border p-0 ring-0 shadow-none sm:max-w-lg"
+		class="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-none border border-border border-t-2 border-t-primary bg-card p-0 ring-0 shadow-none sm:max-w-lg"
 	>
-		<Dialog.Header class="shrink-0 border-b border-border px-4 py-3 pr-10">
-			<Dialog.Title class="text-sm font-semibold tracking-tight">
+		<Dialog.Header class="shrink-0 border-b border-border bg-background/80 px-4 py-3 pr-10">
+			<span class="bp-kicker bp-signal-text">{t('cmd.create')}</span>
+			<Dialog.Title class="text-sm font-semibold tracking-tight text-foreground">
 				{t('createDialog.title')}
 			</Dialog.Title>
 			<Dialog.Description class="break-words text-[11px] text-muted-foreground">
@@ -352,9 +353,9 @@
 										{@const selected = $formData.profile === opt.value}
 										<label
 											for={opt.id}
-											class="flex min-h-11 cursor-pointer items-start gap-2.5 border p-2.5 transition-colors {selected
-												? 'border-foreground bg-muted/40'
-												: 'border-border bg-card hover:bg-muted/20'} {isSubmitting
+											class="bp-transition flex min-h-11 cursor-pointer items-start gap-2.5 border p-2.5 {selected
+												? 'border-primary bg-[var(--bp-signal-dim)]'
+												: 'border-border bg-background/60 hover:bg-accent/40'} {isSubmitting
 												? 'pointer-events-none opacity-60'
 												: ''}"
 										>
@@ -465,7 +466,7 @@
 			</div>
 
 			<div
-				class="flex items-center justify-between gap-2 border border-border bg-muted/30 px-2.5 py-2"
+				class="flex items-center justify-between gap-2 border border-border bg-background/60 px-2.5 py-2"
 			>
 				<div class="flex flex-col gap-0.5">
 					<Field.Label for="create-instance-advanced" class="text-[11px] font-medium">
@@ -706,12 +707,12 @@
 			{/if}
 			</div>
 
-			<Dialog.Footer class="shrink-0 border-t border-border bg-popover px-4 py-3">
+			<Dialog.Footer class="shrink-0 border-t border-border bg-background/80 px-4 py-3">
 				<Button
 					type="button"
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 					disabled={isSubmitting}
 					onclick={() => (open = false)}
 				>
@@ -721,7 +722,7 @@
 					type="submit"
 					variant="default"
 					size="sm"
-					class="min-h-11 w-full sm:min-h-0 sm:w-auto"
+					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:w-auto"
 					disabled={isSubmitting || nodes.length === 0}
 				>
 					{#if isSubmitting}

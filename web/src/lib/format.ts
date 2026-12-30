@@ -362,7 +362,43 @@ export function formatShortDigest(digest: string | null | undefined): string | n
 	return trimmed.slice(0, 12);
 }
 
-export type SemanticTone = 'ok' | 'warn' | 'error' | 'muted';
+export type SemanticTone = 'ok' | 'warn' | 'error' | 'muted' | 'cyan';
+
+/**
+ * Formats a zero-indexed node position as a 2-digit hardware slot label (e.g. `01`, `02`).
+ */
+export function formatNodeSlotNumber(index: number): string {
+	return String(index + 1).padStart(2, '0');
+}
+
+/**
+ * Returns the primary exposed port number for technical bus tagging (`PORT 19122`),
+ * preferring a published host port and falling back to the container port.
+ */
+export function extractPrimaryPort(ports: ReadonlyArray<PortMapping> | null | undefined): number | null {
+	if (!ports || ports.length === 0) return null;
+	const published = ports.find((p) => p.host_port != null);
+	if (published && published.host_port != null) {
+		return published.host_port;
+	}
+	return ports[0]?.container_port ?? null;
+}
+
+/**
+ * Returns `true` when an instance warrants operator attention (failed/degraded state,
+ * unhealthy check, offline hosting node, or detected Hermes version drift).
+ */
+export function isInstanceAttention(
+	instance: InstanceSummary,
+	hostNodeStatus?: NodeStatus | null,
+	drift?: VersionDriftInfo | null
+): boolean {
+	if (instance.state === 'failed' || instance.state === 'degraded') return true;
+	if (instance.health === 'unhealthy') return true;
+	if (hostNodeStatus === 'offline') return true;
+	if (drift != null) return true;
+	return false;
+}
 
 export interface FormattedDesktopStatus {
 	label: string;

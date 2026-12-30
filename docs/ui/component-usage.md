@@ -11,7 +11,7 @@
 - **Typography**: SF Pro (`SF Pro Text` / `SF Pro Display`) for Latin/digits with `Noto Sans CJK SC` / `PingFang SC` fallback (Inter font import removed)
 - **Registry inventory source**: `docs/ui/installed-components.json`
 - **Total vendored components**: **62** (all remain installed under `web/src/lib/components/ui/**`)
-- **Product usage**: **26** `active-product`, **35** `installed-unused` (reserved for future phases), **1** `prohibited-by-policy` (`native-select`)
+- **Product usage**: **25** `active-product`, **36** `installed-unused` (reserved for future phases), **1** `prohibited-by-policy` (`native-select`)
 - **Admin catalog status**: Removed from the product UI (`/system/components` navigation, breadcrumbs, and route dependencies have been removed; vendored components remain installed for future phases)
 
 ## Boundary rules
@@ -45,7 +45,7 @@
 | 18 | `collapsible` | `web/src/lib/components/ui/collapsible` | — | Reserved | `installed-unused` |
 | 19 | `command` | `web/src/lib/components/ui/command` | — | Reserved for Phase 2+ command palette & searchable comboboxes | `installed-unused` |
 | 20 | `context-menu` | `web/src/lib/components/ui/context-menu` | — | Reserved | `installed-unused` |
-| 21 | `dialog` | `web/src/lib/components/ui/dialog` | `patterns/create-instance-dialog.svelte`, `patterns/remove-instance-dialog.svelte` | `/`, `/instances/[id]` (create managed instance modal; unified remove/archive/export modal) | `active-product` |
+| 21 | `dialog` | `web/src/lib/components/ui/dialog` | `patterns/create-instance-dialog.svelte`, `patterns/update-instance-dialog.svelte`, `patterns/edit-resources-dialog.svelte`, `patterns/remove-instance-dialog.svelte` | Global shell & `/instances/[id]` (create, update Hermes, edit resources, and remove/archive/export command sheets) | `active-product` |
 | 22 | `drawer` | `web/src/lib/components/ui/drawer` | — | Reserved for mobile overlays | `installed-unused` |
 | 23 | `dropdown-menu` | `web/src/lib/components/ui/dropdown-menu` | `patterns/instances-table.svelte` | `/` (managed instance row quick actions) | `active-product` |
 | 24 | `empty` | `web/src/lib/components/ui/empty` | `app/empty-state.svelte` | `/`, `/instances/[id]` (empty nodes/instances, not-found/deleted instance, no ports) | `active-product` |
@@ -73,8 +73,8 @@
 | 46 | `scroll-area` | `web/src/lib/components/ui/scroll-area` | — | Reserved for Phase 2+ log viewports | `installed-unused` |
 | 47 | `select` | `web/src/lib/components/ui/select` | `app/select-filter.svelte`, `app/locale-switcher.svelte`, `patterns/create-instance-dialog.svelte` | Global shell (language switcher), `/` (node status filter, instance state & ownership filters, create-instance target node selector) | `active-product` |
 | 48 | `separator` | `web/src/lib/components/ui/separator` | `app/separator.svelte`, `patterns/app-shell.svelte` | Global shell header | `active-product` |
-| 49 | `sheet` | `web/src/lib/components/ui/sheet` | `patterns/app-shell.svelte` (and indirect via `Sidebar`) | Mobile navigation drawer (`< md`) across all routes | `active-product` |
-| 50 | `sidebar` | `web/src/lib/components/ui/sidebar` | `patterns/app-shell.svelte` | Global navigation rail across all routes | `active-product` |
+| 49 | `sheet` | `web/src/lib/components/ui/sheet` | `patterns/app-shell.svelte` | Mobile navigation drawer (`< md`) and right-side Activity / Job Signal slide-over sheet across all routes | `active-product` |
+| 50 | `sidebar` | `web/src/lib/components/ui/sidebar` | — | Superseded by 64px Signal Backplane left rail in `patterns/app-shell.svelte`; retained vendored | `installed-unused` |
 | 51 | `skeleton` | `web/src/lib/components/ui/skeleton` | `app/skeleton.svelte` | `/`, `/instances/[id]` loading states | `active-product` |
 | 52 | `slider` | `web/src/lib/components/ui/slider` | — | Reserved for Phase 2+ CPU/memory limit controls | `installed-unused` |
 | 53 | `sonner` | `web/src/lib/components/ui/sonner` | `app/toaster.svelte` | Global `+layout.svelte` toast host | `active-product` |
@@ -85,7 +85,7 @@
 | 58 | `textarea` | `web/src/lib/components/ui/textarea` | `app/textarea.svelte`, `patterns/create-instance-dialog.svelte` | `/` (create-instance environment variables `KEY=VALUE` input) | `active-product` |
 | 59 | `toggle` | `web/src/lib/components/ui/toggle` | — | Reserved | `installed-unused` |
 | 60 | `toggle-group` | `web/src/lib/components/ui/toggle-group` | — | Reserved | `installed-unused` |
-| 61 | `tooltip` | `web/src/lib/components/ui/tooltip` | Indirect via `Sidebar.Provider` / `Sidebar.MenuButton` | Collapsed sidebar icon tooltips (`patterns/app-shell.svelte`) | `active-product` |
+| 61 | `tooltip` | `web/src/lib/components/ui/tooltip` | `patterns/app-shell.svelte` | 64px desktop signal rail icon/status tooltips (`patterns/app-shell.svelte`) | `active-product` |
 | 62 | `trace` | `web/src/lib/components/ui/trace` | — | Reserved for Phase 2+ job execution traces | `installed-unused` |
 
 ## Audit gates

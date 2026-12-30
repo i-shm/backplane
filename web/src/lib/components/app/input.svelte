@@ -21,6 +21,9 @@
 	bind:ref
 	bind:value
 	{type}
-	class={cn('h-7 rounded-none bg-background text-xs shadow-none', className)}
+	class={cn(
+		'bp-transition h-7 rounded-none border-border bg-background text-xs text-foreground placeholder:text-muted-foreground/80 shadow-none focus-visible:border-primary focus-visible:ring-1 focus-visible:ring-primary/40',
+		className
+	)}
 	{...restProps}
 />
