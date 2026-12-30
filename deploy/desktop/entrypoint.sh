@@ -245,4 +245,11 @@ elif [ "$1" = "gateway" ] || [ "$1" = "computer-use" ]; then
     set -- hermes "$@"
 fi
 
+# A freshly-created instance's data directory is created by the node agent;
+# inside rootless Podman it may not be owned by the Hermes runtime user. Make
+# sure the CLI/gateway can write config.yaml, .env, auth files and database.
+if id -u hermes >/dev/null 2>&1; then
+    chown -R hermes:hermes "${HERMES_HOME:-/opt/data}" 2>/dev/null || true
+fi
+
 exec "$@"
