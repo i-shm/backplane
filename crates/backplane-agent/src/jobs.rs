@@ -590,8 +590,18 @@ async fn run_hermes_exec_checked(
     cmd: Vec<String>,
     stdin: Option<Vec<u8>>,
 ) -> Result<(), String> {
+    let mut normalized = cmd;
+    if normalized.first().is_some_and(|c| c == HERMES_EXEC_PATH) {
+        let mut args = normalized.split_off(1);
+        normalized = vec![
+            "/opt/hermes/.venv/bin/python".to_owned(),
+            "-c".to_owned(),
+            "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())".to_owned(),
+        ];
+        normalized.extend(args.drain(..));
+    }
     let spec = ExecSpec {
-        cmd,
+        cmd: normalized,
         user: Some(HERMES_EXEC_USER.to_owned()),
         stdin,
     };
@@ -1188,6 +1198,19 @@ async fn execute_create_instance(
                 &create_spec.name,
                 expected_instance_id.as_str(),
                 err,
+            )
+            .await;
+            return Err(msg);
+        }
+        if let Err(err) = runtime
+            .restart_container(&create_spec.name, expected_instance_id.as_str())
+            .await
+        {
+            let msg = rollback_created_container(
+                runtime,
+                &create_spec.name,
+                expected_instance_id.as_str(),
+                format!("failed to restart after webapp provisioning: {err}"),
             )
             .await;
             return Err(msg);
@@ -2431,21 +2454,47 @@ mod tests {
         assert_eq!(exec_calls.len(), 5);
         assert_eq!(
             exec_calls[0].cmd,
-            vec![HERMES_EXEC_PATH, "config", "set", "webapp.enabled", "true"]
+            vec![
+                "/opt/hermes/.venv/bin/python",
+                "-c",
+                "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
+                "config",
+                "set",
+                "webapp.enabled",
+                "true"
+            ]
         );
         assert_eq!(exec_calls[0].user.as_deref(), Some("hermes"));
         assert_eq!(
             exec_calls[1].cmd,
-            vec![HERMES_EXEC_PATH, "config", "set", "webapp.host", "0.0.0.0"]
+            vec![
+                "/opt/hermes/.venv/bin/python",
+                "-c",
+                "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
+                "config",
+                "set",
+                "webapp.host",
+                "0.0.0.0"
+            ]
         );
         assert_eq!(
             exec_calls[2].cmd,
-            vec![HERMES_EXEC_PATH, "config", "set", "webapp.port", "9120"]
+            vec![
+                "/opt/hermes/.venv/bin/python",
+                "-c",
+                "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
+                "config",
+                "set",
+                "webapp.port",
+                "9120"
+            ]
         );
         assert_eq!(
             exec_calls[3].cmd,
             vec![
-                HERMES_EXEC_PATH,
+                "/opt/hermes/.venv/bin/python",
+                "-c",
+                "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
                 "config",
                 "set",
                 "webapp.public_url",
@@ -2455,7 +2504,9 @@ mod tests {
         assert_eq!(
             exec_calls[4].cmd,
             vec![
-                HERMES_EXEC_PATH,
+                "/opt/hermes/.venv/bin/python",
+                "-c",
+                "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
                 "webapp",
                 "password",
                 "--username",

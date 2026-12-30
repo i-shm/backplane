@@ -1393,7 +1393,7 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     let platform = Arc::new(FakePlatform::with_containers(Vec::new()));
     let rt = platform.fake_runtime();
     rt.set_exec_handler(|_target, spec| {
-        if spec.cmd == vec!["/opt/hermes/bin/hermes", "--version"] {
+        if spec.cmd == vec!["/opt/hermes/.venv/bin/python", "-c", "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())", "--version"] {
             return Ok(ExecOutput {
                 exit_code: 0,
                 stdout: "hermes 1.8.2\n".to_owned(),
@@ -1442,7 +1442,9 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(
         execs[0].cmd,
         vec![
-            "/opt/hermes/bin/hermes",
+            "/opt/hermes/.venv/bin/python",
+            "-c",
+            "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
             "config",
             "set",
             "webapp.enabled",
@@ -1452,7 +1454,9 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(
         execs[1].cmd,
         vec![
-            "/opt/hermes/bin/hermes",
+            "/opt/hermes/.venv/bin/python",
+            "-c",
+            "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
             "config",
             "set",
             "webapp.host",
@@ -1462,7 +1466,9 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(
         execs[2].cmd,
         vec![
-            "/opt/hermes/bin/hermes",
+            "/opt/hermes/.venv/bin/python",
+            "-c",
+            "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
             "config",
             "set",
             "webapp.port",
@@ -1472,7 +1478,9 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(
         execs[3].cmd,
         vec![
-            "hermes",
+            "/opt/hermes/.venv/bin/python",
+            "-c",
+            "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
             "config",
             "set",
             "webapp.public_url",
@@ -1482,7 +1490,9 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(
         execs[4].cmd,
         vec![
-            "hermes",
+            "/opt/hermes/.venv/bin/python",
+            "-c",
+            "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())",
             "webapp",
             "password",
             "--username",
@@ -1494,7 +1504,7 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
         rt.exec_stdins()[4].as_deref(),
         Some(b"one-time-secret-value\n".as_slice())
     );
-    assert_eq!(execs[5].cmd, vec!["/opt/hermes/bin/hermes", "--version"]);
+    assert_eq!(execs[5].cmd.last().map(String::as_str), Some("--version"));
 
     // Job result contains version & webapp_provisioned, NEVER the password.
     let results = mock_state
