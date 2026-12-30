@@ -12,7 +12,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use backplane_domain::{AgentHeartbeat, JobKind, JobResultStatus};
+use backplane_domain::{AgentHeartbeat, HealthStatus, JobKind, JobResultStatus};
 use backplane_platform::{HostPlatform, detect_platform_with_socket};
 use chrono::Utc;
 
@@ -75,6 +75,10 @@ async fn collect_and_send_once_with_cache(
         if container.image_digest.is_some()
             && container.image_created_at.is_some()
             && container.version.is_some()
+            && matches!(
+                container.health,
+                Some(HealthStatus::Healthy) | Some(HealthStatus::Unhealthy)
+            )
         {
             continue;
         }
@@ -88,6 +92,12 @@ async fn collect_and_send_once_with_cache(
                 }
                 if container.version.is_none() {
                     container.version = inspected.version;
+                }
+                if !matches!(
+                    container.health,
+                    Some(HealthStatus::Healthy) | Some(HealthStatus::Unhealthy)
+                ) {
+                    container.health = inspected.health;
                 }
                 for (key, value) in inspected.labels {
                     container.labels.entry(key).or_insert(value);
