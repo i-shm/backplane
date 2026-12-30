@@ -109,3 +109,11 @@ The fleet should list the node `pangolin` as `online` and containers discovered 
 ## Rollback
 
 Stop the user services and restore the previous binary and database copy. SQLite migrations are additive; keep a copy of `data/backplane.db` before upgrades.
+
+## Desktop runtime health and Bot Desktop notes
+
+- The desktop image healthcheck is intentionally lightweight: it checks the Hermes webapp at `127.0.0.1:9120` and, for `profile=desktop`, that `Xvfb` is running. It does not run `hermes computer-use doctor` every 30 seconds.
+- `entrypoint.sh` makes `/tmp/hermes-runtime` writable by the container's `hermes` user so Hermes Bot Desktop can create `hermes-bot-desktop-alloc.lock`. Keep this ownership when rebuilding the desktop image.
+- `cua-driver` is baked into the image under `/opt/hermes-cua-tools` and seeded into `/opt/data/tools` at startup; the runtime bind mount would otherwise hide the build-time install.
+- The Backplane console defaults new instances to the `desktop` profile; `headless` remains selectable for lightweight deployments.
+- On Pangolin, cloudflared uses a wrapper at `/home/somhairle/bin/cloudflared` that pins `TUNNEL_DNS_RESOLVER_ADDRS=192.168.3.1:53` before executing `cloudflared.real`. Preserve this wrapper when upgrading cloudflared, or move the flag into a root-managed systemd drop-in.

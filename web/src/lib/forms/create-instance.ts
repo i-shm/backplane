@@ -291,7 +291,7 @@ export function createDefaultInstanceForm(defaultNodeId = ''): CreateInstanceFor
 	return {
 		name: '',
 		node_id: defaultNodeId,
-		profile: 'headless',
+		profile: 'desktop',
 		image: DEFAULT_HERMES_IMAGE,
 		host_port: DEFAULT_HOST_PORT,
 		configure_advanced: false,
