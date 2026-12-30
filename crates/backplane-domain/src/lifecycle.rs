@@ -45,6 +45,23 @@ pub const LABEL_DESKTOP_DETAIL: &str = "backplane.desktop.detail";
 /// Maximum allowed length for a container image reference.
 pub const MAX_IMAGE_REF_LEN: usize = 512;
 
+/// Maximum allowed length for a public Hermes webapp URL.
+pub const MAX_PUBLIC_URL_LEN: usize = 2048;
+
+/// Maximum allowed length for a Hermes webapp username.
+pub const MAX_WEBAPP_USERNAME_LEN: usize = 64;
+
+/// Default Hermes webapp username when auto-provisioning is enabled and no username is supplied.
+pub const DEFAULT_WEBAPP_USERNAME: &str = "admin";
+
+const fn default_create_instance_profile() -> InstanceProfile {
+    InstanceProfile::Desktop
+}
+
+const fn default_provision_webapp() -> bool {
+    true
+}
+
 /// Suggested default resource limits associated with an [`InstanceProfile`].
 ///
 /// Explicit values provided by callers always take precedence over these defaults.
@@ -194,9 +211,18 @@ pub struct CreateInstanceRequest {
     pub image: String,
     /// Host TCP port bound on `127.0.0.1` and forwarded to container port `9120`.
     pub host_port: u16,
-    /// Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
-    #[serde(default)]
+    /// Operational runtime profile (`headless` or `desktop`; defaults to `desktop` on create).
+    #[serde(default = "default_create_instance_profile")]
     pub profile: InstanceProfile,
+    /// Optional external HTTP/HTTPS URL configured for the Hermes webapp and `backplane.url` label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    /// Optional Hermes webapp login username (defaults to `"admin"` when webapp provisioning is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webapp_username: Option<String>,
+    /// Whether to auto-provision Hermes webapp configuration and one-time credentials on create (defaults to `true`).
+    #[serde(default = "default_provision_webapp")]
+    pub provision_webapp: bool,
     /// Optional host data directory (relative to or strictly under the agent data root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
@@ -235,9 +261,12 @@ pub struct InstanceSpec {
     pub image: String,
     /// Validated host TCP port (`1024..=65535`).
     pub host_port: u16,
-    /// Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+    /// Operational runtime profile (`headless` or `desktop`; defaults to `headless` for legacy specs).
     #[serde(default)]
     pub profile: InstanceProfile,
+    /// Optional validated external HTTP/HTTPS URL configured for the Hermes webapp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Optional validated host data directory override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
@@ -277,6 +306,15 @@ impl InstanceSpec {
 
         let image = validate_image_reference(&input.image)?;
         validate_host_port(input.host_port)?;
+
+        let public_url = match input.public_url {
+            Some(raw) => Some(validate_public_url(&raw)?),
+            None => None,
+        };
+
+        if let Some(raw_username) = input.webapp_username.as_deref() {
+            let _ = validate_webapp_username(raw_username)?;
+        }
 
         let data_dir = match input.data_dir {
             Some(raw) => {
@@ -322,6 +360,7 @@ impl InstanceSpec {
             image,
             host_port: input.host_port,
             profile: input.profile,
+            public_url,
             data_dir,
             memory_bytes: input.memory_bytes.or(Some(defaults.memory_bytes)),
             cpus: input.cpus.or(Some(defaults.cpus)),
@@ -343,6 +382,9 @@ impl InstanceSpec {
             image: self.image.clone(),
             host_port: self.host_port,
             profile: self.profile,
+            public_url: self.public_url.clone(),
+            webapp_username: None,
+            provision_webapp: false,
             data_dir: self.data_dir.clone(),
             memory_bytes: self.memory_bytes,
             cpus: self.cpus,
@@ -592,6 +634,90 @@ pub fn validate_host_port(host_port: u16) -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Validates an external Hermes webapp URL (`http://` or `https://` with non-empty host).
+///
+/// # Errors
+/// Returns [`DomainError::InvalidInstanceSpec`] if the URL is empty, overly long, contains
+/// whitespace/control characters, uses a non-HTTP(S) scheme, embeds credentials, or lacks a host.
+pub fn validate_public_url(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "public_url",
+            reason: "public_url must not be empty".to_owned(),
+        });
+    }
+    if trimmed.len() > MAX_PUBLIC_URL_LEN {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "public_url",
+            reason: format!("public_url must be at most {MAX_PUBLIC_URL_LEN} bytes"),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "public_url",
+            reason: "public_url must not contain whitespace, control characters, or NUL bytes"
+                .to_owned(),
+        });
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "public_url",
+            reason: "public_url must use http:// or https:// scheme".to_owned(),
+        });
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "public_url",
+            reason: format!("public_url must use http or https scheme, got '{scheme}'"),
+        });
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "public_url",
+            reason: "public_url must include a valid host without embedded credentials".to_owned(),
+        });
+    }
+    Ok(format!("{scheme_lower}://{rest}"))
+}
+
+/// Validates a Hermes webapp login username.
+///
+/// # Errors
+/// Returns [`DomainError::InvalidInstanceSpec`] if the username is empty, overly long, or
+/// contains whitespace, control characters, NUL bytes, or colons.
+pub fn validate_webapp_username(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "webapp_username",
+            reason: "webapp_username must not be empty".to_owned(),
+        });
+    }
+    if trimmed.len() > MAX_WEBAPP_USERNAME_LEN {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "webapp_username",
+            reason: format!("webapp_username must be at most {MAX_WEBAPP_USERNAME_LEN} bytes"),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0' || c == ':')
+    {
+        return Err(DomainError::InvalidInstanceSpec {
+            field: "webapp_username",
+            reason: "webapp_username must not contain whitespace, control characters, or ':'"
+                .to_owned(),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn validate_data_dir_syntax(raw: &str) -> Result<(), DomainError> {
     if raw.contains('\0') {
         return Err(DomainError::InvalidInstanceSpec {
@@ -687,6 +813,8 @@ pub enum JobKind {
     /// Recreate a managed container with a new target image (and current spec resources) with
     /// readiness verification and rollback on failure.
     UpdateInstance,
+    /// Apply updated CPU, memory, and PID resource limits live to a managed container.
+    UpdateResources,
 }
 
 impl JobKind {
@@ -702,6 +830,7 @@ impl JobKind {
             Self::ArchiveInstance => "archive_instance",
             Self::ExportInstance => "export_instance",
             Self::UpdateInstance => "update_instance",
+            Self::UpdateResources => "update_resources",
         }
     }
 }
@@ -725,6 +854,7 @@ impl FromStr for JobKind {
             "archive_instance" => Ok(Self::ArchiveInstance),
             "export_instance" => Ok(Self::ExportInstance),
             "update_instance" => Ok(Self::UpdateInstance),
+            "update_resources" => Ok(Self::UpdateResources),
             _ => Err(DomainError::InvalidJobKind {
                 value: s.to_owned(),
             }),
@@ -949,6 +1079,60 @@ pub struct UpdateInstanceResourcesResponse {
     pub applies_on_next_recreate: bool,
 }
 
+/// Response body returned by `POST /api/v1/instances/{id}/resources/apply`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ApplyInstanceResourcesResponse {
+    /// Enqueued (or idempotently replayed) `update_resources` job.
+    pub job: JobSummary,
+}
+
+/// One-time Hermes webapp credentials returned only when newly generated during instance creation.
+///
+/// The password is never persisted in job results, specs, or logs, and is omitted on idempotent
+/// replays or when webapp provisioning is disabled.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WebappCredentials {
+    /// Provisioned Hermes webapp login username.
+    pub username: String,
+    /// Randomly generated one-time plaintext password.
+    pub password: String,
+    /// Optional public HTTP/HTTPS URL configured for the Hermes webapp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl fmt::Debug for WebappCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebappCredentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+/// Webapp auto-provisioning parameters dispatched to the node agent inside [`CreateInstanceJobPayload`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WebappProvisioning {
+    /// Hermes webapp login username to provision.
+    pub username: String,
+    /// Generated password supplied to `hermes webapp password --password-stdin` (never logged or returned in job results).
+    pub password: String,
+    /// Optional public HTTP/HTTPS URL configured via `hermes config set webapp.public_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+}
+
+impl fmt::Debug for WebappProvisioning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebappProvisioning")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("public_url", &self.public_url)
+            .finish()
+    }
+}
+
 /// Structured job result payload reported by the node agent upon completing an `archive_instance`
 /// or `export_instance` job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -963,6 +1147,12 @@ pub struct ArchiveArtifactResult {
     pub sha256: String,
     /// Operation mode that produced this archive (`archive` or `export`).
     pub mode: RemoveMode,
+    /// Whether one or more unreadable files or directories were skipped during archive creation.
+    #[serde(default)]
+    pub partial: bool,
+    /// Number of files or directories skipped due to permission errors during archive creation.
+    #[serde(default)]
+    pub skipped_unreadable: u64,
 }
 
 /// Response body returned by `POST /api/v1/instances`.
@@ -972,6 +1162,10 @@ pub struct CreateInstanceResponse {
     pub instance: InstanceSummary,
     /// Enqueued (or idempotently replayed) `create_instance` job.
     pub job: JobSummary,
+    /// One-time Hermes webapp credentials returned only when newly generated on initial creation.
+    /// Omitted on idempotent replays or when webapp provisioning is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webapp: Option<WebappCredentials>,
 }
 
 /// Public representation of a lifecycle job returned by `GET /api/v1/jobs/{id}` and mutation routes.
@@ -1036,6 +1230,39 @@ pub struct CreateInstanceJobPayload {
     pub revision: u32,
     /// Validated declarative instance specification.
     pub spec: InstanceSpec,
+    /// Optional Hermes webapp auto-provisioning parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webapp: Option<WebappProvisioning>,
+}
+
+/// Typed JSON payload serialized in [`AgentJob::payload_json`] for [`JobKind::UpdateResources`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateResourcesJobPayload {
+    /// Deterministic instance identifier (`<node_id>:<name>`).
+    pub instance_id: InstanceId,
+    /// Container name on the hosting node.
+    pub name: String,
+    /// Host TCP port bound on `127.0.0.1` from the stored [`InstanceSpec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    /// Optional updated container memory limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional updated container CPU quota in fractional cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional requested `/dev/shm` size limit change in bytes (live updates are unsupported by Podman and require recreate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    /// Optional updated container PID limit (`PidsLimit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
+    /// Optional updated advisory disk budget in bytes (stored in spec only; not enforced by Podman).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+    /// Target spec revision committed on job success.
+    #[serde(default)]
+    pub target_revision: u32,
 }
 
 /// Typed JSON payload serialized in [`AgentJob::payload_json`] for [`JobKind::UpdateInstance`].
@@ -1140,6 +1367,9 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
             host_port: 19120,
             profile: InstanceProfile::Headless,
+            public_url: None,
+            webapp_username: None,
+            provision_webapp: true,
             data_dir: Some("hermes-pilot-1".to_owned()),
             memory_bytes: Some(2 * 1024 * 1024 * 1024),
             cpus: Some(1.5),
@@ -1231,6 +1461,9 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
             host_port: 19121,
             profile: InstanceProfile::Desktop,
+            public_url: None,
+            webapp_username: None,
+            provision_webapp: true,
             data_dir: None,
             memory_bytes: None,
             cpus: None,
@@ -1255,6 +1488,9 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
             host_port: 19122,
             profile: InstanceProfile::Desktop,
+            public_url: Some("https://desk.example.com".to_owned()),
+            webapp_username: Some("alice".to_owned()),
+            provision_webapp: true,
             data_dir: None,
             memory_bytes: Some(512 * 1024 * 1024),
             cpus: Some(0.5),
@@ -1269,16 +1505,40 @@ mod tests {
         assert_eq!(custom_spec.shm_bytes, Some(128 * 1024 * 1024));
         assert_eq!(custom_spec.pids_limit, Some(128));
         assert_eq!(custom_spec.disk_bytes, Some(20 * 1024 * 1024 * 1024));
+        assert_eq!(
+            custom_spec.public_url.as_deref(),
+            Some("https://desk.example.com")
+        );
 
-        // Deserializing legacy JSON without profile/pids_limit/disk_bytes defaults cleanly.
-        let legacy_json = format!(
-            r#"{{"name":"hermes-old","node_id":"{node_id}","image":"hermes:1","host_port":19120}}"#
+        // Omitted profile in CreateInstanceRequest defaults to Desktop; explicit profile still wins.
+        let create_omitted_json = format!(
+            r#"{{"name":"hermes-new","node_id":"{node_id}","image":"hermes:1","host_port":19120}}"#
         );
         let decoded: CreateInstanceRequest =
-            serde_json::from_str(&legacy_json).expect("deserialize legacy create req");
-        assert_eq!(decoded.profile, InstanceProfile::Headless);
+            serde_json::from_str(&create_omitted_json).expect("deserialize create req");
+        assert_eq!(decoded.profile, InstanceProfile::Desktop);
+        assert!(decoded.provision_webapp);
+        assert_eq!(decoded.public_url, None);
+        assert_eq!(decoded.webapp_username, None);
         assert_eq!(decoded.pids_limit, None);
         assert_eq!(decoded.disk_bytes, None);
+
+        let create_headless_json = format!(
+            r#"{{"name":"hermes-hl","node_id":"{node_id}","image":"hermes:1","host_port":19120,"profile":"headless"}}"#
+        );
+        let decoded_hl: CreateInstanceRequest =
+            serde_json::from_str(&create_headless_json).expect("deserialize headless create req");
+        assert_eq!(decoded_hl.profile, InstanceProfile::Headless);
+
+        // Legacy InstanceSpec JSON without profile still deserializes to Headless (enum #[default]).
+        let legacy_spec_json = format!(
+            r#"{{"name":"hermes-old","node_id":"{node_id}","image":"hermes:1","host_port":19120}}"#
+        );
+        let legacy_spec: InstanceSpec =
+            serde_json::from_str(&legacy_spec_json).expect("deserialize legacy InstanceSpec");
+        assert_eq!(legacy_spec.profile, InstanceProfile::Headless);
+        assert_eq!(legacy_spec.public_url, None);
+        assert_eq!(InstanceProfile::default(), InstanceProfile::Headless);
     }
 
     #[test]
@@ -1357,6 +1617,7 @@ mod tests {
             JobKind::ArchiveInstance,
             JobKind::ExportInstance,
             JobKind::UpdateInstance,
+            JobKind::UpdateResources,
         ] {
             let parsed: JobKind = kind.as_str().parse().expect("parse JobKind");
             assert_eq!(parsed, kind);
@@ -1464,10 +1725,91 @@ mod tests {
             size_bytes: 4096,
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
             mode: RemoveMode::Archive,
+            partial: true,
+            skipped_unreadable: 2,
         };
         let encoded = serde_json::to_string(&artifact).expect("serialize archive artifact");
         let decoded: ArchiveArtifactResult =
             serde_json::from_str(&encoded).expect("deserialize archive artifact");
         assert_eq!(decoded, artifact);
+
+        // Legacy archive result JSON without partial/skipped_unreadable defaults cleanly.
+        let legacy: ArchiveArtifactResult = serde_json::from_str(
+            r#"{"archive_path":"/tmp/a.zip","file_name":"a.zip","size_bytes":10,"sha256":"abcd","mode":"export"}"#,
+        )
+        .expect("deserialize legacy archive artifact");
+        assert!(!legacy.partial);
+        assert_eq!(legacy.skipped_unreadable, 0);
+    }
+
+    #[test]
+    fn validates_public_url_and_webapp_username_and_redacts_secrets_in_debug() {
+        assert_eq!(
+            validate_public_url("  HTTPS://hermes.example.com/app  ").expect("valid https url"),
+            "https://hermes.example.com/app"
+        );
+        assert_eq!(
+            validate_public_url("http://127.0.0.1:9120").expect("valid http url"),
+            "http://127.0.0.1:9120"
+        );
+        for bad_url in [
+            "",
+            "   ",
+            "ftp://example.com",
+            "https://",
+            "https://user:pass@example.com",
+            "https://has space.example.com",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_public_url(bad_url).is_err(),
+                "url {bad_url:?} must be rejected"
+            );
+        }
+
+        assert_eq!(
+            validate_webapp_username("  alice  ").expect("valid username"),
+            "alice"
+        );
+        for bad_user in ["", "   ", "bad user", "alice:bob", "bad\nuser"] {
+            assert!(
+                validate_webapp_username(bad_user).is_err(),
+                "username {bad_user:?} must be rejected"
+            );
+        }
+
+        let creds = WebappCredentials {
+            username: "alice".to_owned(),
+            password: "super-secret-password".to_owned(),
+            url: Some("https://alice.example.com".to_owned()),
+        };
+        let creds_dbg = format!("{creds:?}");
+        assert!(!creds_dbg.contains("super-secret-password"));
+        assert!(creds_dbg.contains("[REDACTED]"));
+
+        let prov = WebappProvisioning {
+            username: "alice".to_owned(),
+            password: "another-secret-password".to_owned(),
+            public_url: Some("https://alice.example.com".to_owned()),
+        };
+        let prov_dbg = format!("{prov:?}");
+        assert!(!prov_dbg.contains("another-secret-password"));
+        assert!(prov_dbg.contains("[REDACTED]"));
+
+        let update_res_payload = UpdateResourcesJobPayload {
+            instance_id: InstanceId::new("11111111-2222-3333-4444-555555555555:hermes-a"),
+            name: "hermes-a".to_owned(),
+            host_port: Some(19125),
+            memory_bytes: Some(4 * 1024 * 1024 * 1024),
+            cpus: Some(2.0),
+            shm_bytes: None,
+            pids_limit: Some(512),
+            disk_bytes: None,
+            target_revision: 3,
+        };
+        let enc = serde_json::to_string(&update_res_payload).expect("serialize update resources");
+        let dec: UpdateResourcesJobPayload =
+            serde_json::from_str(&enc).expect("deserialize update resources");
+        assert_eq!(dec, update_res_payload);
     }
 }

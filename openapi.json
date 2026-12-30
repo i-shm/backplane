@@ -234,7 +234,7 @@
           "instances"
         ],
         "summary": "Enqueues creation of a new Backplane-managed Hermes instance.",
-        "description": "Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane\nderives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns\nthe existing instance and job without creating duplicates.",
+        "description": "New instances default to the `desktop` profile when `profile` is omitted (`headless` remains\nselectable explicitly). When `provision_webapp` is enabled (the default), the control plane\ngenerates a strong random webapp password, dispatches webapp setup inside the `create_instance`\njob, and returns the credentials **once** in `response.webapp`. Credentials are never stored\nin job results or logs, and `response.webapp` is omitted on idempotent replays or when\n`provision_webapp` is `false`.\n\nClients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane\nderives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns\nthe existing instance and job without creating duplicates.",
         "operationId": "postInstance",
         "parameters": [
           {
@@ -262,7 +262,7 @@
         },
         "responses": {
           "201": {
-            "description": "Managed instance create job enqueued (or existing job returned on replay)",
+            "description": "Managed instance create job enqueued (one-time webapp credentials included only on initial creation when enabled)",
             "content": {
               "application/json": {
                 "schema": {
@@ -554,8 +554,8 @@
         "tags": [
           "instances"
         ],
-        "summary": "Validates and persists updated resource limits on a Backplane-managed instance specification.",
-        "description": "Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,\n`cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next\ncontainer recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored\nas advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without\nhost filesystem quota support.\n\nRejects unmanaged discovered containers (`409 Conflict`) and instances with an active job\n(`409 Conflict`).",
+        "summary": "Validates and persists updated resource limits on a Backplane-managed instance specification\n(spec-only; does not touch the running container).",
+        "description": "Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,\n`cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next\ncontainer recreate (for example `POST /api/v1/instances/{id}/update`). To apply CPU, memory,\nand PID limits live without recreating the container, use\n`POST /api/v1/instances/{id}/resources/apply`. `disk_bytes` is stored as advisory metadata only\nbecause rootless Podman cannot enforce per-volume disk quotas without host filesystem quota\nsupport.\n\nRejects unmanaged discovered containers (`409 Conflict`) and instances with an active job\n(`409 Conflict`).",
         "operationId": "patchInstanceResources",
         "parameters": [
           {
@@ -621,6 +621,116 @@
           },
           "409": {
             "description": "Instance is unmanaged or has an active job in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/instances/{id}/resources/apply": {
+      "post": {
+        "tags": [
+          "instances"
+        ],
+        "summary": "Enqueues a durable `update_resources` job to apply CPU, memory, and PID resource limits live\nto a Backplane-managed container via the Podman container update API.",
+        "description": "The stored spec revision is incremented only after the node agent reports the live update\nsucceeded. Changing `shm_bytes` live is not supported by Podman and fails explicitly with an\nerror requiring container recreate (`PATCH /api/v1/instances/{id}/resources` followed by\n`POST /api/v1/instances/{id}/update`). `disk_bytes` remains advisory metadata only.\n\nRejects unmanaged discovered containers (`409 Conflict`) and instances with an active job\n(`409 Conflict`).",
+        "operationId": "postInstanceResourcesApply",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Deterministic instance identifier (<node_id>:<name>)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client idempotency key for safe retries",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInstanceResourcesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Live resource update job enqueued (or existing job returned on replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyInstanceResourcesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or empty resource update payload or header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Instance not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Instance is unmanaged, busy, or idempotency key conflicted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1081,6 +1191,19 @@
           }
         }
       },
+      "ApplyInstanceResourcesResponse": {
+        "type": "object",
+        "description": "Response body returned by `POST /api/v1/instances/{id}/resources/apply`.",
+        "required": [
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobSummary",
+            "description": "Enqueued (or idempotently replayed) `update_resources` job."
+          }
+        }
+      },
       "CreateInstanceRequest": {
         "type": "object",
         "description": "Request payload for `POST /api/v1/instances` describing a new managed Hermes instance.",
@@ -1163,7 +1286,18 @@
           },
           "profile": {
             "$ref": "#/components/schemas/InstanceProfile",
-            "description": "Operational runtime profile (`headless` or `desktop`; defaults to `headless`)."
+            "description": "Operational runtime profile (`headless` or `desktop`; defaults to `desktop` on create)."
+          },
+          "provision_webapp": {
+            "type": "boolean",
+            "description": "Whether to auto-provision Hermes webapp configuration and one-time credentials on create (defaults to `true`)."
+          },
+          "public_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional external HTTP/HTTPS URL configured for the Hermes webapp and `backplane.url` label."
           },
           "shm_bytes": {
             "type": [
@@ -1173,6 +1307,13 @@
             "format": "int64",
             "description": "Optional `/dev/shm` size limit in bytes (overrides profile suggestion when set).",
             "minimum": 0
+          },
+          "webapp_username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Hermes webapp login username (defaults to `\"admin\"` when webapp provisioning is enabled)."
           }
         }
       },
@@ -1191,6 +1332,17 @@
           "job": {
             "$ref": "#/components/schemas/JobSummary",
             "description": "Enqueued (or idempotently replayed) `create_instance` job."
+          },
+          "webapp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WebappCredentials",
+                "description": "One-time Hermes webapp credentials returned only when newly generated on initial creation.\nOmitted on idempotent replays or when webapp provisioning is disabled."
+              }
+            ]
           }
         }
       },
@@ -1577,7 +1729,8 @@
           "delete_instance",
           "archive_instance",
           "export_instance",
-          "update_instance"
+          "update_instance",
+          "update_resources"
         ]
       },
       "JobResultRequest": {
@@ -2243,6 +2396,31 @@
           "job": {
             "$ref": "#/components/schemas/JobSummary",
             "description": "Enqueued (or idempotently replayed) `update_instance` job."
+          }
+        }
+      },
+      "WebappCredentials": {
+        "type": "object",
+        "description": "One-time Hermes webapp credentials returned only when newly generated during instance creation.\n\nThe password is never persisted in job results, specs, or logs, and is omitted on idempotent\nreplays or when webapp provisioning is disabled.",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "Randomly generated one-time plaintext password."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional public HTTP/HTTPS URL configured for the Hermes webapp."
+          },
+          "username": {
+            "type": "string",
+            "description": "Provisioned Hermes webapp login username."
           }
         }
       }

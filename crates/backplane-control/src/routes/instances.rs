@@ -5,9 +5,10 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use backplane_domain::{
-    ApiErrorBody, CreateInstanceRequest, CreateInstanceResponse, InstanceActionRequest,
-    InstanceActionResponse, RemoveInstanceRequest, RemoveInstanceResponse, UpdateInstanceRequest,
-    UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateInstanceResponse,
+    ApiErrorBody, ApplyInstanceResourcesResponse, CreateInstanceRequest, CreateInstanceResponse,
+    InstanceActionRequest, InstanceActionResponse, RemoveInstanceRequest, RemoveInstanceResponse,
+    UpdateInstanceRequest, UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse,
+    UpdateInstanceResponse,
 };
 use chrono::Utc;
 use uuid::Uuid;
@@ -19,6 +20,13 @@ const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 /// Enqueues creation of a new Backplane-managed Hermes instance.
+///
+/// New instances default to the `desktop` profile when `profile` is omitted (`headless` remains
+/// selectable explicitly). When `provision_webapp` is enabled (the default), the control plane
+/// generates a strong random webapp password, dispatches webapp setup inside the `create_instance`
+/// job, and returns the credentials **once** in `response.webapp`. Credentials are never stored
+/// in job results or logs, and `response.webapp` is omitted on idempotent replays or when
+/// `provision_webapp` is `false`.
 ///
 /// Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane
 /// derives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns
@@ -34,7 +42,7 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
     ),
     request_body = CreateInstanceRequest,
     responses(
-        (status = 201, description = "Managed instance create job enqueued (or existing job returned on replay)", body = CreateInstanceResponse),
+        (status = 201, description = "Managed instance create job enqueued (one-time webapp credentials included only on initial creation when enabled)", body = CreateInstanceResponse),
         (status = 400, description = "Invalid instance specification or header", body = ApiErrorBody),
         (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
         (status = 404, description = "Target node not found", body = ApiErrorBody),
@@ -248,13 +256,16 @@ pub async fn post_instance_update(
     Ok((StatusCode::ACCEPTED, Json(UpdateInstanceResponse { job })))
 }
 
-/// Validates and persists updated resource limits on a Backplane-managed instance specification.
+/// Validates and persists updated resource limits on a Backplane-managed instance specification
+/// (spec-only; does not touch the running container).
 ///
 /// Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,
 /// `cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next
-/// container recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored
-/// as advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without
-/// host filesystem quota support.
+/// container recreate (for example `POST /api/v1/instances/{id}/update`). To apply CPU, memory,
+/// and PID limits live without recreating the container, use
+/// `POST /api/v1/instances/{id}/resources/apply`. `disk_bytes` is stored as advisory metadata only
+/// because rootless Podman cannot enforce per-volume disk quotas without host filesystem quota
+/// support.
 ///
 /// Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
 /// (`409 Conflict`).
@@ -297,6 +308,67 @@ pub async fn patch_instance_resources(
     );
 
     Ok((StatusCode::OK, Json(response)))
+}
+
+/// Enqueues a durable `update_resources` job to apply CPU, memory, and PID resource limits live
+/// to a Backplane-managed container via the Podman container update API.
+///
+/// The stored spec revision is incremented only after the node agent reports the live update
+/// succeeded. Changing `shm_bytes` live is not supported by Podman and fails explicitly with an
+/// error requiring container recreate (`PATCH /api/v1/instances/{id}/resources` followed by
+/// `POST /api/v1/instances/{id}/update`). `disk_bytes` remains advisory metadata only.
+///
+/// Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
+/// (`409 Conflict`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/instances/{id}/resources/apply",
+    tag = "instances",
+    operation_id = "postInstanceResourcesApply",
+    security(("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Deterministic instance identifier (<node_id>:<name>)"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client idempotency key for safe retries")
+    ),
+    request_body = UpdateInstanceResourcesRequest,
+    responses(
+        (status = 202, description = "Live resource update job enqueued (or existing job returned on replay)", body = ApplyInstanceResourcesResponse),
+        (status = 400, description = "Invalid or empty resource update payload or header", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 404, description = "Instance not found", body = ApiErrorBody),
+        (status = 409, description = "Instance is unmanaged, busy, or idempotency key conflicted", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn post_instance_resources_apply(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateInstanceResourcesRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApplyInstanceResourcesResponse>), ApiError> {
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request("invalid_json", err.body_text()))?;
+
+    let idempotency_key = match extract_idempotency_key(&headers)? {
+        Some(key) => key,
+        None => format!("resources-apply:{id}:{}", Uuid::new_v4()),
+    };
+
+    let job = state
+        .store
+        .enqueue_apply_instance_resources(&id, request, &idempotency_key, Utc::now())
+        .await?;
+
+    tracing::info!(
+        instance_id = %id,
+        job_id = %job.id,
+        "enqueued managed instance live resource update job"
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ApplyInstanceResourcesResponse { job }),
+    ))
 }
 
 fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {

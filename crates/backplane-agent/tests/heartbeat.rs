@@ -16,11 +16,11 @@ use backplane_domain::{
     AgentHeartbeat, AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, HERMES_GATEWAY_CMD,
     HealthStatus, HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceProfile,
     InstanceSpec, InstanceState, JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID,
-    LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, OkResponse, OsFamily,
-    PortMapping, RemoveMode, SupportTier, UpdateInstanceJobPayload,
+    LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, LABEL_URL, OkResponse,
+    OsFamily, PortMapping, RemoveMode, SupportTier, UpdateInstanceJobPayload, WebappProvisioning,
 };
 use backplane_platform::{
-    ContainerRuntime, FakePlatform, FakeRuntimeCall, PlatformError, RuntimeContainer,
+    ContainerRuntime, ExecOutput, FakePlatform, FakeRuntimeCall, PlatformError, RuntimeContainer,
 };
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -306,6 +306,7 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port,
         profile: InstanceProfile::Desktop,
+        public_url: None,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.5),
@@ -318,6 +319,7 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
         instance_id: instance_id.clone(),
         revision: 1,
         spec,
+        webapp: None,
     })
     .expect("serialize payload");
 
@@ -431,6 +433,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_container_exits_after_s
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port,
         profile: InstanceProfile::Headless,
+        public_url: None,
         data_dir: None,
         memory_bytes: None,
         cpus: None,
@@ -443,6 +446,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_container_exits_after_s
         instance_id: instance_id.clone(),
         revision: 1,
         spec,
+        webapp: None,
     })
     .expect("serialize payload");
 
@@ -527,6 +531,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_http_stays_503() {
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port,
         profile: InstanceProfile::Headless,
+        public_url: None,
         data_dir: None,
         memory_bytes: None,
         cpus: None,
@@ -539,6 +544,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_http_stays_503() {
         instance_id: instance_id.clone(),
         revision: 1,
         spec,
+        webapp: None,
     })
     .expect("serialize payload");
 
@@ -838,6 +844,7 @@ async fn agent_rejects_data_dir_outside_data_root_without_calling_runtime() {
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port: 19155,
         profile: InstanceProfile::Headless,
+        public_url: None,
         data_dir: Some("/tmp/outside-root".to_owned()),
         memory_bytes: None,
         cpus: None,
@@ -850,6 +857,7 @@ async fn agent_rejects_data_dir_outside_data_root_without_calling_runtime() {
         instance_id: instance_id.clone(),
         revision: 1,
         spec,
+        webapp: None,
     })
     .expect("serialize payload");
 
@@ -1196,6 +1204,7 @@ async fn agent_executes_update_instance_job_with_readiness_and_backup_cleanup() 
         image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
         host_port,
         profile: InstanceProfile::Desktop,
+        public_url: None,
         data_dir: None,
         memory_bytes: Some(4 * 1024 * 1024 * 1024),
         cpus: Some(2.0),
@@ -1330,4 +1339,160 @@ async fn agent_executes_update_instance_job_with_readiness_and_backup_cleanup() 
     assert_eq!(val["action"], "update");
     assert_eq!(val["image"], "ghcr.io/hermes/hermes-desktop:v2");
     assert_eq!(val["backup_removed"], true);
+}
+
+#[tokio::test]
+async fn agent_create_provisions_webapp_and_probes_version_without_leaking_password() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let data_root = temp.path().join("instances");
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-web-ok");
+    let (host_port, _hits) = spawn_instance_http_fixture(vec![StatusCode::OK]).await;
+
+    let spec = InstanceSpec {
+        name: "hermes-web-ok".to_owned(),
+        node_id,
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        host_port,
+        profile: InstanceProfile::Desktop,
+        public_url: Some("https://web-ok.example.com".to_owned()),
+        data_dir: None,
+        memory_bytes: Some(4 * 1024 * 1024 * 1024),
+        cpus: Some(2.0),
+        shm_bytes: Some(512 * 1024 * 1024),
+        pids_limit: Some(512),
+        disk_bytes: None,
+        env: BTreeMap::new(),
+    };
+    let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
+        instance_id: instance_id.clone(),
+        revision: 1,
+        spec,
+        webapp: Some(WebappProvisioning {
+            username: "admin".to_owned(),
+            password: "one-time-secret-value".to_owned(),
+            public_url: Some("https://web-ok.example.com".to_owned()),
+        }),
+    })
+    .expect("serialize create payload");
+
+    let mock_state = MockControlState::default();
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-web-ok".to_owned(),
+            kind: JobKind::CreateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        });
+
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+    let platform = Arc::new(FakePlatform::with_containers(Vec::new()));
+    let rt = platform.fake_runtime();
+    rt.set_exec_handler(|_target, spec| {
+        if spec.cmd == vec!["hermes", "--version"] {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "hermes 1.8.2\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "agent-secret".to_owned(),
+        node_id,
+        node_name: "pangolin-test".to_owned(),
+        podman_socket: None,
+        data_root,
+        archive_root: None,
+        interval_secs: 10,
+        ready_timeout_secs: 3,
+        once: true,
+    };
+
+    let client = no_proxy_client(&control_url, &config.agent_token);
+    run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect("create with webapp provisioning succeeds");
+
+    // Verify backplane.url label was applied on create.
+    match &rt.calls()[0] {
+        FakeRuntimeCall::Create(spec) => {
+            assert_eq!(
+                spec.labels.get(LABEL_URL).map(String::as_str),
+                Some("https://web-ok.example.com")
+            );
+        }
+        other => panic!("expected Create call, got {other:?}"),
+    }
+
+    // Verify exec sequence: 4 config sets + password stdin + version probe.
+    let execs = rt.exec_calls();
+    assert_eq!(execs.len(), 6);
+    assert_eq!(
+        execs[0].cmd,
+        vec!["hermes", "config", "set", "webapp.enabled", "true"]
+    );
+    assert_eq!(
+        execs[1].cmd,
+        vec!["hermes", "config", "set", "webapp.host", "0.0.0.0"]
+    );
+    assert_eq!(
+        execs[2].cmd,
+        vec!["hermes", "config", "set", "webapp.port", "9120"]
+    );
+    assert_eq!(
+        execs[3].cmd,
+        vec![
+            "hermes",
+            "config",
+            "set",
+            "webapp.public_url",
+            "https://web-ok.example.com"
+        ]
+    );
+    assert_eq!(
+        execs[4].cmd,
+        vec![
+            "hermes",
+            "webapp",
+            "password",
+            "--username",
+            "admin",
+            "--password-stdin"
+        ]
+    );
+    assert_eq!(
+        rt.exec_stdins()[4].as_deref(),
+        Some(b"one-time-secret-value\n".as_slice())
+    );
+    assert_eq!(execs[5].cmd, vec!["hermes", "--version"]);
+
+    // Job result contains version & webapp_provisioned, NEVER the password.
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].payload.status, JobResultStatus::Succeeded);
+    let result_json = serde_json::to_string(&results[0].payload).expect("encode job result");
+    assert!(
+        !result_json.contains("one-time-secret-value"),
+        "password must never be reported in job results"
+    );
+    let val = results[0].payload.result.as_ref().expect("result JSON");
+    assert_eq!(val["webapp_provisioned"], true);
+    assert_eq!(val["webapp_username"], "admin");
+    assert_eq!(val["version"], "1.8.2");
 }

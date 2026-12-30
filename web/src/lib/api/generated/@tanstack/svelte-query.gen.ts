@@ -3,8 +3,8 @@
 import { type DefaultError, type MutationOptions, queryOptions } from '@tanstack/svelte-query';
 
 import { client } from '../client.gen';
-import { getFleet, getHealthz, getJob, getJobArtifact, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove, postInstanceUpdate } from '../sdk.gen';
-import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse } from '../types.gen';
+import { getFleet, getHealthz, getJob, getJobArtifact, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove, postInstanceResourcesApply, postInstanceUpdate } from '../sdk.gen';
+import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResourcesApplyData, PostInstanceResourcesApplyError, PostInstanceResourcesApplyResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse } from '../types.gen';
 
 /**
  * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
@@ -95,6 +95,13 @@ export const getFleetOptions = (options?: Options<GetFleetData>) => queryOptions
 /**
  * Enqueues creation of a new Backplane-managed Hermes instance.
  *
+ * New instances default to the `desktop` profile when `profile` is omitted (`headless` remains
+ * selectable explicitly). When `provision_webapp` is enabled (the default), the control plane
+ * generates a strong random webapp password, dispatches webapp setup inside the `create_instance`
+ * job, and returns the credentials **once** in `response.webapp`. Credentials are never stored
+ * in job results or logs, and `response.webapp` is omitted on idempotent replays or when
+ * `provision_webapp` is `false`.
+ *
  * Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane
  * derives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns
  * the existing instance and job without creating duplicates.
@@ -167,13 +174,16 @@ export const postInstanceRemoveMutation = (options?: Partial<Options<PostInstanc
 };
 
 /**
- * Validates and persists updated resource limits on a Backplane-managed instance specification.
+ * Validates and persists updated resource limits on a Backplane-managed instance specification
+ * (spec-only; does not touch the running container).
  *
  * Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,
  * `cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next
- * container recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored
- * as advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without
- * host filesystem quota support.
+ * container recreate (for example `POST /api/v1/instances/{id}/update`). To apply CPU, memory,
+ * and PID limits live without recreating the container, use
+ * `POST /api/v1/instances/{id}/resources/apply`. `disk_bytes` is stored as advisory metadata only
+ * because rootless Podman cannot enforce per-volume disk quotas without host filesystem quota
+ * support.
  *
  * Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
  * (`409 Conflict`).
@@ -182,6 +192,32 @@ export const patchInstanceResourcesMutation = (options?: Partial<Options<PatchIn
     const mutationOptions: MutationOptions<PatchInstanceResourcesResponse, PatchInstanceResourcesError, Options<PatchInstanceResourcesData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await patchInstanceResources({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Enqueues a durable `update_resources` job to apply CPU, memory, and PID resource limits live
+ * to a Backplane-managed container via the Podman container update API.
+ *
+ * The stored spec revision is incremented only after the node agent reports the live update
+ * succeeded. Changing `shm_bytes` live is not supported by Podman and fails explicitly with an
+ * error requiring container recreate (`PATCH /api/v1/instances/{id}/resources` followed by
+ * `POST /api/v1/instances/{id}/update`). `disk_bytes` remains advisory metadata only.
+ *
+ * Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
+ * (`409 Conflict`).
+ */
+export const postInstanceResourcesApplyMutation = (options?: Partial<Options<PostInstanceResourcesApplyData>>): MutationOptions<PostInstanceResourcesApplyResponse, PostInstanceResourcesApplyError, Options<PostInstanceResourcesApplyData>> => {
+    const mutationOptions: MutationOptions<PostInstanceResourcesApplyResponse, PostInstanceResourcesApplyError, Options<PostInstanceResourcesApplyData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postInstanceResourcesApply({
                 ...options,
                 ...fnOptions,
                 throwOnError: true

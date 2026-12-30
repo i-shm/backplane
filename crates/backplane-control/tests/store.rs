@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use backplane_control::db::{DEFAULT_STALE_AFTER_SECS, Store};
 use backplane_control::error::StoreError;
 use backplane_domain::{
-    AgentHeartbeat, CreateInstanceRequest, DesktopStatus, HealthStatus, InstanceAction,
-    InstanceActionJobPayload, InstanceId, InstanceProfile, InstanceState, JobKind,
+    AgentHeartbeat, CreateInstanceJobPayload, CreateInstanceRequest, DesktopStatus, HealthStatus,
+    InstanceAction, InstanceActionJobPayload, InstanceId, InstanceProfile, InstanceState, JobKind,
     JobResultRequest, JobResultStatus, JobStatus, NodeFacts, NodeStatus, OsFamily,
     PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance,
     RuntimeKind, SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest,
-    UpdateInstanceResourcesRequest,
+    UpdateInstanceResourcesRequest, UpdateResourcesJobPayload,
 };
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
@@ -61,6 +61,9 @@ fn sample_create_request(node_id: Uuid, name: &str, port: u16) -> CreateInstance
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port: port,
         profile: InstanceProfile::Headless,
+        public_url: None,
+        webapp_username: None,
+        provision_webapp: true,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.0),
@@ -1135,6 +1138,9 @@ async fn profile_metadata_update_job_and_resource_patch_persistence() {
         image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
         host_port: 19300,
         profile: InstanceProfile::Desktop,
+        public_url: None,
+        webapp_username: None,
+        provision_webapp: true,
         data_dir: None,
         memory_bytes: None,
         cpus: None,
@@ -1410,4 +1416,283 @@ async fn profile_metadata_update_job_and_resource_patch_persistence() {
             .as_ref()
             .is_some_and(|d| d.available && !d.computer_use_ready)
     );
+}
+
+#[tokio::test]
+async fn webapp_credentials_one_time_version_cache_and_live_resource_apply_store() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let t0 = Utc::now();
+
+    store
+        .upsert_heartbeat(&sample_heartbeat(node_id, "node-gap", Vec::new()), t0)
+        .await
+        .expect("seed node");
+
+    // 1. Create with webapp provisioning enabled returns one-time credentials and stores them in job payload.
+    let mut create_req = sample_create_request(node_id, "hermes-web", 19320);
+    create_req.profile = InstanceProfile::Desktop;
+    create_req.public_url = Some("https://web.example.com".to_owned());
+    create_req.webapp_username = Some("alice".to_owned());
+
+    let created = store
+        .enqueue_create_instance(create_req.clone(), "k-web-1", t0 + Duration::seconds(1))
+        .await
+        .expect("create with webapp");
+    let creds = created
+        .webapp
+        .as_ref()
+        .expect("one-time webapp credentials must be returned on initial create");
+    assert_eq!(creds.username, "alice");
+    assert!(creds.password.len() >= 24);
+    assert_eq!(creds.url.as_deref(), Some("https://web.example.com"));
+    assert_eq!(
+        created.instance.url.as_deref(),
+        Some("https://web.example.com")
+    );
+
+    // Idempotent replay must NOT re-disclose credentials.
+    let replay = store
+        .enqueue_create_instance(create_req, "k-web-1", t0 + Duration::seconds(2))
+        .await
+        .expect("replay create");
+    assert_eq!(replay.job.id, created.job.id);
+    assert!(
+        replay.webapp.is_none(),
+        "idempotent replay must omit one-time credentials"
+    );
+
+    // Claimed job payload carries provisioning username/password/url.
+    let claimed = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(3))
+        .await
+        .expect("claim create")
+        .expect("create job");
+    let create_payload: CreateInstanceJobPayload =
+        serde_json::from_str(&claimed.payload_json).expect("decode create payload");
+    let prov = create_payload
+        .webapp
+        .as_ref()
+        .expect("create job payload carries webapp provisioning");
+    assert_eq!(prov.username, "alice");
+    assert_eq!(prov.password, creds.password);
+    assert_eq!(prov.public_url.as_deref(), Some("https://web.example.com"));
+
+    // Complete create with probed version -> persisted in DB and preserved across heartbeats with version=None.
+    store
+        .complete_job(
+            &claimed.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: Some(serde_json::json!({
+                    "container_id": "cid-web",
+                    "version": "1.5.0",
+                    "image_digest": "sha256:digest1"
+                })),
+                error: None,
+            },
+            t0 + Duration::seconds(4),
+        )
+        .await
+        .expect("complete create");
+
+    // Heartbeat without version label for same image/digest preserves cached version.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(
+                node_id,
+                "node-gap",
+                vec![ReportedInstance {
+                    name: "hermes-web".to_owned(),
+                    image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+                    state: InstanceState::Running,
+                    status_text: Some("Up 1m".to_owned()),
+                    health: HealthStatus::Healthy,
+                    ports: Vec::new(),
+                    url: Some("https://web.example.com".to_owned()),
+                    version: None,
+                    image_digest: Some("sha256:digest1".to_owned()),
+                    image_created_at: None,
+                    profile: Some(InstanceProfile::Desktop),
+                    desktop_status: None,
+                }],
+            ),
+            t0 + Duration::seconds(5),
+        )
+        .await
+        .expect("heartbeat preserving version");
+
+    let snap_cached = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(5),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("fleet snapshot");
+    let web = snap_cached
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-web")
+        .expect("hermes-web present");
+    assert_eq!(web.version.as_deref(), Some("1.5.0"));
+
+    // Heartbeat reporting a different digest without version clears stale cached version.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(
+                node_id,
+                "node-gap",
+                vec![ReportedInstance {
+                    name: "hermes-web".to_owned(),
+                    image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+                    state: InstanceState::Running,
+                    status_text: Some("Up 2m".to_owned()),
+                    health: HealthStatus::Healthy,
+                    ports: Vec::new(),
+                    url: Some("https://web.example.com".to_owned()),
+                    version: None,
+                    image_digest: Some("sha256:digest2".to_owned()),
+                    image_created_at: None,
+                    profile: Some(InstanceProfile::Desktop),
+                    desktop_status: None,
+                }],
+            ),
+            t0 + Duration::seconds(6),
+        )
+        .await
+        .expect("heartbeat with new digest");
+    let snap_cleared = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(6),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("fleet snapshot cleared");
+    assert_eq!(
+        snap_cleared
+            .instances
+            .iter()
+            .find(|i| i.name == "hermes-web")
+            .expect("hermes-web")
+            .version,
+        None
+    );
+
+    // 2. Live resource apply: failed job leaves revision at 1; succeeded job bumps revision to 2.
+    let fail_apply = store
+        .enqueue_apply_instance_resources(
+            created.instance.id.as_str(),
+            UpdateInstanceResourcesRequest {
+                shm_bytes: Some(1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            "k-apply-fail",
+            t0 + Duration::seconds(7),
+        )
+        .await
+        .expect("enqueue shm apply");
+    assert_eq!(fail_apply.kind, JobKind::UpdateResources);
+
+    let claimed_fail_apply = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(8))
+        .await
+        .expect("claim fail apply")
+        .expect("fail apply job");
+    let fail_apply_payload: UpdateResourcesJobPayload =
+        serde_json::from_str(&claimed_fail_apply.payload_json).expect("decode apply payload");
+    assert_eq!(fail_apply_payload.shm_bytes, Some(1024 * 1024 * 1024));
+    assert_eq!(fail_apply_payload.target_revision, 2);
+
+    store
+        .complete_job(
+            &claimed_fail_apply.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Failed,
+                result: None,
+                error: Some("shm_bytes change requires recreate".to_owned()),
+            },
+            t0 + Duration::seconds(9),
+        )
+        .await
+        .expect("complete failed apply");
+
+    let snap_after_fail_apply = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(9),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after fail apply");
+    assert_eq!(snap_after_fail_apply.instances[0].revision, 1);
+
+    let ok_apply = store
+        .enqueue_apply_instance_resources(
+            created.instance.id.as_str(),
+            UpdateInstanceResourcesRequest {
+                memory_bytes: Some(4 * 1024 * 1024 * 1024),
+                cpus: Some(2.0),
+                shm_bytes: Some(64 * 1024 * 1024), // unchanged from current spec -> omitted in payload
+                pids_limit: Some(512),
+                disk_bytes: None,
+            },
+            "k-apply-ok",
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .expect("enqueue ok apply");
+    let replay_ok_apply = store
+        .enqueue_apply_instance_resources(
+            created.instance.id.as_str(),
+            UpdateInstanceResourcesRequest {
+                memory_bytes: Some(4 * 1024 * 1024 * 1024),
+                cpus: Some(2.0),
+                shm_bytes: Some(64 * 1024 * 1024),
+                pids_limit: Some(512),
+                disk_bytes: None,
+            },
+            "k-apply-ok",
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .expect("replay ok apply");
+    assert_eq!(replay_ok_apply.id, ok_apply.id);
+
+    let claimed_ok_apply = store
+        .claim_next_job_for_node(node_id, t0 + Duration::seconds(11))
+        .await
+        .expect("claim ok apply")
+        .expect("ok apply job");
+    let ok_apply_payload: UpdateResourcesJobPayload =
+        serde_json::from_str(&claimed_ok_apply.payload_json).expect("decode ok apply payload");
+    assert_eq!(ok_apply_payload.shm_bytes, None);
+    assert_eq!(ok_apply_payload.memory_bytes, Some(4 * 1024 * 1024 * 1024));
+    assert_eq!(ok_apply_payload.cpus, Some(2.0));
+    assert_eq!(ok_apply_payload.pids_limit, Some(512));
+
+    store
+        .complete_job(
+            &claimed_ok_apply.id,
+            &JobResultRequest {
+                node_id,
+                status: JobResultStatus::Succeeded,
+                result: Some(
+                    serde_json::json!({"action": "update_resources", "applied_live": true}),
+                ),
+                error: None,
+            },
+            t0 + Duration::seconds(12),
+        )
+        .await
+        .expect("complete ok apply");
+
+    let snap_after_ok_apply = store
+        .fleet_snapshot(
+            t0 + Duration::seconds(12),
+            Duration::seconds(DEFAULT_STALE_AFTER_SECS),
+        )
+        .await
+        .expect("snapshot after ok apply");
+    assert_eq!(snap_after_ok_apply.instances[0].revision, 2);
 }

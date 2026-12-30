@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
+import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -56,6 +56,13 @@ export const getFleet = <ThrowOnError extends boolean = false>(options?: Options
 
 /**
  * Enqueues creation of a new Backplane-managed Hermes instance.
+ *
+ * New instances default to the `desktop` profile when `profile` is omitted (`headless` remains
+ * selectable explicitly). When `provision_webapp` is enabled (the default), the control plane
+ * generates a strong random webapp password, dispatches webapp setup inside the `create_instance`
+ * job, and returns the credentials **once** in `response.webapp`. Credentials are never stored
+ * in job results or logs, and `response.webapp` is omitted on idempotent replays or when
+ * `provision_webapp` is `false`.
  *
  * Clients may supply an `Idempotency-Key` HTTP header; if omitted or empty, the control plane
  * derives a deterministic fallback key `create:<node_id>:<name>`. Replaying the same key returns
@@ -117,13 +124,16 @@ export const postInstanceRemove = <ThrowOnError extends boolean = false>(options
 });
 
 /**
- * Validates and persists updated resource limits on a Backplane-managed instance specification.
+ * Validates and persists updated resource limits on a Backplane-managed instance specification
+ * (spec-only; does not touch the running container).
  *
  * Omitted fields preserve their current stored values. Persisted container limits (`memory_bytes`,
  * `cpus`, `shm_bytes`, `pids_limit`) are recorded in a new spec revision and applied on the next
- * container recreate (for example `POST /api/v1/instances/{id}/update`). `disk_bytes` is stored
- * as advisory metadata only because rootless Podman cannot enforce per-volume disk quotas without
- * host filesystem quota support.
+ * container recreate (for example `POST /api/v1/instances/{id}/update`). To apply CPU, memory,
+ * and PID limits live without recreating the container, use
+ * `POST /api/v1/instances/{id}/resources/apply`. `disk_bytes` is stored as advisory metadata only
+ * because rootless Podman cannot enforce per-volume disk quotas without host filesystem quota
+ * support.
  *
  * Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
  * (`409 Conflict`).
@@ -131,6 +141,28 @@ export const postInstanceRemove = <ThrowOnError extends boolean = false>(options
 export const patchInstanceResources = <ThrowOnError extends boolean = false>(options: Options<PatchInstanceResourcesData, ThrowOnError>): RequestResult<PatchInstanceResourcesResponses, PatchInstanceResourcesErrors, ThrowOnError> => (options.client ?? client).patch<PatchInstanceResourcesResponses, PatchInstanceResourcesErrors, ThrowOnError>({
     security: [{ scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/resources',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Enqueues a durable `update_resources` job to apply CPU, memory, and PID resource limits live
+ * to a Backplane-managed container via the Podman container update API.
+ *
+ * The stored spec revision is incremented only after the node agent reports the live update
+ * succeeded. Changing `shm_bytes` live is not supported by Podman and fails explicitly with an
+ * error requiring container recreate (`PATCH /api/v1/instances/{id}/resources` followed by
+ * `POST /api/v1/instances/{id}/update`). `disk_bytes` remains advisory metadata only.
+ *
+ * Rejects unmanaged discovered containers (`409 Conflict`) and instances with an active job
+ * (`409 Conflict`).
+ */
+export const postInstanceResourcesApply = <ThrowOnError extends boolean = false>(options: Options<PostInstanceResourcesApplyData, ThrowOnError>): RequestResult<PostInstanceResourcesApplyResponses, PostInstanceResourcesApplyErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceResourcesApplyResponses, PostInstanceResourcesApplyErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/instances/{id}/resources/apply',
     ...options,
     headers: {
         'Content-Type': 'application/json',

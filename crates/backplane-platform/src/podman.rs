@@ -12,16 +12,21 @@ use serde::{Deserialize, Serialize};
 use crate::ContainerRuntime;
 use crate::error::PlatformError;
 use crate::types::{
-    CreateContainerSpec, RuntimeCapabilities, RuntimeContainer, RuntimeEndpoint, RuntimeVersion,
-    validate_container_command, validate_create_container_spec, verify_managed_labels,
+    CreateContainerSpec, ExecOutput, ExecSpec, RuntimeCapabilities, RuntimeContainer,
+    RuntimeEndpoint, RuntimeVersion, UpdateContainerResourcesSpec, validate_container_command,
+    validate_create_container_spec, validate_exec_spec, validate_update_container_resources_spec,
+    verify_managed_labels,
 };
 
 const PODMAN_VERSION_PATH: &str = "/v4.0.0/libpod/version";
 const PODMAN_CONTAINERS_PATH: &str = "/v4.0.0/libpod/containers/json?all=true";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ERROR_BODY_LEN: usize = 256;
 const MAX_CPUS: f64 = 1024.0;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
+const CPU_PERIOD_MICROS: u64 = 100_000;
+const MIN_CPU_QUOTA_MICROS: i64 = 1_000;
 
 /// Podman container runtime client communicating over a [`RuntimeEndpoint`].
 #[derive(Debug, Clone)]
@@ -55,17 +60,28 @@ impl PodmanRuntime {
         uri_path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(hyper::StatusCode, Vec<u8>), PlatformError> {
+        self.request_bytes_with_timeout(method, uri_path, body, self.timeout)
+            .await
+    }
+
+    async fn request_bytes_with_timeout(
+        &self,
+        method: hyper::Method,
+        uri_path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<(hyper::StatusCode, Vec<u8>), PlatformError> {
         match &self.endpoint {
             RuntimeEndpoint::UnixSocket(socket_path) => {
                 let fut = unix_http_request(socket_path, method, uri_path, body);
-                tokio::time::timeout(self.timeout, fut).await.map_err(|_| {
-                    PlatformError::Transport {
+                tokio::time::timeout(timeout, fut)
+                    .await
+                    .map_err(|_| PlatformError::Transport {
                         message: format!(
                             "podman request to {uri_path} timed out after {:?}",
-                            self.timeout
+                            timeout
                         ),
-                    }
-                })?
+                    })?
             }
             RuntimeEndpoint::NamedPipe(_)
             | RuntimeEndpoint::TcpTls { .. }
@@ -76,14 +92,74 @@ impl PodmanRuntime {
         }
     }
 
+    async fn exec_start_hijacked(
+        &self,
+        exec_id: &str,
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> Result<(hyper::StatusCode, Vec<u8>), PlatformError> {
+        match &self.endpoint {
+            RuntimeEndpoint::UnixSocket(socket_path) => {
+                let fut = unix_exec_start_hijacked(socket_path, exec_id, stdin);
+                tokio::time::timeout(timeout, fut)
+                    .await
+                    .map_err(|_| PlatformError::Transport {
+                        message: format!(
+                            "podman exec start for {exec_id} timed out after {:?}",
+                            timeout
+                        ),
+                    })?
+            }
+            RuntimeEndpoint::NamedPipe(_)
+            | RuntimeEndpoint::TcpTls { .. }
+            | RuntimeEndpoint::Ssh { .. } => Err(PlatformError::UnsupportedOperation {
+                operation: "podman_http_transport".to_owned(),
+                reason: "only Unix socket Podman transport is currently implemented".to_owned(),
+            }),
+        }
+    }
+
+    async fn inspect_container_raw(&self, id: &str) -> Result<ParsedInspect, PlatformError> {
+        let safe_id = validate_container_id(id)?;
+        let path = format!("/v4.0.0/libpod/containers/{safe_id}/json");
+        let (status, body) = self.request_bytes(hyper::Method::GET, &path, None).await?;
+        if status == hyper::StatusCode::NOT_FOUND {
+            return Err(PlatformError::NotFound {
+                resource: safe_id.to_owned(),
+            });
+        }
+        if !status.is_success() {
+            return Err(parse_podman_error(status, &body));
+        }
+        parse_inspect_response_detailed(&body)
+    }
+
+    async fn inspect_image_metadata(
+        &self,
+        image_id: &str,
+    ) -> Result<ImageInspectMetadata, PlatformError> {
+        let safe_id = validate_container_id(image_id)?;
+        let path = format!("/v4.0.0/libpod/images/{safe_id}/json");
+        let (status, body) = self.request_bytes(hyper::Method::GET, &path, None).await?;
+        if status == hyper::StatusCode::NOT_FOUND {
+            return Err(PlatformError::NotFound {
+                resource: safe_id.to_owned(),
+            });
+        }
+        if !status.is_success() {
+            return Err(parse_podman_error(status, &body));
+        }
+        parse_image_inspect_response(&body)
+    }
+
     async fn inspect_and_verify_managed(
         &self,
         name_or_id: &str,
         expected_instance_id: &str,
     ) -> Result<RuntimeContainer, PlatformError> {
-        let inspected = self.inspect_container(name_or_id).await?;
-        verify_managed_labels(&inspected, expected_instance_id)?;
-        Ok(inspected)
+        let parsed = self.inspect_container_raw(name_or_id).await?;
+        verify_managed_labels(&parsed.container, expected_instance_id)?;
+        Ok(parsed.container)
     }
 }
 
@@ -122,18 +198,30 @@ impl ContainerRuntime for PodmanRuntime {
     }
 
     async fn inspect_container(&self, id: &str) -> Result<RuntimeContainer, PlatformError> {
-        let safe_id = validate_container_id(id)?;
-        let path = format!("/v4.0.0/libpod/containers/{safe_id}/json");
-        let (status, body) = self.request_bytes(hyper::Method::GET, &path, None).await?;
-        if status == hyper::StatusCode::NOT_FOUND {
-            return Err(PlatformError::NotFound {
-                resource: safe_id.to_owned(),
-            });
+        let mut parsed = self.inspect_container_raw(id).await?;
+        let needs_image_meta = !parsed.has_explicit_digest
+            || parsed.container.image_created_at.is_none()
+            || parsed.container.version.is_none();
+        let image_id = parsed.image_id.as_deref().filter(|_| needs_image_meta);
+        let img_meta = match image_id {
+            Some(id) => self.inspect_image_metadata(id).await.ok(),
+            None => None,
+        };
+        if let Some(img_meta) = img_meta {
+            if !parsed.has_explicit_digest && img_meta.image_digest.is_some() {
+                parsed.container.image_digest = img_meta.image_digest;
+            }
+            if parsed.container.image_created_at.is_none() {
+                parsed.container.image_created_at = img_meta.image_created_at;
+            }
+            if parsed.container.version.is_none() {
+                parsed.container.version = img_meta.version;
+            }
+            for (key, value) in img_meta.labels {
+                parsed.container.labels.entry(key).or_insert(value);
+            }
         }
-        if !status.is_success() {
-            return Err(parse_podman_error(status, &body));
-        }
-        parse_inspect_response(&body)
+        Ok(parsed.container)
     }
 
     async fn create_container(&self, spec: &CreateContainerSpec) -> Result<String, PlatformError> {
@@ -246,6 +334,106 @@ impl ContainerRuntime for PodmanRuntime {
         let target_id = validate_container_id(&inspected.id)?;
         let path = format!("/v4.0.0/containers/{target_id}/rename?name={safe_new_name}");
         let (status, body) = self.request_bytes(hyper::Method::POST, &path, None).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(parse_podman_error(status, &body))
+    }
+
+    async fn exec_in_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        spec: &ExecSpec,
+    ) -> Result<ExecOutput, PlatformError> {
+        validate_exec_spec(spec)?;
+        let inspected = self
+            .inspect_and_verify_managed(name_or_id, expected_instance_id)
+            .await?;
+        let target_id = validate_container_id(&inspected.id)?;
+
+        let create_payload = build_exec_create_body(spec)?;
+        let create_path = format!("/v4.0.0/containers/{target_id}/exec");
+        let (create_status, create_body) = self
+            .request_bytes(hyper::Method::POST, &create_path, Some(create_payload))
+            .await?;
+        if !create_status.is_success() {
+            return Err(parse_podman_error(create_status, &create_body));
+        }
+        let exec_id = parse_create_response(&create_body)?;
+        let safe_exec_id = validate_container_id(&exec_id)?;
+
+        let exec_timeout = self.timeout.max(DEFAULT_EXEC_TIMEOUT);
+        let raw_stream = match spec.stdin.as_deref() {
+            Some(stdin_bytes) => {
+                let (start_status, body) = self
+                    .exec_start_hijacked(safe_exec_id, stdin_bytes, exec_timeout)
+                    .await?;
+                if start_status != hyper::StatusCode::SWITCHING_PROTOCOLS
+                    && !start_status.is_success()
+                {
+                    return Err(parse_podman_error(start_status, &body));
+                }
+                body
+            }
+            None => {
+                let start_path = format!("/v4.0.0/exec/{safe_exec_id}/start");
+                let start_body = br#"{"Detach":false,"Tty":false}"#.to_vec();
+                let (start_status, body) = self
+                    .request_bytes_with_timeout(
+                        hyper::Method::POST,
+                        &start_path,
+                        Some(start_body),
+                        exec_timeout,
+                    )
+                    .await?;
+                if !start_status.is_success() {
+                    return Err(parse_podman_error(start_status, &body));
+                }
+                body
+            }
+        };
+
+        let (stdout, stderr) = demux_docker_stream(&raw_stream);
+
+        let inspect_path = format!("/v4.0.0/exec/{safe_exec_id}/json");
+        let (inspect_status, inspect_body) = self
+            .request_bytes(hyper::Method::GET, &inspect_path, None)
+            .await?;
+        if !inspect_status.is_success() {
+            return Err(parse_podman_error(inspect_status, &inspect_body));
+        }
+        let exit_code = parse_exec_inspect_exit_code(&inspect_body)?;
+
+        Ok(ExecOutput {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    }
+
+    async fn update_container_resources(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        spec: &UpdateContainerResourcesSpec,
+    ) -> Result<(), PlatformError> {
+        validate_update_container_resources_spec(spec)?;
+        let inspected = self
+            .inspect_and_verify_managed(name_or_id, expected_instance_id)
+            .await?;
+        if spec.shm_bytes.is_some() {
+            return Err(PlatformError::UnsupportedOperation {
+                operation: "runtime.update_container_resources".to_owned(),
+                reason: "changing shm_bytes live is not supported by Podman and requires recreating the container".to_owned(),
+            });
+        }
+        let target_id = validate_container_id(&inspected.id)?;
+        let payload = build_update_container_resources_body(spec)?;
+        let path = format!("/v4.0.0/containers/{target_id}/update");
+        let (status, body) = self
+            .request_bytes(hyper::Method::POST, &path, Some(payload))
+            .await?;
         if status.is_success() {
             return Ok(());
         }
@@ -364,6 +552,168 @@ async fn unix_http_request(
     })
 }
 
+#[cfg(unix)]
+async fn unix_exec_start_hijacked(
+    socket_path: &Path,
+    exec_id: &str,
+    stdin: &[u8],
+) -> Result<(hyper::StatusCode, Vec<u8>), PlatformError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).await.map_err(|err| {
+        PlatformError::RuntimeUnavailable {
+            endpoint: socket_path.display().to_string(),
+            reason: err.to_string(),
+        }
+    })?;
+
+    let json_body = r#"{"Detach":false,"Tty":false}"#;
+    let request = format!(
+        "POST /v4.0.0/exec/{exec_id}/start HTTP/1.1\r\n\
+         Host: d\r\n\
+         Content-Type: application/json\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: tcp\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {json_body}",
+        json_body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|err| PlatformError::Transport {
+            message: format!("failed writing podman exec start request: {err}"),
+        })?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| PlatformError::Transport {
+            message: format!("failed flushing podman exec start request: {err}"),
+        })?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| PlatformError::Transport {
+                message: format!("failed reading podman exec start headers: {err}"),
+            })?;
+        if n == 0 {
+            return Err(PlatformError::Transport {
+                message: "unexpected EOF while reading podman exec start headers".to_owned(),
+            });
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(PlatformError::InvalidResponse {
+                message: "podman exec start response headers exceeded 64 KiB".to_owned(),
+            });
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let status = parse_http_status_line(&header_text)?;
+    let mut body = buf[header_end..].to_vec();
+
+    if status == hyper::StatusCode::SWITCHING_PROTOCOLS {
+        if !stdin.is_empty() {
+            stream
+                .write_all(stdin)
+                .await
+                .map_err(|err| PlatformError::Transport {
+                    message: format!("failed writing stdin to podman exec stream: {err}"),
+                })?;
+            stream
+                .flush()
+                .await
+                .map_err(|err| PlatformError::Transport {
+                    message: format!("failed flushing stdin to podman exec stream: {err}"),
+                })?;
+        }
+        let _ = stream.shutdown().await;
+        stream
+            .read_to_end(&mut body)
+            .await
+            .map_err(|err| PlatformError::Transport {
+                message: format!("failed reading podman exec output stream: {err}"),
+            })?;
+    } else if let Some(content_len) = parse_content_length(&header_text) {
+        while body.len() < content_len {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|err| PlatformError::Transport {
+                    message: format!("failed reading podman exec response body: {err}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+    } else {
+        stream
+            .read_to_end(&mut body)
+            .await
+            .map_err(|err| PlatformError::Transport {
+                message: format!("failed reading podman exec response body: {err}"),
+            })?;
+    }
+
+    Ok((status, body))
+}
+
+#[cfg(not(unix))]
+async fn unix_exec_start_hijacked(
+    _socket_path: &Path,
+    _exec_id: &str,
+    _stdin: &[u8],
+) -> Result<(hyper::StatusCode, Vec<u8>), PlatformError> {
+    Err(PlatformError::UnsupportedOperation {
+        operation: "unix_socket_exec".to_owned(),
+        reason: "Unix domain sockets are not supported on this operating system".to_owned(),
+    })
+}
+
+#[cfg(unix)]
+fn parse_http_status_line(headers: &str) -> Result<hyper::StatusCode, PlatformError> {
+    let first_line = headers.lines().next().unwrap_or("");
+    let code_str =
+        first_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| PlatformError::InvalidResponse {
+                message: format!("malformed HTTP status line from podman: {first_line:?}"),
+            })?;
+    let code: u16 = code_str
+        .parse()
+        .map_err(|_| PlatformError::InvalidResponse {
+            message: format!("invalid HTTP status code from podman: {code_str:?}"),
+        })?;
+    hyper::StatusCode::from_u16(code).map_err(|_| PlatformError::InvalidResponse {
+        message: format!("out-of-range HTTP status code from podman: {code}"),
+    })
+}
+
+#[cfg(unix)]
+fn parse_content_length(headers: &str) -> Option<usize> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
 #[derive(Debug, Serialize)]
 struct CompatPortBinding {
     #[serde(rename = "HostIp")]
@@ -418,12 +768,163 @@ struct RawCreateResponse {
     id: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct CompatExecCreateRequest {
+    #[serde(rename = "AttachStdin")]
+    attach_stdin: bool,
+    #[serde(rename = "AttachStdout")]
+    attach_stdout: bool,
+    #[serde(rename = "AttachStderr")]
+    attach_stderr: bool,
+    #[serde(rename = "Tty")]
+    tty: bool,
+    #[serde(rename = "User", skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(rename = "Cmd")]
+    cmd: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawExecInspectResponse {
+    #[serde(rename = "ExitCode", alias = "exit_code", default)]
+    exit_code: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompatUpdateContainerRequest {
+    #[serde(rename = "Memory", skip_serializing_if = "Option::is_none")]
+    memory: Option<u64>,
+    #[serde(rename = "CpuPeriod", skip_serializing_if = "Option::is_none")]
+    cpu_period: Option<u64>,
+    #[serde(rename = "CpuQuota", skip_serializing_if = "Option::is_none")]
+    cpu_quota: Option<i64>,
+    #[serde(rename = "PidsLimit", skip_serializing_if = "Option::is_none")]
+    pids_limit: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawPodmanError {
     #[serde(default)]
     message: Option<String>,
     #[serde(default)]
     cause: Option<String>,
+}
+
+fn build_exec_create_body(spec: &ExecSpec) -> Result<Vec<u8>, PlatformError> {
+    validate_exec_spec(spec)?;
+    let body = CompatExecCreateRequest {
+        attach_stdin: spec.stdin.is_some(),
+        attach_stdout: true,
+        attach_stderr: true,
+        tty: false,
+        user: spec.user.as_deref().map(|u| u.trim().to_owned()),
+        cmd: spec.cmd.clone(),
+    };
+    serde_json::to_vec(&body).map_err(|err| PlatformError::InvalidSpec {
+        reason: format!("failed to serialize exec create body: {err}"),
+    })
+}
+
+fn parse_exec_inspect_exit_code(body: &[u8]) -> Result<i64, PlatformError> {
+    let raw: RawExecInspectResponse =
+        serde_json::from_slice(body).map_err(|err| PlatformError::InvalidResponse {
+            message: format!("failed to parse podman exec inspect JSON: {err}"),
+        })?;
+    raw.exit_code.ok_or_else(|| PlatformError::InvalidResponse {
+        message: "podman exec inspect response missing ExitCode field".to_owned(),
+    })
+}
+
+/// Demultiplexes a Docker/Podman multiplexed attach stream into `(stdout, stderr)`.
+///
+/// Falls back to treating `raw` as plain `stdout` if it is not framed with valid 8-byte stream
+/// headers.
+pub(crate) fn demux_docker_stream(raw: &[u8]) -> (String, String) {
+    if raw.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + 8 <= raw.len() {
+        let stream_type = raw[pos];
+        if !matches!(stream_type, 0..=2)
+            || raw[pos + 1] != 0
+            || raw[pos + 2] != 0
+            || raw[pos + 3] != 0
+        {
+            return (String::from_utf8_lossy(raw).into_owned(), String::new());
+        }
+        let frame_len =
+            u32::from_be_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(frame_len) else {
+            return (String::from_utf8_lossy(raw).into_owned(), String::new());
+        };
+        if payload_end > raw.len() {
+            return (String::from_utf8_lossy(raw).into_owned(), String::new());
+        }
+        let slice = &raw[payload_start..payload_end];
+        match stream_type {
+            1 => stdout.extend_from_slice(slice),
+            2 => stderr.extend_from_slice(slice),
+            _ => {}
+        }
+        pos = payload_end;
+    }
+
+    if pos != raw.len() {
+        return (String::from_utf8_lossy(raw).into_owned(), String::new());
+    }
+
+    (
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn cpus_to_period_and_quota(
+    cpus: Option<f64>,
+) -> Result<(Option<u64>, Option<i64>), PlatformError> {
+    let Some(cores) = cpus else {
+        return Ok((None, None));
+    };
+    if !cores.is_finite() || cores <= 0.0 || cores > MAX_CPUS {
+        return Err(PlatformError::InvalidSpec {
+            reason: format!("cpus must be finite and in (0, {MAX_CPUS}], got {cores}"),
+        });
+    }
+    let quota = (cores * (CPU_PERIOD_MICROS as f64)).round() as i64;
+    Ok((
+        Some(CPU_PERIOD_MICROS),
+        Some(quota.max(MIN_CPU_QUOTA_MICROS)),
+    ))
+}
+
+/// Builds the Docker-compatible `/v4.0.0/containers/{id}/update` JSON body from
+/// [`UpdateContainerResourcesSpec`].
+pub(crate) fn build_update_container_resources_body(
+    spec: &UpdateContainerResourcesSpec,
+) -> Result<Vec<u8>, PlatformError> {
+    validate_update_container_resources_spec(spec)?;
+    if spec.shm_bytes.is_some() {
+        return Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.update_container_resources".to_owned(),
+            reason: "changing shm_bytes live is not supported by Podman and requires recreating the container".to_owned(),
+        });
+    }
+    let (cpu_period, cpu_quota) = cpus_to_period_and_quota(spec.cpus)?;
+    let body = CompatUpdateContainerRequest {
+        memory: spec.memory_bytes,
+        cpu_period,
+        cpu_quota,
+        pids_limit: spec.pids_limit,
+    };
+    serde_json::to_vec(&body).map_err(|err| PlatformError::InvalidSpec {
+        reason: format!("failed to serialize container update body: {err}"),
+    })
 }
 
 fn cpus_to_nano_cpus(cpus: Option<f64>) -> Result<Option<u64>, PlatformError> {
@@ -653,6 +1154,37 @@ struct RawPodmanInspect {
     config: Option<RawInspectConfig>,
 }
 
+#[derive(Debug)]
+struct ParsedInspect {
+    container: RuntimeContainer,
+    image_id: Option<String>,
+    has_explicit_digest: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPodmanImageInspect {
+    #[serde(rename = "Id", alias = "id", default)]
+    id: Option<String>,
+    #[serde(rename = "Digest", alias = "digest", default)]
+    digest: Option<String>,
+    #[serde(rename = "RepoDigests", alias = "repo_digests", default)]
+    repo_digests: Option<Vec<String>>,
+    #[serde(rename = "Created", alias = "created", default)]
+    created: Option<String>,
+    #[serde(rename = "Labels", alias = "labels", default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(rename = "Config", alias = "config", default)]
+    config: Option<RawInspectConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageInspectMetadata {
+    pub(crate) version: Option<String>,
+    pub(crate) image_digest: Option<String>,
+    pub(crate) image_created_at: Option<String>,
+    pub(crate) labels: BTreeMap<String, String>,
+}
+
 /// Parses a Podman `/libpod/version` JSON payload.
 pub(crate) fn parse_version_response(body: &[u8]) -> Result<RuntimeVersion, PlatformError> {
     let raw: RawPodmanVersion =
@@ -730,7 +1262,12 @@ pub(crate) fn parse_containers_response(
     Ok(containers)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, PlatformError> {
+    parse_inspect_response_detailed(body).map(|parsed| parsed.container)
+}
+
+fn parse_inspect_response_detailed(body: &[u8]) -> Result<ParsedInspect, PlatformError> {
     let raw: RawPodmanInspect =
         serde_json::from_slice(body).map_err(|err| PlatformError::InvalidResponse {
             message: format!("failed to parse podman inspect JSON: {err}"),
@@ -760,22 +1297,82 @@ pub(crate) fn parse_inspect_response(body: &[u8]) -> Result<RuntimeContainer, Pl
     let health = parse_health(health_str.as_deref(), None);
     let restart_count = raw.restart_count.or(state_restart_count);
     let version = extract_version_from_labels(&labels);
+    let has_explicit_digest = raw
+        .image_digest
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let raw_image_id = raw
+        .image_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let image_digest = normalize_image_digest(raw.image_digest, raw.image_id);
     let image_created_at = extract_image_created(raw.image_created, &labels);
 
-    Ok(RuntimeContainer {
-        id: raw.id,
-        name,
-        image,
-        state: state_str,
-        status_text: None,
-        health,
-        ports: Vec::new(),
-        labels,
-        restart_count,
+    Ok(ParsedInspect {
+        container: RuntimeContainer {
+            id: raw.id,
+            name,
+            image,
+            state: state_str,
+            status_text: None,
+            health,
+            ports: Vec::new(),
+            labels,
+            restart_count,
+            version,
+            image_digest,
+            image_created_at,
+        },
+        image_id: raw_image_id,
+        has_explicit_digest,
+    })
+}
+
+pub(crate) fn parse_image_inspect_response(
+    body: &[u8],
+) -> Result<ImageInspectMetadata, PlatformError> {
+    let raw: RawPodmanImageInspect =
+        serde_json::from_slice(body).map_err(|err| PlatformError::InvalidResponse {
+            message: format!("failed to parse podman image inspect JSON: {err}"),
+        })?;
+
+    let mut labels = raw.labels.unwrap_or_default();
+    if let Some(cfg_labels) = raw.config.and_then(|c| c.labels) {
+        for (key, value) in cfg_labels {
+            labels.entry(key).or_insert(value);
+        }
+    }
+
+    let repo_digest = raw
+        .repo_digests
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|entry| {
+            let (_, digest) = entry.split_once('@')?;
+            let trimmed = digest.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+
+    let explicit_digest = raw
+        .digest
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or(repo_digest);
+    let image_digest = normalize_image_digest(explicit_digest, raw.id);
+    let image_created_at = extract_image_created(raw.created, &labels);
+    let version = extract_version_from_labels(&labels);
+
+    Ok(ImageInspectMetadata {
         version,
         image_digest,
         image_created_at,
+        labels,
     })
 }
 
@@ -1320,5 +1917,237 @@ mod tests {
                 .all(|(line, _)| !line.contains("/cid-unmanaged/")),
             "unmanaged container must never receive a mutation HTTP call"
         );
+    }
+
+    #[test]
+    fn builds_update_resources_body_and_demuxes_docker_stream() {
+        let spec = UpdateContainerResourcesSpec {
+            memory_bytes: Some(4 * 1024 * 1024 * 1024),
+            cpus: Some(1.5),
+            shm_bytes: None,
+            pids_limit: Some(512),
+        };
+        let bytes = build_update_container_resources_body(&spec).expect("build update body");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert_eq!(parsed["Memory"], 4_294_967_296_u64);
+        assert_eq!(parsed["CpuPeriod"], 100_000_u64);
+        assert_eq!(parsed["CpuQuota"], 150_000_i64);
+        assert_eq!(parsed["PidsLimit"], 512_i64);
+
+        let shm_spec = UpdateContainerResourcesSpec {
+            shm_bytes: Some(512 * 1024 * 1024),
+            ..Default::default()
+        };
+        let err = build_update_container_resources_body(&shm_spec)
+            .expect_err("shm live update must be rejected");
+        assert!(matches!(err, PlatformError::UnsupportedOperation { .. }));
+
+        let mut framed = Vec::new();
+        let out_payload = b"hello stdout\n";
+        framed.extend_from_slice(&[1, 0, 0, 0]);
+        framed.extend_from_slice(&(out_payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(out_payload);
+        let err_payload = b"warn stderr\n";
+        framed.extend_from_slice(&[2, 0, 0, 0]);
+        framed.extend_from_slice(&(err_payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(err_payload);
+
+        let (stdout, stderr) = demux_docker_stream(&framed);
+        assert_eq!(stdout, "hello stdout\n");
+        assert_eq!(stderr, "warn stderr\n");
+
+        let (plain_out, plain_err) = demux_docker_stream(b"unframed plain output");
+        assert_eq!(plain_out, "unframed plain output");
+        assert!(plain_err.is_empty());
+
+        let img_json = br#"{
+            "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "RepoDigests": ["ghcr.io/hermes/hermes-desktop@sha256:feedface"],
+            "Created": "2026-12-29T08:00:00Z",
+            "Config": {"Labels": {"org.opencontainers.image.version": "2.1.0"}}
+        }"#;
+        let img_meta = parse_image_inspect_response(img_json).expect("parse image inspect");
+        assert_eq!(img_meta.image_digest.as_deref(), Some("sha256:feedface"));
+        assert_eq!(
+            img_meta.image_created_at.as_deref(),
+            Some("2026-12-29T08:00:00Z")
+        );
+        assert_eq!(img_meta.version.as_deref(), Some("2.1.0"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_update_resources_and_image_inspect_over_unix_socket() {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let sock_path = dir.path().join("podman-exec-update.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        let captured_stdin: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stdin_server = captured_stdin.clone();
+
+        let expected_instance_id = "11111111-2222-3333-4444-555555555555:hermes-pilot";
+        let image_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let inspect_with_image = format!(
+            r#"{{"Id":"cid-managed","Name":"/hermes-pilot","Image":"{image_id}","ImageName":"ghcr.io/hermes/hermes-desktop:latest","State":{{"Status":"running"}},"Config":{{"Labels":{{"backplane.managed":"true","backplane.instance-id":"{expected_instance_id}"}}}}}}"#
+        );
+        let image_inspect = format!(
+            r#"{{"Id":"{image_id}","Digest":"sha256:beefcafe","Created":"2026-12-29T09:30:00Z","Labels":{{"hermes.version":"1.9.0"}}}}"#
+        );
+
+        let server = tokio::spawn(async move {
+            // 1. GET container inspect
+            // 2. GET image inspect (enrichment)
+            // 3. GET container inspect (exec label guard)
+            // 4. POST exec create
+            // 5. POST exec start (101 UPGRADED + stdin + multiplexed stdout)
+            // 6. GET exec inspect
+            // 7. GET container inspect (update label guard)
+            // 8. POST container update
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().await.expect("accept client");
+                let (headers, body) = read_raw_http_request(&mut stream).await;
+                let first_line = headers.lines().next().unwrap_or("").to_owned();
+
+                if first_line.starts_with("POST /v4.0.0/exec/exec-123/start ") {
+                    let upgrade_resp =
+                        "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n";
+                    stream
+                        .write_all(upgrade_resp.as_bytes())
+                        .await
+                        .expect("write 101");
+                    let mut stdin_buf = Vec::new();
+                    stream
+                        .read_to_end(&mut stdin_buf)
+                        .await
+                        .expect("read hijacked stdin");
+                    *stdin_server.lock().expect("lock stdin") = stdin_buf;
+
+                    let mut frame = vec![1u8, 0, 0, 0];
+                    let msg = b"password updated\n";
+                    frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(msg);
+                    stream.write_all(&frame).await.expect("write framed stdout");
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+
+                let (status_line, resp_body) = if first_line
+                    .starts_with("GET /v4.0.0/libpod/containers/hermes-pilot/json ")
+                {
+                    ("HTTP/1.1 200 OK", inspect_with_image.as_str())
+                } else if first_line
+                    .starts_with(&format!("GET /v4.0.0/libpod/images/{image_id}/json "))
+                {
+                    ("HTTP/1.1 200 OK", image_inspect.as_str())
+                } else if first_line.starts_with("POST /v4.0.0/containers/cid-managed/exec ") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).expect("exec create body");
+                    assert_eq!(parsed["AttachStdin"], true);
+                    assert_eq!(parsed["User"], "hermes");
+                    assert_eq!(
+                        parsed["Cmd"],
+                        serde_json::json!([
+                            "hermes",
+                            "webapp",
+                            "password",
+                            "--username",
+                            "admin",
+                            "--password-stdin"
+                        ])
+                    );
+                    ("HTTP/1.1 201 Created", r#"{"Id":"exec-123"}"#)
+                } else if first_line.starts_with("GET /v4.0.0/exec/exec-123/json ") {
+                    ("HTTP/1.1 200 OK", r#"{"Running":false,"ExitCode":0}"#)
+                } else if first_line.starts_with("POST /v4.0.0/containers/cid-managed/update ") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).expect("update body");
+                    assert_eq!(parsed["Memory"], 3_221_225_472_u64);
+                    assert_eq!(parsed["CpuPeriod"], 100_000_u64);
+                    assert_eq!(parsed["CpuQuota"], 200_000_i64);
+                    assert_eq!(parsed["PidsLimit"], 768_i64);
+                    ("HTTP/1.1 200 OK", r#"{"Warnings":[]}"#)
+                } else {
+                    (
+                        "HTTP/1.1 500 Internal Server Error",
+                        r#"{"message":"unexpected"}"#,
+                    )
+                };
+
+                let response = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+        });
+
+        let runtime = PodmanRuntime::new(
+            RuntimeEndpoint::UnixSocket(sock_path),
+            RuntimeKind::PodmanRootless,
+        );
+
+        let inspected = runtime
+            .inspect_container("hermes-pilot")
+            .await
+            .expect("inspect enriched via image inspect");
+        assert_eq!(inspected.image_digest.as_deref(), Some("sha256:beefcafe"));
+        assert_eq!(
+            inspected.image_created_at.as_deref(),
+            Some("2026-12-29T09:30:00Z")
+        );
+        assert_eq!(inspected.version.as_deref(), Some("1.9.0"));
+
+        let exec_out = runtime
+            .exec_in_container(
+                "hermes-pilot",
+                expected_instance_id,
+                &ExecSpec {
+                    cmd: vec![
+                        "hermes".to_owned(),
+                        "webapp".to_owned(),
+                        "password".to_owned(),
+                        "--username".to_owned(),
+                        "admin".to_owned(),
+                        "--password-stdin".to_owned(),
+                    ],
+                    user: Some("hermes".to_owned()),
+                    stdin: Some(b"s3cr3t-pass\n".to_vec()),
+                },
+            )
+            .await
+            .expect("exec in container");
+        assert_eq!(exec_out.exit_code, 0);
+        assert_eq!(exec_out.stdout, "password updated\n");
+        assert_eq!(
+            captured_stdin
+                .lock()
+                .expect("lock captured stdin")
+                .as_slice(),
+            b"s3cr3t-pass\n"
+        );
+
+        runtime
+            .update_container_resources(
+                "hermes-pilot",
+                expected_instance_id,
+                &UpdateContainerResourcesSpec {
+                    memory_bytes: Some(3 * 1024 * 1024 * 1024),
+                    cpus: Some(2.0),
+                    shm_bytes: None,
+                    pids_limit: Some(768),
+                },
+            )
+            .await
+            .expect("live resource update succeeds");
+
+        server.await.expect("mock podman server finished");
     }
 }

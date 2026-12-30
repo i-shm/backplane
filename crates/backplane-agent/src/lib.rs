@@ -7,11 +7,12 @@ pub mod error;
 pub mod jobs;
 pub mod report;
 
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use backplane_domain::{AgentHeartbeat, JobResultStatus};
+use backplane_domain::{AgentHeartbeat, JobKind, JobResultStatus};
 use backplane_platform::{HostPlatform, detect_platform_with_socket};
 use chrono::Utc;
 
@@ -50,10 +51,23 @@ pub async fn collect_and_send_once(
     client: &HeartbeatClient,
     config: &AgentConfig,
 ) -> Result<HeartbeatCycleReport, AgentError> {
+    let mut version_cache = BTreeMap::new();
+    collect_and_send_once_with_cache(platform, client, config, &mut version_cache).await
+}
+
+async fn collect_and_send_once_with_cache(
+    platform: &dyn HostPlatform,
+    client: &HeartbeatClient,
+    config: &AgentConfig,
+    version_cache: &mut BTreeMap<String, String>,
+) -> Result<HeartbeatCycleReport, AgentError> {
     let facts = platform.probe()?;
     let runtime = platform.runtime();
     let runtime_version = runtime.version().await?;
     let mut containers = runtime.list_containers().await?;
+
+    let live_ids: HashSet<String> = containers.iter().map(|c| c.id.clone()).collect();
+    version_cache.retain(|cid, _| live_ids.contains(cid));
 
     // Best-effort inspect enrichment to populate image digest, image created timestamp,
     // and image/container version labels when list_containers() omits them.
@@ -86,6 +100,9 @@ pub async fn collect_and_send_once(
                     "skipping runtime metadata inspect enrichment for container"
                 );
             }
+        }
+        if container.version.is_none() {
+            container.version = version_cache.get(&container.id).cloned();
         }
     }
 
@@ -130,6 +147,12 @@ pub async fn collect_and_send_once(
             );
             failed_jobs.push((job.id.clone(), reason));
         } else {
+            if matches!(
+                job.kind,
+                JobKind::CreateInstance | JobKind::StartInstance | JobKind::UpdateInstance
+            ) {
+                cache_probed_version(version_cache, result.result.as_ref());
+            }
             tracing::info!(
                 job_id = %job.id,
                 kind = %job.kind,
@@ -145,6 +168,28 @@ pub async fn collect_and_send_once(
         jobs_processed,
         failed_jobs,
     })
+}
+
+fn cache_probed_version(
+    version_cache: &mut BTreeMap<String, String>,
+    result: Option<&serde_json::Value>,
+) {
+    let Some(obj) = result.and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    let cid = obj
+        .get("container_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ver = obj
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(container_id), Some(version)) = (cid, ver) {
+        version_cache.insert(container_id.to_owned(), version.to_owned());
+    }
 }
 
 /// Runs the agent heartbeat and job loop until `shutdown` completes (or once if `config.once` is set).
@@ -188,9 +233,16 @@ where
     tokio::pin!(shutdown);
     let interval = Duration::from_secs(config.interval_secs);
     let mut consecutive_failures: u32 = 0;
+    let mut version_cache: BTreeMap<String, String> = BTreeMap::new();
 
     loop {
-        let sleep_duration = match collect_and_send_once(platform.as_ref(), &client, &config).await
+        let sleep_duration = match collect_and_send_once_with_cache(
+            platform.as_ref(),
+            &client,
+            &config,
+            &mut version_cache,
+        )
+        .await
         {
             Ok(report) => {
                 consecutive_failures = 0;

@@ -1,6 +1,7 @@
 //! Platform endpoints, capabilities, paths, host facts, and service/ingress descriptors.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Component, PathBuf};
 
 use backplane_domain::{
@@ -178,6 +179,68 @@ pub struct CreateContainerSpec {
     pub pids_limit: Option<i64>,
 }
 
+/// Specification for executing a command inside a Backplane-managed container via runtime exec.
+///
+/// [`Self::stdin`] is redacted in [`fmt::Debug`] so credentials piped over stdin are never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExecSpec {
+    /// Command and arguments passed directly as an argv array (no shell interpolation).
+    pub cmd: Vec<String>,
+    /// Optional container user (for example `"hermes"`).
+    pub user: Option<String>,
+    /// Optional bytes written to the process standard input before closing stdin.
+    pub stdin: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for ExecSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecSpec")
+            .field("cmd", &self.cmd)
+            .field("user", &self.user)
+            .field("stdin", &self.stdin.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Captured exit status and standard streams from a completed container exec invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecOutput {
+    /// Process exit code reported by the container runtime.
+    pub exit_code: i64,
+    /// Captured standard output decoded as UTF-8 (lossy).
+    pub stdout: String,
+    /// Captured standard error decoded as UTF-8 (lossy).
+    pub stderr: String,
+}
+
+/// Typed live resource update specification applied to an existing Backplane-managed container.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateContainerResourcesSpec {
+    /// Optional updated container memory limit in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Optional updated container CPU quota in fractional cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    /// Optional requested `/dev/shm` size limit change in bytes (unsupported live; requires recreate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    /// Optional updated container PID limit (`PidsLimit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
+}
+
+impl UpdateContainerResourcesSpec {
+    /// Returns `true` when no resource field was supplied.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.memory_bytes.is_none()
+            && self.cpus.is_none()
+            && self.shm_bytes.is_none()
+            && self.pids_limit.is_none()
+    }
+}
+
 /// Enforces the Backplane managed-container safety boundary before mutating any container.
 ///
 /// Requires `backplane.managed=true` and an exact match on `backplane.instance-id`.
@@ -326,6 +389,81 @@ pub fn validate_create_container_spec(spec: &CreateContainerSpec) -> Result<(), 
         });
     }
 
+    Ok(())
+}
+
+/// Validates an [`ExecSpec`] before creating a container exec session.
+///
+/// # Errors
+/// Returns [`PlatformError::InvalidSpec`] when `cmd` is empty, contains a NUL byte, or `user` is
+/// blank or contains whitespace/control characters.
+pub fn validate_exec_spec(spec: &ExecSpec) -> Result<(), PlatformError> {
+    if spec.cmd.is_empty() {
+        return Err(PlatformError::InvalidSpec {
+            reason: "exec command must not be empty".to_owned(),
+        });
+    }
+    if spec.cmd[0].trim().is_empty() {
+        return Err(PlatformError::InvalidSpec {
+            reason: "exec binary argument must not be empty".to_owned(),
+        });
+    }
+    if spec.cmd.iter().any(|arg| arg.contains('\0')) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "exec command arguments must not contain NUL bytes".to_owned(),
+        });
+    }
+    if let Some(user) = &spec.user {
+        let trimmed = user.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        {
+            return Err(PlatformError::InvalidSpec {
+                reason: "exec user must be non-empty and contain no whitespace or control bytes"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates an [`UpdateContainerResourcesSpec`] before applying live resource limits.
+///
+/// # Errors
+/// Returns [`PlatformError::InvalidSpec`] if no fields are supplied or any supplied limit is invalid.
+pub fn validate_update_container_resources_spec(
+    spec: &UpdateContainerResourcesSpec,
+) -> Result<(), PlatformError> {
+    if spec.is_empty() {
+        return Err(PlatformError::InvalidSpec {
+            reason: "at least one resource limit must be specified for live update".to_owned(),
+        });
+    }
+    if spec.memory_bytes == Some(0) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "memory_bytes must be greater than zero".to_owned(),
+        });
+    }
+    if spec
+        .cpus
+        .is_some_and(|cpus| !cpus.is_finite() || cpus <= 0.0)
+    {
+        return Err(PlatformError::InvalidSpec {
+            reason: "cpus must be finite and greater than zero".to_owned(),
+        });
+    }
+    if spec.shm_bytes == Some(0) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "shm_bytes must be greater than zero".to_owned(),
+        });
+    }
+    if spec.pids_limit.is_some_and(|pids| pids <= 0) {
+        return Err(PlatformError::InvalidSpec {
+            reason: "pids_limit must be greater than zero".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -525,6 +663,30 @@ impl ContainerRuntime for UnsupportedRuntime {
     ) -> Result<(), PlatformError> {
         Err(PlatformError::UnsupportedOperation {
             operation: "runtime.rename_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn exec_in_container(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+        _spec: &ExecSpec,
+    ) -> Result<ExecOutput, PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.exec_in_container".to_owned(),
+            reason: self.reason.clone(),
+        })
+    }
+
+    async fn update_container_resources(
+        &self,
+        _name_or_id: &str,
+        _expected_instance_id: &str,
+        _spec: &UpdateContainerResourcesSpec,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::UnsupportedOperation {
+            operation: "runtime.update_container_resources".to_owned(),
             reason: self.reason.clone(),
         })
     }

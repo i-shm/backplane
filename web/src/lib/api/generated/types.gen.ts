@@ -85,6 +85,16 @@ export type ApiErrorDetail = {
 };
 
 /**
+ * Response body returned by `POST /api/v1/instances/{id}/resources/apply`.
+ */
+export type ApplyInstanceResourcesResponse = {
+    /**
+     * Enqueued (or idempotently replayed) `update_resources` job.
+     */
+    job: JobSummary;
+};
+
+/**
  * Request payload for `POST /api/v1/instances` describing a new managed Hermes instance.
  */
 export type CreateInstanceRequest = {
@@ -131,13 +141,25 @@ export type CreateInstanceRequest = {
      */
     pids_limit?: number | null;
     /**
-     * Operational runtime profile (`headless` or `desktop`; defaults to `headless`).
+     * Operational runtime profile (`headless` or `desktop`; defaults to `desktop` on create).
      */
     profile?: InstanceProfile;
+    /**
+     * Whether to auto-provision Hermes webapp configuration and one-time credentials on create (defaults to `true`).
+     */
+    provision_webapp?: boolean;
+    /**
+     * Optional external HTTP/HTTPS URL configured for the Hermes webapp and `backplane.url` label.
+     */
+    public_url?: string | null;
     /**
      * Optional `/dev/shm` size limit in bytes (overrides profile suggestion when set).
      */
     shm_bytes?: number | null;
+    /**
+     * Optional Hermes webapp login username (defaults to `"admin"` when webapp provisioning is enabled).
+     */
+    webapp_username?: string | null;
 };
 
 /**
@@ -152,6 +174,7 @@ export type CreateInstanceResponse = {
      * Enqueued (or idempotently replayed) `create_instance` job.
      */
     job: JobSummary;
+    webapp?: null | WebappCredentials;
 };
 
 /**
@@ -400,7 +423,7 @@ export type InstanceSummary = {
 /**
  * Typed operation performed by a node agent job.
  */
-export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance' | 'archive_instance' | 'export_instance' | 'update_instance';
+export type JobKind = 'create_instance' | 'start_instance' | 'stop_instance' | 'restart_instance' | 'delete_instance' | 'archive_instance' | 'export_instance' | 'update_instance' | 'update_resources';
 
 /**
  * Request body posted by a node agent to `POST /api/v1/agents/jobs/{job_id}/result`.
@@ -820,6 +843,27 @@ export type UpdateInstanceResponse = {
     job: JobSummary;
 };
 
+/**
+ * One-time Hermes webapp credentials returned only when newly generated during instance creation.
+ *
+ * The password is never persisted in job results, specs, or logs, and is omitted on idempotent
+ * replays or when webapp provisioning is disabled.
+ */
+export type WebappCredentials = {
+    /**
+     * Randomly generated one-time plaintext password.
+     */
+    password: string;
+    /**
+     * Optional public HTTP/HTTPS URL configured for the Hermes webapp.
+     */
+    url?: string | null;
+    /**
+     * Provisioned Hermes webapp login username.
+     */
+    username: string;
+};
+
 export type PostAgentHeartbeatData = {
     body: AgentHeartbeat;
     path?: never;
@@ -972,7 +1016,7 @@ export type PostInstanceError = PostInstanceErrors[keyof PostInstanceErrors];
 
 export type PostInstanceResponses = {
     /**
-     * Managed instance create job enqueued (or existing job returned on replay)
+     * Managed instance create job enqueued (one-time webapp credentials included only on initial creation when enabled)
      */
     201: CreateInstanceResponse;
 };
@@ -1128,6 +1172,58 @@ export type PatchInstanceResourcesResponses = {
 };
 
 export type PatchInstanceResourcesResponse = PatchInstanceResourcesResponses[keyof PatchInstanceResourcesResponses];
+
+export type PostInstanceResourcesApplyData = {
+    body: UpdateInstanceResourcesRequest;
+    headers?: {
+        /**
+         * Optional client idempotency key for safe retries
+         */
+        'Idempotency-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Deterministic instance identifier (<node_id>:<name>)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/instances/{id}/resources/apply';
+};
+
+export type PostInstanceResourcesApplyErrors = {
+    /**
+     * Invalid or empty resource update payload or header
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Instance not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Instance is unmanaged, busy, or idempotency key conflicted
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostInstanceResourcesApplyError = PostInstanceResourcesApplyErrors[keyof PostInstanceResourcesApplyErrors];
+
+export type PostInstanceResourcesApplyResponses = {
+    /**
+     * Live resource update job enqueued (or existing job returned on replay)
+     */
+    202: ApplyInstanceResourcesResponse;
+};
+
+export type PostInstanceResourcesApplyResponse = PostInstanceResourcesApplyResponses[keyof PostInstanceResourcesApplyResponses];
 
 export type PostInstanceUpdateData = {
     body: UpdateInstanceRequest;
