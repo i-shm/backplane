@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use backplane_domain::{AgentHeartbeat, HealthStatus, JobKind, JobResultStatus};
-use backplane_platform::{HostPlatform, detect_platform_with_socket};
+use backplane_platform::{ExecSpec, HostPlatform, detect_platform_with_socket};
 use chrono::Utc;
 
 use crate::client::HeartbeatClient;
@@ -113,6 +113,38 @@ async fn collect_and_send_once_with_cache(
         }
         if container.version.is_none() {
             container.version = version_cache.get(&container.id).cloned();
+        }
+        let expected_instance_id = container
+            .labels
+            .get(backplane_domain::LABEL_INSTANCE_ID)
+            .map(String::as_str)
+            .unwrap_or("");
+        if container.version.is_none()
+            && container.state.eq_ignore_ascii_case("running")
+            && !expected_instance_id.is_empty()
+        {
+            let spec = ExecSpec {
+                cmd: vec![
+                    "/opt/hermes/.venv/bin/python".to_owned(),
+                    "-c".to_owned(),
+                    "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())".to_owned(),
+                    "--version".to_owned(),
+                ],
+                user: Some("hermes".to_owned()),
+                stdin: None,
+            };
+            if let Ok(output) = runtime
+                .exec_in_container(&container.id, expected_instance_id, &spec)
+                .await
+            {
+                if output.exit_code == 0 {
+                    if let Some(version) = crate::jobs::parse_hermes_version_output(&output.stdout)
+                    {
+                        version_cache.insert(container.id.clone(), version.clone());
+                        container.version = Some(version);
+                    }
+                }
+            }
         }
     }
 
