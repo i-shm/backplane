@@ -557,17 +557,27 @@ fn build_managed_create_spec(
 #[must_use]
 pub fn parse_hermes_version_output(stdout: &str) -> Option<String> {
     let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let cleaned = line
-        .strip_prefix("hermes-agent ")
-        .or_else(|| line.strip_prefix("hermes "))
-        .or_else(|| line.strip_prefix("Hermes "))
-        .unwrap_or(line)
-        .trim();
-    let token = cleaned.split_whitespace().next()?.trim_start_matches('v');
+    let token = line
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.'))
+        .find_map(|word| {
+            let candidate = word.strip_prefix('v').unwrap_or(word);
+            let mut parts = candidate.split('.');
+            let first = parts.next()?;
+            let second = parts.next()?;
+            if !first.is_empty()
+                && first.chars().all(|c| c.is_ascii_digit())
+                && second.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                Some(candidate.to_owned())
+            } else {
+                None
+            }
+        })?;
     if token.is_empty() || token.len() > 64 || token.chars().any(char::is_control) {
         return None;
     }
-    Some(token.to_owned())
+    Some(token)
 }
 
 fn truncate_detail(raw: &str) -> String {
@@ -582,14 +592,7 @@ fn truncate_detail(raw: &str) -> String {
     format!("{}...", &trimmed[..end])
 }
 
-async fn run_hermes_exec_checked(
-    runtime: &dyn ContainerRuntime,
-    container_name: &str,
-    expected_instance_id: &str,
-    step_label: &str,
-    cmd: Vec<String>,
-    stdin: Option<Vec<u8>>,
-) -> Result<(), String> {
+fn normalize_hermes_command(cmd: Vec<String>) -> Vec<String> {
     let mut normalized = cmd;
     if normalized.first().is_some_and(|c| c == HERMES_EXEC_PATH) {
         let mut args = normalized.split_off(1);
@@ -598,10 +601,21 @@ async fn run_hermes_exec_checked(
             "-c".to_owned(),
             "import os,sys; os.environ.setdefault(\"HERMES_HOME\",\"/opt/data\"); os.environ.setdefault(\"HOME\",\"/opt/data\"); os.environ.setdefault(\"HERMES_SITE\",\"/opt/hermes\"); os.environ.setdefault(\"PATH\",\"/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin\"); sys.argv[0]=\"hermes\"; sys.path.insert(0, \"/opt/hermes\"); from hermes_cli.main import main; sys.exit(main())".to_owned(),
         ];
-        normalized.extend(args.drain(..));
+        normalized.append(&mut args);
     }
+    normalized
+}
+
+async fn run_hermes_exec_checked(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+    step_label: &str,
+    cmd: Vec<String>,
+    stdin: Option<Vec<u8>>,
+) -> Result<(), String> {
     let spec = ExecSpec {
-        cmd: normalized,
+        cmd: normalize_hermes_command(cmd),
         user: Some(HERMES_EXEC_USER.to_owned()),
         stdin,
     };
@@ -749,7 +763,10 @@ async fn probe_runtime_metadata(
 
     if version.is_none() {
         let probe_spec = ExecSpec {
-            cmd: vec![HERMES_EXEC_PATH.to_owned(), "--version".to_owned()],
+            cmd: normalize_hermes_command(vec![
+                HERMES_EXEC_PATH.to_owned(),
+                "--version".to_owned(),
+            ]),
             user: Some(HERMES_EXEC_USER.to_owned()),
             stdin: None,
         };
