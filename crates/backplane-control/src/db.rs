@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use backplane_domain::{
     AgentHeartbeat, AgentJob, CreateInstanceJobPayload, CreateInstanceRequest,
-    CreateInstanceResponse, DesktopStatus, FleetSnapshot, FleetSummary, HERMES_GATEWAY_PORT,
-    HealthStatus, InstanceAction, InstanceActionJobPayload, InstanceId, InstanceProfile,
-    InstanceSpec, InstanceState, InstanceSummary, JobKind, JobResultRequest, JobResultStatus,
-    JobStatus, JobSummary, NodeId, NodeStatus, NodeSummary, PlatformCapabilities, PortMapping,
-    RemoveInstanceRequest, RemoveMode, ReportedInstance, UpdateInstanceJobPayload,
+    CreateInstanceResponse, DEFAULT_WEBAPP_USERNAME, DesktopStatus, FleetSnapshot, FleetSummary,
+    HERMES_GATEWAY_PORT, HealthStatus, InstanceAction, InstanceActionJobPayload, InstanceId,
+    InstanceProfile, InstanceSpec, InstanceState, InstanceSummary, JobKind, JobResultRequest,
+    JobResultStatus, JobStatus, JobSummary, NodeId, NodeStatus, NodeSummary, PlatformCapabilities,
+    PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance, UpdateInstanceJobPayload,
     UpdateInstanceRequest, UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse,
-    validate_image_reference,
+    UpdateResourcesJobPayload, WebappCredentials, WebappProvisioning, validate_image_reference,
+    validate_webapp_username,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
@@ -197,7 +198,17 @@ impl Store {
                     status_text = excluded.status_text,
                     ports_json = excluded.ports_json,
                     profile = COALESCE(?10, instances.profile),
-                    version = excluded.version,
+                    version = CASE
+                        WHEN excluded.version IS NOT NULL THEN excluded.version
+                        WHEN excluded.image = instances.image
+                             AND (
+                                 excluded.image_digest IS NULL
+                                 OR instances.image_digest IS NULL
+                                 OR excluded.image_digest = instances.image_digest
+                             )
+                        THEN instances.version
+                        ELSE NULL
+                    END,
                     image_digest = excluded.image_digest,
                     image_created_at = excluded.image_created_at,
                     desktop_status_json = excluded.desktop_status_json,
@@ -307,7 +318,13 @@ impl Store {
             ));
         }
 
+        let provision_webapp = input.provision_webapp;
+        let requested_webapp_username = input.webapp_username.clone();
         let spec = InstanceSpec::from_input(input)?;
+        let webapp_username = match requested_webapp_username.as_deref() {
+            Some(raw) => validate_webapp_username(raw)?,
+            None => DEFAULT_WEBAPP_USERNAME.to_owned(),
+        };
         let node_id_str = spec.node_id.to_string();
         let instance_id = spec.instance_id();
         let now_str = format_timestamp(now);
@@ -365,6 +382,7 @@ impl Store {
             return Ok(CreateInstanceResponse {
                 instance,
                 job: existing_job,
+                webapp: None,
             });
         }
 
@@ -420,10 +438,28 @@ impl Store {
             protocol: "tcp".to_owned(),
         }];
         let ports_json = serde_json::to_string(&planned_ports)?;
+        let (webapp_provisioning, webapp_credentials) = if provision_webapp {
+            let password = generate_webapp_password();
+            (
+                Some(WebappProvisioning {
+                    username: webapp_username.clone(),
+                    password: password.clone(),
+                    public_url: spec.public_url.clone(),
+                }),
+                Some(WebappCredentials {
+                    username: webapp_username,
+                    password,
+                    url: spec.public_url.clone(),
+                }),
+            )
+        } else {
+            (None, None)
+        };
         let payload = CreateInstanceJobPayload {
             instance_id: instance_id.clone(),
             revision,
             spec: spec.clone(),
+            webapp: webapp_provisioning,
         };
         let payload_json = serde_json::to_string(&payload)?;
 
@@ -436,10 +472,10 @@ impl Store {
                 updated_at
             )
             VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8,
-                1, ?9, ?10, ?11, ?12,
-                ?13, NULL, NULL, NULL, NULL,
-                ?14
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                1, ?10, ?11, ?12, ?13,
+                ?14, NULL, NULL, NULL, NULL,
+                ?15
             )
             "#,
         )
@@ -449,6 +485,7 @@ impl Store {
         .bind(&spec.image)
         .bind(InstanceState::Pending.as_str())
         .bind(HealthStatus::Unknown.as_str())
+        .bind(&spec.public_url)
         .bind("queued for creation")
         .bind(&ports_json)
         .bind(DESIRED_STATE_RUNNING)
@@ -503,7 +540,7 @@ impl Store {
             state: InstanceState::Pending,
             status_text: Some("queued for creation".to_owned()),
             health: HealthStatus::Unknown,
-            url: None,
+            url: spec.public_url,
             ports: planned_ports,
             managed: true,
             profile: spec.profile,
@@ -532,7 +569,11 @@ impl Store {
             finished_at: None,
         };
 
-        Ok(CreateInstanceResponse { instance, job })
+        Ok(CreateInstanceResponse {
+            instance,
+            job,
+            webapp: webapp_credentials,
+        })
     }
 
     /// Enqueues a lifecycle action (`start`, `stop`, `restart`, `delete`) for a Backplane-managed
@@ -937,6 +978,213 @@ impl Store {
         })
     }
 
+    /// Validates a live resource update request and enqueues a durable `update_resources` job.
+    ///
+    /// Unlike [`Self::update_instance_resources`], the stored instance spec and revision are NOT
+    /// updated until the node agent reports the `update_resources` job succeeded. Changing
+    /// `shm_bytes` live is forwarded in the payload when it differs from the current spec so the
+    /// agent/runtime can explicitly reject it as requiring container recreate.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on validation failure, missing/unmanaged/busy instance, idempotency
+    /// conflict, or database errors.
+    pub async fn enqueue_apply_instance_resources(
+        &self,
+        instance_id: &str,
+        request: UpdateInstanceResourcesRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<JobSummary, StoreError> {
+        let key = idempotency_key.trim();
+        if key.is_empty() {
+            return Err(StoreError::InvalidSpec(
+                backplane_domain::DomainError::InvalidInstanceSpec {
+                    field: "idempotency_key",
+                    reason: "idempotency key must not be empty".to_owned(),
+                },
+            ));
+        }
+
+        let now_str = format_timestamp(now);
+        let mut tx = self.pool.begin().await?;
+
+        let inst_row = sqlx::query(
+            r#"
+            SELECT id, node_id, name, managed, desired_state, spec_json, revision
+            FROM instances
+            WHERE id = ?1
+            "#,
+        )
+        .bind(instance_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::InstanceNotFound {
+            instance_id: instance_id.to_owned(),
+        })?;
+
+        let managed_i64: i64 = inst_row.try_get("managed")?;
+        let desired_state: Option<String> = inst_row.try_get("desired_state")?;
+        if managed_i64 != 0 && desired_state.as_deref() == Some(DESIRED_STATE_DELETED) {
+            return Err(StoreError::InstanceNotFound {
+                instance_id: instance_id.to_owned(),
+            });
+        }
+        if managed_i64 == 0 {
+            return Err(StoreError::InstanceUnmanaged {
+                instance_id: instance_id.to_owned(),
+            });
+        }
+
+        let node_id_raw: String = inst_row.try_get("node_id")?;
+        let node_id = parse_uuid(&node_id_raw, "instances.node_id")?;
+        let name: String = inst_row.try_get("name")?;
+        let spec_raw: Option<String> = inst_row.try_get("spec_json")?;
+        let spec_str = spec_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StoreError::CorruptedRecord {
+                message: format!("managed instance '{instance_id}' is missing spec_json"),
+            })?;
+        let current_spec: InstanceSpec = serde_json::from_str(spec_str)?;
+        // Validate the patch against the current spec without mutating DB yet.
+        let _ = current_spec.with_resources(&request)?;
+
+        let current_revision_i64: i64 = inst_row.try_get("revision")?;
+        let target_revision = u32::try_from(current_revision_i64)
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let shm_bytes_change = request
+            .shm_bytes
+            .filter(|&requested| Some(requested) != current_spec.shm_bytes);
+
+        let payload = UpdateResourcesJobPayload {
+            instance_id: InstanceId::new(instance_id),
+            name,
+            host_port: Some(current_spec.host_port),
+            memory_bytes: request.memory_bytes,
+            cpus: request.cpus,
+            shm_bytes: shm_bytes_change,
+            pids_limit: request.pids_limit,
+            disk_bytes: request.disk_bytes,
+            target_revision,
+        };
+
+        // Check idempotency replay before active-job conflict check.
+        if let Some(existing_row) = sqlx::query(
+            r#"
+            SELECT
+                id, kind, node_id, instance_id, status, idempotency_key,
+                payload_json, attempts, error, result_json, created_at, started_at, finished_at
+            FROM jobs
+            WHERE node_id = ?1 AND idempotency_key = ?2
+            "#,
+        )
+        .bind(&node_id_raw)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing_job = decode_job_summary(&existing_row)?;
+            let existing_payload_raw: String = existing_row.try_get("payload_json")?;
+            let same_limits =
+                serde_json::from_str::<UpdateResourcesJobPayload>(&existing_payload_raw)
+                    .map(|p| {
+                        p.memory_bytes == payload.memory_bytes
+                            && p.cpus == payload.cpus
+                            && p.shm_bytes == payload.shm_bytes
+                            && p.pids_limit == payload.pids_limit
+                            && p.disk_bytes == payload.disk_bytes
+                    })
+                    .unwrap_or(false);
+            let same_target = existing_job.kind == JobKind::UpdateResources
+                && existing_job.instance_id.as_ref().map(InstanceId::as_str) == Some(instance_id)
+                && same_limits;
+            if same_target {
+                tx.commit().await?;
+                return Ok(existing_job);
+            }
+            return Err(StoreError::IdempotencyKeyConflict {
+                key: key.to_owned(),
+            });
+        }
+
+        let active_job_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM jobs
+            WHERE instance_id = ?1 AND status IN ('pending', 'running')
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(instance_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(active_id) = active_job_id {
+            return Err(StoreError::JobAlreadyInProgress {
+                instance_id: instance_id.to_owned(),
+                active_job_id: active_id,
+            });
+        }
+
+        let job_id = Uuid::new_v4().to_string();
+        let payload_json = serde_json::to_string(&payload)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (
+                id, kind, node_id, instance_id, status, idempotency_key,
+                payload_json, attempts, error, result_json, created_at, started_at, finished_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, NULL, ?8, NULL, NULL)
+            "#,
+        )
+        .bind(&job_id)
+        .bind(JobKind::UpdateResources.as_str())
+        .bind(&node_id_raw)
+        .bind(instance_id)
+        .bind(JobStatus::Pending.as_str())
+        .bind(key)
+        .bind(&payload_json)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE instances
+            SET last_job_id = ?1,
+                updated_at = ?2
+            WHERE id = ?3
+            "#,
+        )
+        .bind(&job_id)
+        .bind(&now_str)
+        .bind(instance_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(JobSummary {
+            id: job_id,
+            kind: JobKind::UpdateResources,
+            node_id,
+            instance_id: Some(InstanceId::new(instance_id)),
+            status: JobStatus::Pending,
+            idempotency_key: key.to_owned(),
+            attempts: 0,
+            error: None,
+            result: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        })
+    }
+
     async fn enqueue_managed_instance_job(
         &self,
         instance_id: &str,
@@ -1288,10 +1536,29 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
+        let redacted_payload = if existing.kind == JobKind::CreateInstance {
+            redact_create_job_payload(&job_payload_raw)
+        } else {
+            None
+        };
+        if let Some(redacted_payload) = redacted_payload {
+            sqlx::query("UPDATE jobs SET payload_json = ?1 WHERE id = ?2")
+                .bind(&redacted_payload)
+                .bind(job_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
         if let Some(inst_id) = &existing.instance_id {
             match req.status {
                 JobResultStatus::Succeeded => match existing.kind {
                     JobKind::CreateInstance => {
+                        let refreshed_version =
+                            extract_result_string(req.result.as_ref(), "version");
+                        let refreshed_digest =
+                            extract_result_string(req.result.as_ref(), "image_digest");
+                        let refreshed_created =
+                            extract_result_string(req.result.as_ref(), "image_created_at");
                         sqlx::query(
                             r#"
                             UPDATE instances
@@ -1299,14 +1566,20 @@ impl Store {
                                 desired_state = ?1,
                                 state = ?2,
                                 status_text = ?3,
-                                last_job_id = ?4,
-                                updated_at = ?5
-                            WHERE id = ?6
+                                version = COALESCE(?4, version),
+                                image_digest = COALESCE(?5, image_digest),
+                                image_created_at = COALESCE(?6, image_created_at),
+                                last_job_id = ?7,
+                                updated_at = ?8
+                            WHERE id = ?9
                             "#,
                         )
                         .bind(DESIRED_STATE_RUNNING)
                         .bind(InstanceState::Running.as_str())
                         .bind("created")
+                        .bind(&refreshed_version)
+                        .bind(&refreshed_digest)
+                        .bind(&refreshed_created)
                         .bind(job_id)
                         .bind(&now_str)
                         .bind(inst_id.as_str())
@@ -1314,20 +1587,32 @@ impl Store {
                         .await?;
                     }
                     JobKind::StartInstance => {
+                        let refreshed_version =
+                            extract_result_string(req.result.as_ref(), "version");
+                        let refreshed_digest =
+                            extract_result_string(req.result.as_ref(), "image_digest");
+                        let refreshed_created =
+                            extract_result_string(req.result.as_ref(), "image_created_at");
                         sqlx::query(
                             r#"
                             UPDATE instances
                             SET desired_state = ?1,
                                 state = ?2,
                                 status_text = ?3,
-                                last_job_id = ?4,
-                                updated_at = ?5
-                            WHERE id = ?6
+                                version = COALESCE(?4, version),
+                                image_digest = COALESCE(?5, image_digest),
+                                image_created_at = COALESCE(?6, image_created_at),
+                                last_job_id = ?7,
+                                updated_at = ?8
+                            WHERE id = ?9
                             "#,
                         )
                         .bind(DESIRED_STATE_RUNNING)
                         .bind(InstanceState::Running.as_str())
                         .bind("started")
+                        .bind(&refreshed_version)
+                        .bind(&refreshed_digest)
+                        .bind(&refreshed_created)
                         .bind(job_id)
                         .bind(&now_str)
                         .bind(inst_id.as_str())
@@ -1498,6 +1783,76 @@ impl Store {
                         .bind(&now_str)
                         .execute(&mut *tx)
                         .await?;
+                    }
+                    JobKind::UpdateResources => {
+                        let res_payload: UpdateResourcesJobPayload =
+                            serde_json::from_str(&job_payload_raw)?;
+                        let inst_spec_row =
+                            sqlx::query("SELECT spec_json, revision FROM instances WHERE id = ?1")
+                                .bind(inst_id.as_str())
+                                .fetch_optional(&mut *tx)
+                                .await?;
+
+                        if let Some(spec_row) = inst_spec_row {
+                            let spec_raw: Option<String> = spec_row.try_get("spec_json")?;
+                            let current_rev_i64: i64 = spec_row.try_get("revision")?;
+                            let current_rev = u32::try_from(current_rev_i64).unwrap_or(0);
+                            let next_rev = res_payload
+                                .target_revision
+                                .max(current_rev.saturating_add(1));
+
+                            if let Some(spec_str) =
+                                spec_raw.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let current_spec: InstanceSpec = serde_json::from_str(spec_str)?;
+                                let patch = UpdateInstanceResourcesRequest {
+                                    memory_bytes: res_payload.memory_bytes,
+                                    cpus: res_payload.cpus,
+                                    shm_bytes: res_payload.shm_bytes,
+                                    pids_limit: res_payload.pids_limit,
+                                    disk_bytes: res_payload.disk_bytes,
+                                };
+                                let updated_spec = if patch.is_empty() {
+                                    current_spec
+                                } else {
+                                    current_spec.with_resources(&patch)?
+                                };
+                                let updated_spec_json = serde_json::to_string(&updated_spec)?;
+
+                                sqlx::query(
+                                    r#"
+                                    UPDATE instances
+                                    SET spec_json = ?1,
+                                        revision = ?2,
+                                        last_job_id = ?3,
+                                        updated_at = ?4
+                                    WHERE id = ?5
+                                    "#,
+                                )
+                                .bind(&updated_spec_json)
+                                .bind(i64::from(next_rev))
+                                .bind(job_id)
+                                .bind(&now_str)
+                                .bind(inst_id.as_str())
+                                .execute(&mut *tx)
+                                .await?;
+
+                                sqlx::query(
+                                    r#"
+                                    INSERT OR REPLACE INTO instance_revisions (
+                                        instance_id, revision, spec_json, created_at
+                                    )
+                                    VALUES (?1, ?2, ?3, ?4)
+                                    "#,
+                                )
+                                .bind(inst_id.as_str())
+                                .bind(i64::from(next_rev))
+                                .bind(&updated_spec_json)
+                                .bind(&now_str)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
                     }
                 },
                 JobResultStatus::Failed => {
@@ -1865,6 +2220,35 @@ fn extract_result_string(result: Option<&serde_json::Value>, key: &str) -> Optio
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn generate_webapp_password() -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    // Extract 24 uniform CSPRNG bytes (192 bits of entropy) from two v4 UUIDs,
+    // skipping the fixed version (index 6) and variant (index 8) bytes of each UUID.
+    let mut raw = [0u8; 24];
+    let mut out_idx = 0usize;
+    for _ in 0..2 {
+        let bytes = Uuid::new_v4().into_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if idx == 6 || idx == 8 {
+                continue;
+            }
+            if out_idx < raw.len() {
+                raw[out_idx] = b;
+                out_idx += 1;
+            }
+        }
+    }
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+fn redact_create_job_payload(payload_raw: &str) -> Option<String> {
+    let mut payload = serde_json::from_str::<CreateInstanceJobPayload>(payload_raw).ok()?;
+    payload.webapp.take()?;
+    serde_json::to_string(&payload).ok()
 }
 
 fn decode_job_summary(row: &SqliteRow) -> Result<JobSummary, StoreError> {

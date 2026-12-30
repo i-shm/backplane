@@ -19,7 +19,8 @@ use std::sync::Arc;
 pub use backplane_domain::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
 pub use error::PlatformError;
 pub use fake::{
-    FakeIngressConnector, FakePlatform, FakeRuntime, FakeRuntimeCall, FakeServiceManager,
+    FakeExecCall, FakeIngressConnector, FakePlatform, FakeRuntime, FakeRuntimeCall,
+    FakeServiceManager,
 };
 pub use freebsd::FreebsdPlatform;
 pub use fs_cleanup::remove_dir_all_under_root;
@@ -27,9 +28,10 @@ pub use linux::LinuxPlatform;
 pub use macos::MacosPlatform;
 pub use podman::PodmanRuntime;
 pub use types::{
-    CreateContainerSpec, HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities,
-    RuntimeContainer, RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
-    validate_create_container_spec, verify_managed_labels,
+    CreateContainerSpec, ExecOutput, ExecSpec, HostFacts, IngressSpec, IngressStatus,
+    PlatformPaths, RuntimeCapabilities, RuntimeContainer, RuntimeEndpoint, RuntimeVersion,
+    ServiceSpec, ServiceStatus, UpdateContainerResourcesSpec, validate_create_container_spec,
+    validate_exec_spec, validate_update_container_resources_spec, verify_managed_labels,
 };
 pub use windows::WindowsPlatform;
 
@@ -158,6 +160,40 @@ pub trait ContainerRuntime: fmt::Debug + Send + Sync {
         name_or_id: &str,
         expected_instance_id: &str,
         new_name: &str,
+    ) -> Result<(), PlatformError>;
+
+    /// Executes a command inside a Backplane-managed container after verifying its ownership labels.
+    ///
+    /// Commands are passed as an explicit argv array without shell interpolation, and any stdin
+    /// payload is never logged.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, [`PlatformError::InvalidSpec`] if
+    /// `spec` is invalid, or transport/API errors.
+    async fn exec_in_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        spec: &ExecSpec,
+    ) -> Result<ExecOutput, PlatformError>;
+
+    /// Applies live resource limit updates (`memory_bytes`, `cpus`, `pids_limit`) to a
+    /// Backplane-managed container after verifying its ownership labels.
+    ///
+    /// Changing `shm_bytes` live is not supported by Podman and must return
+    /// [`PlatformError::UnsupportedOperation`] instructing callers to recreate the container.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::NotFound`] if absent, [`PlatformError::UnmanagedContainer`] if
+    /// ownership labels do not match `expected_instance_id`, [`PlatformError::InvalidSpec`] if
+    /// `spec` is invalid, [`PlatformError::UnsupportedOperation`] if `shm_bytes` is requested,
+    /// or transport/API errors.
+    async fn update_container_resources(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        spec: &UpdateContainerResourcesSpec,
     ) -> Result<(), PlatformError>;
 }
 

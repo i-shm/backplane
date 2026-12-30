@@ -8,17 +8,20 @@ pub mod state;
 
 pub use error::{ApiErrorBody, ApiErrorDetail, DomainError};
 pub use lifecycle::{
-    AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, CreateInstanceRequest,
-    CreateInstanceResponse, HERMES_GATEWAY_CMD, HERMES_GATEWAY_PORT, HeartbeatAck, InstanceAction,
-    InstanceActionJobPayload, InstanceActionRequest, InstanceActionResponse, InstanceManagedFields,
-    InstanceProfile, InstanceResources, InstanceSpec, InstanceSpecInput, JobKind, JobResultRequest,
-    JobResultStatus, JobStatus, JobSummary, LABEL_COMPUTER_USE_READY, LABEL_DESKTOP_DETAIL,
-    LABEL_DESKTOP_DISPLAY, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID,
-    LABEL_PROFILE, LABEL_URL, LABEL_VERSION, MAX_IMAGE_REF_LEN, MAX_INSTANCE_NAME_LEN,
-    MIN_HOST_PORT, ProfileResourceDefaults, RemoveInstanceRequest, RemoveInstanceResponse,
-    RemoveMode, UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
-    UpdateInstanceResourcesResponse, UpdateInstanceResponse, validate_host_port,
-    validate_image_reference, validate_instance_name,
+    AgentJob, ApplyInstanceResourcesResponse, ArchiveArtifactResult, CreateInstanceJobPayload,
+    CreateInstanceRequest, CreateInstanceResponse, DEFAULT_WEBAPP_USERNAME, HERMES_GATEWAY_CMD,
+    HERMES_GATEWAY_PORT, HeartbeatAck, InstanceAction, InstanceActionJobPayload,
+    InstanceActionRequest, InstanceActionResponse, InstanceManagedFields, InstanceProfile,
+    InstanceResources, InstanceSpec, InstanceSpecInput, JobKind, JobResultRequest, JobResultStatus,
+    JobStatus, JobSummary, LABEL_COMPUTER_USE_READY, LABEL_DESKTOP_DETAIL, LABEL_DESKTOP_DISPLAY,
+    LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, LABEL_URL,
+    LABEL_VERSION, MAX_IMAGE_REF_LEN, MAX_INSTANCE_NAME_LEN, MAX_PUBLIC_URL_LEN,
+    MAX_WEBAPP_USERNAME_LEN, MIN_HOST_PORT, ProfileResourceDefaults, RemoveInstanceRequest,
+    RemoveInstanceResponse, RemoveMode, UpdateInstanceJobPayload, UpdateInstanceRequest,
+    UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateInstanceResponse,
+    UpdateResourcesJobPayload, WebappCredentials, WebappProvisioning, validate_host_port,
+    validate_image_reference, validate_instance_name, validate_public_url,
+    validate_webapp_username,
 };
 pub use model::{
     AgentHeartbeat, DesktopStatus, FleetSnapshot, FleetSummary, InstanceId, InstanceSummary,

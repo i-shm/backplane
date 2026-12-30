@@ -8,14 +8,15 @@ use backplane_control::config::AuthConfig;
 use backplane_control::db::Store;
 use backplane_control::{AppState, build_router};
 use backplane_domain::{
-    AgentHeartbeat, ApiErrorBody, ArchiveArtifactResult, CreateInstanceRequest,
-    CreateInstanceResponse, DesktopStatus, FleetSnapshot, HealthStatus, HeartbeatAck,
-    InstanceAction, InstanceActionJobPayload, InstanceActionRequest, InstanceActionResponse,
-    InstanceId, InstanceProfile, InstanceState, JobKind, JobResultRequest, JobResultStatus,
-    JobStatus, JobSummary, NodeFacts, NodeStatus, OkResponse, OsFamily, PlatformCapabilities,
-    RemoveInstanceRequest, RemoveInstanceResponse, RemoveMode, ReportedInstance, RuntimeKind,
-    SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
-    UpdateInstanceResourcesResponse, UpdateInstanceResponse,
+    AgentHeartbeat, ApiErrorBody, ApplyInstanceResourcesResponse, ArchiveArtifactResult,
+    CreateInstanceRequest, CreateInstanceResponse, DesktopStatus, FleetSnapshot, HealthStatus,
+    HeartbeatAck, InstanceAction, InstanceActionJobPayload, InstanceActionRequest,
+    InstanceActionResponse, InstanceId, InstanceProfile, InstanceState, JobKind, JobResultRequest,
+    JobResultStatus, JobStatus, JobSummary, NodeFacts, NodeStatus, OkResponse, OsFamily,
+    PlatformCapabilities, RemoveInstanceRequest, RemoveInstanceResponse, RemoveMode,
+    ReportedInstance, RuntimeKind, SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest,
+    UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateInstanceResponse,
+    UpdateResourcesJobPayload,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -212,6 +213,7 @@ async fn fleet_and_openapi_require_basic_auth() {
     assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
     assert!(paths.contains_key("/api/v1/instances/{id}/update"));
     assert!(paths.contains_key("/api/v1/instances/{id}/resources"));
+    assert!(paths.contains_key("/api/v1/instances/{id}/resources/apply"));
     assert!(paths.contains_key("/api/v1/jobs/{id}"));
     assert!(paths.contains_key("/api/v1/jobs/{id}/artifact"));
     assert!(paths.contains_key("/api/v1/agents/heartbeat"));
@@ -328,6 +330,9 @@ async fn lifecycle_create_heartbeat_claim_result_and_actions_flow() {
         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
         host_port: 19140,
         profile: InstanceProfile::Headless,
+        public_url: None,
+        webapp_username: None,
+        provision_webapp: true,
         data_dir: None,
         memory_bytes: Some(2 * 1024 * 1024 * 1024),
         cpus: Some(1.5),
@@ -870,6 +875,9 @@ async fn remove_export_archive_and_artifact_download_flow() {
                         image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
                         host_port: 19240,
                         profile: InstanceProfile::Headless,
+                        public_url: None,
+                        webapp_username: None,
+                        provision_webapp: true,
                         data_dir: None,
                         memory_bytes: None,
                         cpus: None,
@@ -1035,6 +1043,8 @@ async fn remove_export_archive_and_artifact_download_flow() {
         size_bytes: u64::try_from(zip_bytes.len()).expect("len fits u64"),
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
         mode: RemoveMode::Export,
+        partial: false,
+        skipped_unreadable: 0,
     };
 
     let done_export = app
@@ -1266,6 +1276,9 @@ async fn phase3_profile_metadata_update_and_resources_endpoints() {
                         image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
                         host_port: 19310,
                         profile: InstanceProfile::Desktop,
+                        public_url: None,
+                        webapp_username: None,
+                        provision_webapp: true,
                         data_dir: None,
                         memory_bytes: None,
                         cpus: None,
@@ -1561,4 +1574,304 @@ async fn phase3_profile_metadata_update_and_resources_endpoints() {
             .as_ref()
             .is_some_and(|d| d.available && !d.computer_use_ready)
     );
+}
+
+#[tokio::test]
+async fn create_defaults_to_desktop_provisions_webapp_and_live_resources_apply_endpoint() {
+    let (_dir, _state, app) = test_app().await;
+    let node_id = Uuid::new_v4();
+    let admin_auth = basic_header("admin-user", "admin-pass-123");
+    let hb = sample_heartbeat(node_id, "node-gap-api");
+
+    let init_hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("seed heartbeat");
+    assert_eq!(init_hb.status(), StatusCode::ACCEPTED);
+
+    // Invalid public_url rejected with 400.
+    let bad_url_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/instances")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "hermes-bad-url",
+                        "node_id": node_id,
+                        "image": "ghcr.io/hermes/hermes-desktop:v1",
+                        "host_port": 19330,
+                        "public_url": "ftp://invalid.example.com"
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("bad url create");
+    assert_eq!(bad_url_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Omitting profile defaults to desktop; webapp credentials returned once on initial create.
+    let create_body = serde_json::json!({
+        "name": "hermes-default-desk",
+        "node_id": node_id,
+        "image": "ghcr.io/hermes/hermes-desktop:v1",
+        "host_port": 19331,
+        "public_url": "https://desk.example.com",
+        "webapp_username": "ops"
+    })
+    .to_string();
+
+    let created_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/instances")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(create_body.clone()))
+                .expect("build request"),
+        )
+        .await
+        .expect("create default desktop");
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created: CreateInstanceResponse =
+        serde_json::from_slice(&body_bytes(created_resp).await).expect("parse create");
+    assert_eq!(created.instance.profile, InstanceProfile::Desktop);
+    assert_eq!(
+        created.instance.url.as_deref(),
+        Some("https://desk.example.com")
+    );
+    let webapp = created
+        .webapp
+        .as_ref()
+        .expect("one-time webapp credentials returned on initial create");
+    assert_eq!(webapp.username, "ops");
+    assert!(webapp.password.len() >= 24);
+    assert_eq!(webapp.url.as_deref(), Some("https://desk.example.com"));
+
+    // Idempotent replay omits webapp credentials.
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/instances")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::from(create_body))
+                .expect("build request"),
+        )
+        .await
+        .expect("replay create");
+    assert_eq!(replay_resp.status(), StatusCode::CREATED);
+    let replay_raw = body_bytes(replay_resp).await;
+    let replay_json: serde_json::Value =
+        serde_json::from_slice(&replay_raw).expect("parse replay json");
+    assert!(
+        replay_json.get("webapp").is_none(),
+        "webapp field must be omitted on replay"
+    );
+
+    // Claim and complete create job.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim create");
+    let done_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/agents/jobs/{}/result", created.job.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::json!({
+                            "container_id": "cid-desk",
+                            "webapp_provisioned": true,
+                            "webapp_username": "ops"
+                        })),
+                        error: None,
+                    })
+                    .expect("encode create result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete create");
+    assert_eq!(done_create.status(), StatusCode::OK);
+
+    // Unauthenticated POST /resources/apply rejected with 401.
+    let unauth_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/instances/{}/resources/apply",
+                    created.instance.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateInstanceResourcesRequest {
+                        memory_bytes: Some(6 * 1024 * 1024 * 1024),
+                        ..Default::default()
+                    })
+                    .expect("encode apply"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("unauth apply");
+    assert_eq!(unauth_apply.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated POST /resources/apply enqueues UpdateResources job and supports idempotency.
+    let apply_body = serde_json::to_vec(&UpdateInstanceResourcesRequest {
+        memory_bytes: Some(6 * 1024 * 1024 * 1024),
+        cpus: Some(3.0),
+        shm_bytes: None,
+        pids_limit: Some(1024),
+        disk_bytes: None,
+    })
+    .expect("encode apply");
+
+    let apply_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/instances/{}/resources/apply",
+                    created.instance.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .header("Idempotency-Key", "apply-api-1")
+                .body(Body::from(apply_body.clone()))
+                .expect("build request"),
+        )
+        .await
+        .expect("apply resources");
+    assert_eq!(apply_resp.status(), StatusCode::ACCEPTED);
+    let apply_parsed: ApplyInstanceResourcesResponse =
+        serde_json::from_slice(&body_bytes(apply_resp).await).expect("parse apply resp");
+    assert_eq!(apply_parsed.job.kind, JobKind::UpdateResources);
+
+    let apply_replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/instances/{}/resources/apply",
+                    created.instance.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .header("Idempotency-Key", "apply-api-1")
+                .body(Body::from(apply_body))
+                .expect("build request"),
+        )
+        .await
+        .expect("replay apply resources");
+    assert_eq!(apply_replay.status(), StatusCode::ACCEPTED);
+    let apply_replay_parsed: ApplyInstanceResourcesResponse =
+        serde_json::from_slice(&body_bytes(apply_replay).await).expect("parse apply replay");
+    assert_eq!(apply_replay_parsed.job.id, apply_parsed.job.id);
+
+    let claim_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/agents/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(serde_json::to_vec(&hb).expect("encode hb")))
+                .expect("build request"),
+        )
+        .await
+        .expect("claim apply");
+    let apply_ack: HeartbeatAck =
+        serde_json::from_slice(&body_bytes(claim_apply).await).expect("parse apply ack");
+    assert_eq!(apply_ack.jobs.len(), 1);
+    assert_eq!(apply_ack.jobs[0].kind, JobKind::UpdateResources);
+    let apply_payload: UpdateResourcesJobPayload =
+        serde_json::from_str(&apply_ack.jobs[0].payload_json).expect("decode apply payload");
+    assert_eq!(apply_payload.memory_bytes, Some(6 * 1024 * 1024 * 1024));
+    assert_eq!(apply_payload.cpus, Some(3.0));
+    assert_eq!(apply_payload.pids_limit, Some(1024));
+    assert_eq!(apply_payload.target_revision, 2);
+
+    // Complete apply -> revision advances to 2 in fleet.
+    let done_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/agents/jobs/{}/result",
+                    apply_parsed.job.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                .body(Body::from(
+                    serde_json::to_vec(&JobResultRequest {
+                        node_id,
+                        status: JobResultStatus::Succeeded,
+                        result: Some(serde_json::json!({"action": "update_resources"})),
+                        error: None,
+                    })
+                    .expect("encode apply result"),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("complete apply");
+    assert_eq!(done_apply.status(), StatusCode::OK);
+
+    let fleet_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("get fleet");
+    let fleet: FleetSnapshot =
+        serde_json::from_slice(&body_bytes(fleet_resp).await).expect("parse fleet");
+    let inst = fleet
+        .instances
+        .iter()
+        .find(|i| i.name == "hermes-default-desk")
+        .expect("instance present");
+    assert_eq!(inst.revision, 2);
 }

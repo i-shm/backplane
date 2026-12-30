@@ -1,5 +1,6 @@
 //! Deterministic in-memory test doubles for [`crate::HostPlatform`] and [`crate::ContainerRuntime`].
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,11 +11,34 @@ use backplane_domain::{
 
 use crate::error::PlatformError;
 use crate::types::{
-    CreateContainerSpec, HostFacts, IngressSpec, IngressStatus, PlatformPaths, RuntimeCapabilities,
-    RuntimeContainer, RuntimeEndpoint, RuntimeVersion, ServiceSpec, ServiceStatus,
-    validate_create_container_spec, verify_managed_labels,
+    CreateContainerSpec, ExecOutput, ExecSpec, HostFacts, IngressSpec, IngressStatus,
+    PlatformPaths, RuntimeCapabilities, RuntimeContainer, RuntimeEndpoint, RuntimeVersion,
+    ServiceSpec, ServiceStatus, UpdateContainerResourcesSpec, validate_create_container_spec,
+    validate_exec_spec, validate_update_container_resources_spec, verify_managed_labels,
 };
 use crate::{ContainerRuntime, HostPlatform, IngressConnector, ServiceManager, SystemProbe};
+
+/// Handler callback type used by [`FakeRuntime::set_exec_handler`].
+pub type FakeExecHandler =
+    Arc<dyn Fn(&str, &ExecSpec) -> Result<ExecOutput, PlatformError> + Send + Sync>;
+
+/// Recorded container exec invocation observed by [`FakeRuntime`].
+///
+/// Stdin bytes are intentionally omitted from this struct so [`fmt::Debug`] never leaks secrets;
+/// use [`FakeRuntime::exec_stdins`] in tests that explicitly assert stdin contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeExecCall {
+    /// Container name or identifier passed to [`ContainerRuntime::exec_in_container`].
+    pub target: String,
+    /// Expected `backplane.instance-id` label value.
+    pub expected_instance_id: String,
+    /// Explicit command arguments passed to exec.
+    pub cmd: Vec<String>,
+    /// Optional container user passed to exec.
+    pub user: Option<String>,
+    /// Whether stdin bytes were supplied to exec.
+    pub has_stdin: bool,
+}
 
 /// Recorded mutating container lifecycle call observed by [`FakeRuntime`].
 #[derive(Debug, Clone, PartialEq)]
@@ -60,9 +84,17 @@ pub enum FakeRuntimeCall {
         /// New container name.
         new_name: String,
     },
+    /// Live container resource limit update request.
+    UpdateResources {
+        /// Container name or identifier passed to [`ContainerRuntime::update_container_resources`].
+        target: String,
+        /// Expected `backplane.instance-id` label value.
+        expected_instance_id: String,
+        /// Requested live resource limits.
+        spec: UpdateContainerResourcesSpec,
+    },
 }
 
-#[derive(Debug)]
 struct FakeRuntimeState {
     version: RuntimeVersion,
     containers: Vec<RuntimeContainer>,
@@ -73,7 +105,40 @@ struct FakeRuntimeState {
     post_start_state: Option<String>,
     post_start_state_for_image: Option<(String, String)>,
     post_start_restart_count: Option<u32>,
+    exec_failure_message: Option<String>,
+    exec_handler: Option<FakeExecHandler>,
+    update_resources_failure_message: Option<String>,
     calls: Vec<FakeRuntimeCall>,
+    exec_calls: Vec<FakeExecCall>,
+    exec_stdins: Vec<Option<Vec<u8>>>,
+}
+
+impl fmt::Debug for FakeRuntimeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeRuntimeState")
+            .field("version", &self.version)
+            .field("containers", &self.containers)
+            .field("failure_message", &self.failure_message)
+            .field("create_failure_message", &self.create_failure_message)
+            .field("start_failure_message", &self.start_failure_message)
+            .field("start_failure_for_image", &self.start_failure_for_image)
+            .field("post_start_state", &self.post_start_state)
+            .field(
+                "post_start_state_for_image",
+                &self.post_start_state_for_image,
+            )
+            .field("post_start_restart_count", &self.post_start_restart_count)
+            .field("exec_failure_message", &self.exec_failure_message)
+            .field("exec_handler_configured", &self.exec_handler.is_some())
+            .field(
+                "update_resources_failure_message",
+                &self.update_resources_failure_message,
+            )
+            .field("calls", &self.calls)
+            .field("exec_calls", &self.exec_calls)
+            .field("exec_stdins_count", &self.exec_stdins.len())
+            .finish()
+    }
 }
 
 /// Deterministic in-memory [`ContainerRuntime`] for unit and integration tests.
@@ -101,7 +166,12 @@ impl FakeRuntime {
                 post_start_state: None,
                 post_start_state_for_image: None,
                 post_start_restart_count: None,
+                exec_failure_message: None,
+                exec_handler: None,
+                update_resources_failure_message: None,
                 calls: Vec::new(),
+                exec_calls: Vec::new(),
+                exec_stdins: Vec::new(),
             })),
         }
     }
@@ -165,12 +235,54 @@ impl FakeRuntime {
         }
     }
 
+    /// Forces subsequent `exec_in_container` calls to fail with an API error.
+    pub fn set_exec_failure(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.exec_failure_message = message;
+        }
+    }
+
+    /// Configures a custom handler callback invoked for every managed `exec_in_container` call.
+    pub fn set_exec_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str, &ExecSpec) -> Result<ExecOutput, PlatformError> + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.exec_handler = Some(Arc::new(handler));
+        }
+    }
+
+    /// Forces subsequent `update_container_resources` calls to fail with an API error.
+    pub fn set_update_resources_failure(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.update_resources_failure_message = message;
+        }
+    }
+
     /// Returns a snapshot of all recorded lifecycle mutation calls.
     #[must_use]
     pub fn calls(&self) -> Vec<FakeRuntimeCall> {
         self.state
             .lock()
             .map(|guard| guard.calls.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns a snapshot of all recorded `exec_in_container` calls.
+    #[must_use]
+    pub fn exec_calls(&self) -> Vec<FakeExecCall> {
+        self.state
+            .lock()
+            .map(|guard| guard.exec_calls.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the raw stdin payloads captured for each recorded `exec_in_container` call.
+    #[must_use]
+    pub fn exec_stdins(&self) -> Vec<Option<Vec<u8>>> {
+        self.state
+            .lock()
+            .map(|guard| guard.exec_stdins.clone())
             .unwrap_or_default()
     }
 }
@@ -510,6 +622,106 @@ impl ContainerRuntime for FakeRuntime {
             target: name_or_id.to_owned(),
             expected_instance_id: expected_instance_id.to_owned(),
             new_name: trimmed_new.to_owned(),
+        });
+        Ok(())
+    }
+
+    async fn exec_in_container(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        spec: &ExecSpec,
+    ) -> Result<ExecOutput, PlatformError> {
+        validate_exec_spec(spec)?;
+
+        let (container_name, handler) = {
+            let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+                message: "fake runtime lock poisoned".to_owned(),
+            })?;
+            if let Some(message) = &guard.failure_message {
+                return Err(PlatformError::Transport {
+                    message: message.clone(),
+                });
+            }
+            let normalized = name_or_id.trim().trim_start_matches('/');
+            let idx = guard
+                .containers
+                .iter()
+                .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+                .ok_or_else(|| PlatformError::NotFound {
+                    resource: name_or_id.to_owned(),
+                })?;
+            verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+            let cname = guard.containers[idx].name.clone();
+            guard.exec_calls.push(FakeExecCall {
+                target: name_or_id.to_owned(),
+                expected_instance_id: expected_instance_id.to_owned(),
+                cmd: spec.cmd.clone(),
+                user: spec.user.clone(),
+                has_stdin: spec.stdin.is_some(),
+            });
+            guard.exec_stdins.push(spec.stdin.clone());
+            if let Some(message) = &guard.exec_failure_message {
+                return Err(PlatformError::RuntimeApiError {
+                    status: 500,
+                    message: message.clone(),
+                });
+            }
+            (cname, guard.exec_handler.clone())
+        };
+
+        if let Some(callback) = handler {
+            return callback(&container_name, spec);
+        }
+
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    async fn update_container_resources(
+        &self,
+        name_or_id: &str,
+        expected_instance_id: &str,
+        spec: &UpdateContainerResourcesSpec,
+    ) -> Result<(), PlatformError> {
+        validate_update_container_resources_spec(spec)?;
+
+        let mut guard = self.state.lock().map_err(|_| PlatformError::Transport {
+            message: "fake runtime lock poisoned".to_owned(),
+        })?;
+        if let Some(message) = &guard.failure_message {
+            return Err(PlatformError::Transport {
+                message: message.clone(),
+            });
+        }
+        let normalized = name_or_id.trim().trim_start_matches('/');
+        let idx = guard
+            .containers
+            .iter()
+            .position(|c| c.id == normalized || c.name.trim_start_matches('/') == normalized)
+            .ok_or_else(|| PlatformError::NotFound {
+                resource: name_or_id.to_owned(),
+            })?;
+        verify_managed_labels(&guard.containers[idx], expected_instance_id)?;
+        if spec.shm_bytes.is_some() {
+            return Err(PlatformError::UnsupportedOperation {
+                operation: "runtime.update_container_resources".to_owned(),
+                reason: "changing shm_bytes live is not supported by Podman and requires recreating the container".to_owned(),
+            });
+        }
+        if let Some(message) = &guard.update_resources_failure_message {
+            return Err(PlatformError::RuntimeApiError {
+                status: 500,
+                message: message.clone(),
+            });
+        }
+        guard.calls.push(FakeRuntimeCall::UpdateResources {
+            target: name_or_id.to_owned(),
+            expected_instance_id: expected_instance_id.to_owned(),
+            spec: spec.clone(),
         });
         Ok(())
     }
@@ -855,6 +1067,55 @@ mod tests {
             .await
             .expect("rename managed back");
 
+        let exec_out = rt
+            .exec_in_container(
+                "hermes-managed",
+                expected_id,
+                &ExecSpec {
+                    cmd: vec!["hermes".to_owned(), "--version".to_owned()],
+                    user: Some("hermes".to_owned()),
+                    stdin: Some(b"secret\n".to_vec()),
+                },
+            )
+            .await
+            .expect("exec on managed container");
+        assert_eq!(exec_out.exit_code, 0);
+        assert_eq!(rt.exec_calls().len(), 1);
+        assert_eq!(rt.exec_stdins(), vec![Some(b"secret\n".to_vec())]);
+        assert!(
+            !format!("{:?}", rt.exec_calls()).contains("secret"),
+            "exec call Debug must never expose stdin secrets"
+        );
+
+        let shm_err = rt
+            .update_container_resources(
+                "hermes-managed",
+                expected_id,
+                &UpdateContainerResourcesSpec {
+                    shm_bytes: Some(512 * 1024 * 1024),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("shm live update must fail");
+        assert!(matches!(
+            shm_err,
+            PlatformError::UnsupportedOperation { .. }
+        ));
+
+        rt.update_container_resources(
+            "hermes-managed",
+            expected_id,
+            &UpdateContainerResourcesSpec {
+                memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                cpus: Some(2.0),
+                shm_bytes: None,
+                pids_limit: Some(512),
+            },
+        )
+        .await
+        .expect("live resource update succeeds");
+
         rt.remove_container("hermes-managed", expected_id, true)
             .await
             .expect("remove managed");
@@ -862,6 +1123,6 @@ mod tests {
             rt.inspect_container("hermes-managed").await,
             Err(PlatformError::NotFound { .. })
         ));
-        assert_eq!(rt.calls().len(), 7);
+        assert_eq!(rt.calls().len(), 8);
     }
 }

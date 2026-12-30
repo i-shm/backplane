@@ -8,19 +8,29 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use backplane_domain::{
-    AgentJob, CreateInstanceJobPayload, HERMES_GATEWAY_CMD, InstanceActionJobPayload, InstanceId,
-    InstanceSpec, JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED,
-    LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, RemoveMode, UpdateInstanceJobPayload,
-    validate_host_port, validate_instance_name,
+    AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, HERMES_GATEWAY_CMD,
+    HERMES_GATEWAY_PORT, InstanceActionJobPayload, InstanceId, InstanceSpec, JobKind,
+    JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE,
+    LABEL_NODE_ID, LABEL_PROFILE, LABEL_URL, RemoveMode, UpdateInstanceJobPayload,
+    UpdateResourcesJobPayload, WebappProvisioning, validate_host_port, validate_instance_name,
+    validate_public_url, validate_webapp_username,
 };
 use backplane_platform::{
-    ContainerRuntime, CreateContainerSpec, PlatformError, remove_dir_all_under_root,
-    verify_managed_labels,
+    ContainerRuntime, CreateContainerSpec, ExecSpec, PlatformError, UpdateContainerResourcesSpec,
+    remove_dir_all_under_root, verify_managed_labels,
 };
 use tokio::time::Instant;
+use uuid::Uuid;
 
-use crate::archive::create_instance_archive;
+use crate::archive::{
+    PYTHON_ARCHIVE_SCRIPT, create_instance_archive, finalize_prebuilt_archive,
+    parse_python_archive_skipped,
+};
 use crate::config::AgentConfig;
+
+const HERMES_EXEC_USER: &str = "hermes";
+const CONTAINER_DATA_MOUNT: &str = "/opt/data";
+const MAX_EXEC_STDERR_DETAIL_LEN: usize = 256;
 
 const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_READY_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -323,6 +333,7 @@ pub async fn execute_job_with_readiness(
         JobKind::ArchiveInstance => execute_archive_instance(runtime, config, job).await,
         JobKind::ExportInstance => execute_export_instance(runtime, config, job).await,
         JobKind::UpdateInstance => execute_update_instance(runtime, config, job, readiness).await,
+        JobKind::UpdateResources => execute_update_resources(runtime, config, job).await,
     };
 
     match outcome {
@@ -508,7 +519,7 @@ fn build_managed_create_spec(
     node_id: backplane_domain::NodeId,
     data_dir: PathBuf,
 ) -> CreateContainerSpec {
-    let labels = BTreeMap::from([
+    let mut labels = BTreeMap::from([
         (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
         (
             LABEL_INSTANCE_ID.to_owned(),
@@ -517,6 +528,14 @@ fn build_managed_create_spec(
         (LABEL_NODE_ID.to_owned(), node_id.to_string()),
         (LABEL_PROFILE.to_owned(), spec.profile.as_str().to_owned()),
     ]);
+    if let Some(url) = spec
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        labels.insert(LABEL_URL.to_owned(), url.to_owned());
+    }
 
     CreateContainerSpec {
         name: spec.name.clone(),
@@ -530,6 +549,214 @@ fn build_managed_create_spec(
         cpus: spec.cpus,
         shm_bytes: spec.shm_bytes,
         pids_limit: spec.pids_limit,
+    }
+}
+
+/// Parses a Hermes semantic/version string from `hermes --version` stdout.
+#[must_use]
+pub fn parse_hermes_version_output(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let cleaned = line
+        .strip_prefix("hermes-agent ")
+        .or_else(|| line.strip_prefix("hermes "))
+        .or_else(|| line.strip_prefix("Hermes "))
+        .unwrap_or(line)
+        .trim();
+    let token = cleaned.split_whitespace().next()?.trim_start_matches('v');
+    if token.is_empty() || token.len() > 64 || token.chars().any(char::is_control) {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+fn truncate_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_EXEC_STDERR_DETAIL_LEN {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_EXEC_STDERR_DETAIL_LEN;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+async fn run_hermes_exec_checked(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+    step_label: &str,
+    cmd: Vec<String>,
+    stdin: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let spec = ExecSpec {
+        cmd,
+        user: Some(HERMES_EXEC_USER.to_owned()),
+        stdin,
+    };
+    let output = runtime
+        .exec_in_container(container_name, expected_instance_id, &spec)
+        .await
+        .map_err(|err| format!("webapp provisioning step '{step_label}' failed: {err}"))?;
+
+    if output.exit_code != 0 {
+        let detail = if !output.stderr.trim().is_empty() {
+            truncate_detail(&output.stderr)
+        } else {
+            truncate_detail(&output.stdout)
+        };
+        if detail.is_empty() {
+            return Err(format!(
+                "webapp provisioning step '{step_label}' exited with status {}",
+                output.exit_code
+            ));
+        }
+        return Err(format!(
+            "webapp provisioning step '{step_label}' exited with status {}: {detail}",
+            output.exit_code
+        ));
+    }
+    Ok(())
+}
+
+async fn provision_webapp(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+    webapp: &WebappProvisioning,
+) -> Result<(), String> {
+    let username = validate_webapp_username(&webapp.username)
+        .map_err(|err| format!("invalid webapp provisioning username: {err}"))?;
+    if webapp.password.is_empty() || webapp.password.contains(['\0', '\n', '\r']) {
+        return Err("invalid webapp provisioning password".to_owned());
+    }
+    let public_url = match webapp.public_url.as_deref() {
+        Some(raw) => Some(
+            validate_public_url(raw)
+                .map_err(|err| format!("invalid webapp provisioning public_url: {err}"))?,
+        ),
+        None => None,
+    };
+
+    let port_str = HERMES_GATEWAY_PORT.to_string();
+    let mut config_steps: Vec<(&'static str, Vec<String>)> = vec![
+        (
+            "config set webapp.enabled",
+            vec![
+                "hermes".to_owned(),
+                "config".to_owned(),
+                "set".to_owned(),
+                "webapp.enabled".to_owned(),
+                "true".to_owned(),
+            ],
+        ),
+        (
+            "config set webapp.host",
+            vec![
+                "hermes".to_owned(),
+                "config".to_owned(),
+                "set".to_owned(),
+                "webapp.host".to_owned(),
+                "0.0.0.0".to_owned(),
+            ],
+        ),
+        (
+            "config set webapp.port",
+            vec![
+                "hermes".to_owned(),
+                "config".to_owned(),
+                "set".to_owned(),
+                "webapp.port".to_owned(),
+                port_str,
+            ],
+        ),
+    ];
+
+    if let Some(url) = public_url {
+        config_steps.push((
+            "config set webapp.public_url",
+            vec![
+                "hermes".to_owned(),
+                "config".to_owned(),
+                "set".to_owned(),
+                "webapp.public_url".to_owned(),
+                url,
+            ],
+        ));
+    }
+
+    for (label, cmd) in config_steps {
+        run_hermes_exec_checked(
+            runtime,
+            container_name,
+            expected_instance_id,
+            label,
+            cmd,
+            None,
+        )
+        .await?;
+    }
+
+    let password_stdin = format!("{}\n", webapp.password).into_bytes();
+    run_hermes_exec_checked(
+        runtime,
+        container_name,
+        expected_instance_id,
+        "webapp password",
+        vec![
+            "hermes".to_owned(),
+            "webapp".to_owned(),
+            "password".to_owned(),
+            "--username".to_owned(),
+            username,
+            "--password-stdin".to_owned(),
+        ],
+        Some(password_stdin),
+    )
+    .await?;
+
+    Ok(())
+}
+
+struct ProbedRuntimeMetadata {
+    container_id: Option<String>,
+    version: Option<String>,
+    image_digest: Option<String>,
+    image_created_at: Option<String>,
+}
+
+async fn probe_runtime_metadata(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+) -> ProbedRuntimeMetadata {
+    let inspected = runtime.inspect_container(container_name).await.ok();
+    let container_id = inspected.as_ref().map(|c| c.id.clone());
+    let mut version = inspected.as_ref().and_then(|c| c.version.clone());
+    let image_digest = inspected.as_ref().and_then(|c| c.image_digest.clone());
+    let image_created_at = inspected.as_ref().and_then(|c| c.image_created_at.clone());
+
+    if version.is_none() {
+        let probe_spec = ExecSpec {
+            cmd: vec!["hermes".to_owned(), "--version".to_owned()],
+            user: Some(HERMES_EXEC_USER.to_owned()),
+            stdin: None,
+        };
+        if let Some(output) = runtime
+            .exec_in_container(container_name, expected_instance_id, &probe_spec)
+            .await
+            .ok()
+            .filter(|out| out.exit_code == 0)
+        {
+            version = parse_hermes_version_output(&output.stdout);
+        }
+    }
+
+    ProbedRuntimeMetadata {
+        container_id,
+        version,
+        image_digest,
+        image_created_at,
     }
 }
 
@@ -807,12 +1034,8 @@ async fn execute_update_instance(
         }
     };
 
-    let inspected_new = runtime.inspect_container(&create_spec.name).await.ok();
-    let version = inspected_new.as_ref().and_then(|c| c.version.clone());
-    let image_digest = inspected_new.as_ref().and_then(|c| c.image_digest.clone());
-    let image_created_at = inspected_new
-        .as_ref()
-        .and_then(|c| c.image_created_at.clone());
+    let meta =
+        probe_runtime_metadata(runtime, &create_spec.name, expected_instance_id.as_str()).await;
 
     Ok(serde_json::json!({
         "action": "update",
@@ -825,9 +1048,9 @@ async fn execute_update_instance(
         "ready": true,
         "backup_removed": backup_removed,
         "data_dir": data_dir.display().to_string(),
-        "version": version,
-        "image_digest": image_digest,
-        "image_created_at": image_created_at,
+        "version": meta.version,
+        "image_digest": meta.image_digest,
+        "image_created_at": meta.image_created_at,
     }))
 }
 
@@ -888,6 +1111,15 @@ async fn execute_create_instance(
                 .start_container(&existing.name, expected_instance_id.as_str())
                 .await
                 .map_err(|err| err.to_string())?;
+            if let Some(webapp) = &payload.webapp {
+                provision_webapp(
+                    runtime,
+                    &existing.name,
+                    expected_instance_id.as_str(),
+                    webapp,
+                )
+                .await?;
+            }
             wait_for_instance_ready(
                 runtime,
                 &existing.name,
@@ -895,12 +1127,20 @@ async fn execute_create_instance(
                 readiness,
             )
             .await?;
+            let meta =
+                probe_runtime_metadata(runtime, &existing.name, expected_instance_id.as_str())
+                    .await;
             return Ok(serde_json::json!({
                 "container_id": existing.id,
                 "created": false,
                 "started": true,
                 "ready": true,
                 "data_dir": data_dir.display().to_string(),
+                "webapp_provisioned": payload.webapp.is_some(),
+                "webapp_username": payload.webapp.as_ref().map(|w| w.username.as_str()),
+                "version": meta.version,
+                "image_digest": meta.image_digest,
+                "image_created_at": meta.image_created_at,
             }));
         }
         Err(PlatformError::NotFound { .. }) => {}
@@ -933,6 +1173,26 @@ async fn execute_create_instance(
         return Err(msg);
     }
 
+    if let Some(webapp) = &payload.webapp {
+        let provision_outcome = provision_webapp(
+            runtime,
+            &create_spec.name,
+            expected_instance_id.as_str(),
+            webapp,
+        )
+        .await;
+        if let Err(err) = provision_outcome {
+            let msg = rollback_created_container(
+                runtime,
+                &create_spec.name,
+                expected_instance_id.as_str(),
+                err,
+            )
+            .await;
+            return Err(msg);
+        }
+    }
+
     if let Err(err) = wait_for_instance_ready(
         runtime,
         &create_spec.name,
@@ -951,12 +1211,20 @@ async fn execute_create_instance(
         return Err(msg);
     }
 
+    let meta =
+        probe_runtime_metadata(runtime, &create_spec.name, expected_instance_id.as_str()).await;
+
     Ok(serde_json::json!({
         "container_id": container_id,
         "created": true,
         "started": true,
         "ready": true,
         "data_dir": data_dir.display().to_string(),
+        "webapp_provisioned": payload.webapp.is_some(),
+        "webapp_username": payload.webapp.as_ref().map(|w| w.username.as_str()),
+        "version": meta.version,
+        "image_digest": meta.image_digest,
+        "image_created_at": meta.image_created_at,
     }))
 }
 
@@ -996,10 +1264,15 @@ async fn execute_start_instance(
         .await
         .map_err(|err| err.to_string())?;
     wait_for_instance_ready(runtime, &payload.name, payload.host_port, readiness).await?;
+    let meta = probe_runtime_metadata(runtime, &payload.name, payload.instance_id.as_str()).await;
     Ok(serde_json::json!({
         "action": "start",
+        "container_id": meta.container_id,
         "name": payload.name,
         "ready": true,
+        "version": meta.version,
+        "image_digest": meta.image_digest,
+        "image_created_at": meta.image_created_at,
     }))
 }
 
@@ -1086,17 +1359,192 @@ async fn execute_delete_instance(
     }))
 }
 
-async fn ensure_container_managed_or_absent(
+async fn inspect_managed_running_state(
     runtime: &dyn ContainerRuntime,
     container_name: &str,
     expected_instance_id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match runtime.inspect_container(container_name).await {
         Ok(existing) => {
-            verify_managed_labels(&existing, expected_instance_id).map_err(|err| err.to_string())
+            verify_managed_labels(&existing, expected_instance_id)
+                .map_err(|err| err.to_string())?;
+            Ok(existing.state.eq_ignore_ascii_case("running"))
         }
-        Err(PlatformError::NotFound { .. }) => Ok(()),
+        Err(PlatformError::NotFound { .. }) => Ok(false),
         Err(err) => Err(err.to_string()),
+    }
+}
+
+async fn archive_instance_data(
+    runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
+    payload: &InstanceActionJobPayload,
+    mode: RemoveMode,
+) -> Result<(PathBuf, ArchiveArtifactResult), String> {
+    validate_instance_name(&payload.name).map_err(|err| err.to_string())?;
+
+    let container_running =
+        inspect_managed_running_state(runtime, &payload.name, payload.instance_id.as_str()).await?;
+
+    let data_root = config.data_root.clone();
+    let archive_root = config.resolved_archive_root();
+    let instance_name = payload.name.clone();
+    let requested_dir = payload.data_dir.clone();
+
+    let data_dir = tokio::task::spawn_blocking(move || {
+        resolve_existing_instance_data_dir(&data_root, &instance_name, requested_dir.as_deref())?
+            .ok_or_else(|| {
+                format!(
+                    "instance data directory for '{instance_name}' does not exist under '{}'",
+                    data_root.display()
+                )
+            })
+    })
+    .await
+    .map_err(|err| format!("archive directory resolution task panicked: {err}"))??;
+
+    // Prefer executing a Python zipfile archiver inside the running container so subuid-owned
+    // files (such as `.env`) are readable without host permission errors.
+    if container_running {
+        let short_id = Uuid::new_v4().simple().to_string();
+        let temp_name = format!(".backplane-export-{}.zip.tmp", &short_id[..8]);
+        let container_out_path = format!("{CONTAINER_DATA_MOUNT}/{temp_name}");
+        let host_staged_path = data_dir.join(&temp_name);
+
+        let exec_spec = ExecSpec {
+            cmd: vec![
+                "python3".to_owned(),
+                "-c".to_owned(),
+                PYTHON_ARCHIVE_SCRIPT.to_owned(),
+                CONTAINER_DATA_MOUNT.to_owned(),
+                container_out_path.clone(),
+            ],
+            user: None,
+            stdin: None,
+        };
+
+        match runtime
+            .exec_in_container(&payload.name, payload.instance_id.as_str(), &exec_spec)
+            .await
+        {
+            Ok(out) if out.exit_code == 0 => {
+                let skipped = parse_python_archive_skipped(&out.stdout);
+                let staged_clone = host_staged_path.clone();
+                let archive_root_clone = archive_root.clone();
+                let instance_name_clone = payload.name.clone();
+                let finalized = tokio::task::spawn_blocking(move || {
+                    let staged_ready = fs::symlink_metadata(&staged_clone)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0);
+                    if !staged_ready {
+                        return Ok(None);
+                    }
+                    finalize_prebuilt_archive(
+                        &archive_root_clone,
+                        &staged_clone,
+                        &instance_name_clone,
+                        mode,
+                        skipped,
+                    )
+                    .map(Some)
+                })
+                .await
+                .map_err(|err| format!("archive finalization task panicked: {err}"))?;
+
+                cleanup_staged_container_archive(
+                    runtime,
+                    &payload.name,
+                    payload.instance_id.as_str(),
+                    &host_staged_path,
+                    &container_out_path,
+                )
+                .await;
+
+                match finalized {
+                    Ok(Some(artifact)) => return Ok((data_dir, artifact)),
+                    Ok(None) => {
+                        tracing::debug!(
+                            container = %payload.name,
+                            "in-container python archive did not produce a staged file; falling back to host archive"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            container = %payload.name,
+                            error = %err,
+                            "failed finalizing in-container archive; falling back to host archive"
+                        );
+                    }
+                }
+            }
+            Ok(out) => {
+                cleanup_staged_container_archive(
+                    runtime,
+                    &payload.name,
+                    payload.instance_id.as_str(),
+                    &host_staged_path,
+                    &container_out_path,
+                )
+                .await;
+                tracing::warn!(
+                    container = %payload.name,
+                    exit_code = out.exit_code,
+                    stderr = %truncate_detail(&out.stderr),
+                    "in-container python archive exited non-zero; falling back to host archive"
+                );
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&host_staged_path);
+                tracing::warn!(
+                    container = %payload.name,
+                    error = %err,
+                    "in-container python archive exec failed; falling back to host archive"
+                );
+            }
+        }
+    }
+
+    let data_dir_for_zip = data_dir.clone();
+    let instance_name_for_zip = payload.name.clone();
+    let artifact = tokio::task::spawn_blocking(move || {
+        create_instance_archive(
+            &archive_root,
+            &data_dir_for_zip,
+            &instance_name_for_zip,
+            mode,
+        )
+    })
+    .await
+    .map_err(|err| format!("host archive task panicked: {err}"))??;
+
+    Ok((data_dir, artifact))
+}
+
+async fn cleanup_staged_container_archive(
+    runtime: &dyn ContainerRuntime,
+    container_name: &str,
+    expected_instance_id: &str,
+    host_staged_path: &Path,
+    container_out_path: &str,
+) {
+    match fs::remove_file(host_staged_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            let rm_spec = ExecSpec {
+                cmd: vec![
+                    "rm".to_owned(),
+                    "-f".to_owned(),
+                    "--".to_owned(),
+                    container_out_path.to_owned(),
+                ],
+                user: None,
+                stdin: None,
+            };
+            let _ = runtime
+                .exec_in_container(container_name, expected_instance_id, &rm_spec)
+                .await;
+        }
     }
 }
 
@@ -1106,38 +1554,8 @@ async fn execute_archive_instance(
     job: &AgentJob,
 ) -> Result<serde_json::Value, String> {
     let payload = parse_action_payload(job)?;
-    validate_instance_name(&payload.name).map_err(|err| err.to_string())?;
-
-    ensure_container_managed_or_absent(runtime, &payload.name, payload.instance_id.as_str())
-        .await?;
-
-    let data_root = config.data_root.clone();
-    let archive_root = config.resolved_archive_root();
-    let instance_name = payload.name.clone();
-    let requested_dir = payload.data_dir.clone();
-
-    let (data_dir, artifact) = tokio::task::spawn_blocking(move || {
-        let data_dir = resolve_existing_instance_data_dir(
-            &data_root,
-            &instance_name,
-            requested_dir.as_deref(),
-        )?
-        .ok_or_else(|| {
-            format!(
-                "instance data directory for '{instance_name}' does not exist under '{}'",
-                data_root.display()
-            )
-        })?;
-        let artifact = create_instance_archive(
-            &archive_root,
-            &data_dir,
-            &instance_name,
-            RemoveMode::Archive,
-        )?;
-        Ok::<_, String>((data_dir, artifact))
-    })
-    .await
-    .map_err(|err| format!("archive task panicked: {err}"))??;
+    let (data_dir, artifact) =
+        archive_instance_data(runtime, config, &payload, RemoveMode::Archive).await?;
 
     match runtime
         .remove_container(&payload.name, payload.instance_id.as_str(), true)
@@ -1171,35 +1589,76 @@ async fn execute_export_instance(
     job: &AgentJob,
 ) -> Result<serde_json::Value, String> {
     let payload = parse_action_payload(job)?;
-    validate_instance_name(&payload.name).map_err(|err| err.to_string())?;
-
-    ensure_container_managed_or_absent(runtime, &payload.name, payload.instance_id.as_str())
-        .await?;
-
-    let data_root = config.data_root.clone();
-    let archive_root = config.resolved_archive_root();
-    let instance_name = payload.name.clone();
-    let requested_dir = payload.data_dir.clone();
-
-    let artifact = tokio::task::spawn_blocking(move || {
-        let data_dir = resolve_existing_instance_data_dir(
-            &data_root,
-            &instance_name,
-            requested_dir.as_deref(),
-        )?
-        .ok_or_else(|| {
-            format!(
-                "instance data directory for '{instance_name}' does not exist under '{}'",
-                data_root.display()
-            )
-        })?;
-        create_instance_archive(&archive_root, &data_dir, &instance_name, RemoveMode::Export)
-    })
-    .await
-    .map_err(|err| format!("export task panicked: {err}"))??;
+    let (_data_dir, artifact) =
+        archive_instance_data(runtime, config, &payload, RemoveMode::Export).await?;
 
     serde_json::to_value(&artifact)
         .map_err(|err| format!("failed to serialize export result: {err}"))
+}
+
+async fn execute_update_resources(
+    runtime: &dyn ContainerRuntime,
+    config: &AgentConfig,
+    job: &AgentJob,
+) -> Result<serde_json::Value, String> {
+    let payload: UpdateResourcesJobPayload = serde_json::from_str(&job.payload_json)
+        .map_err(|err| format!("invalid update_resources job payload: {err}"))?;
+
+    validate_instance_name(&payload.name).map_err(|err| err.to_string())?;
+    if let Some(port) = payload.host_port {
+        validate_host_port(port)
+            .map_err(|err| format!("invalid update_resources host_port: {err}"))?;
+    }
+
+    let expected_instance_id = InstanceId::deterministic(config.node_id, &payload.name);
+    if payload.instance_id != expected_instance_id {
+        return Err(format!(
+            "update_resources payload instance_id '{}' does not match expected '{}'",
+            payload.instance_id, expected_instance_id
+        ));
+    }
+    if job
+        .instance_id
+        .as_deref()
+        .is_some_and(|jid| jid != expected_instance_id.as_str())
+    {
+        return Err(format!(
+            "job instance_id {:?} disagrees with payload instance_id '{}'",
+            job.instance_id, expected_instance_id
+        ));
+    }
+
+    let live_spec = UpdateContainerResourcesSpec {
+        memory_bytes: payload.memory_bytes,
+        cpus: payload.cpus,
+        shm_bytes: payload.shm_bytes,
+        pids_limit: payload.pids_limit,
+    };
+
+    if !live_spec.is_empty() {
+        runtime
+            .update_container_resources(&payload.name, expected_instance_id.as_str(), &live_spec)
+            .await
+            .map_err(|err| err.to_string())?;
+    } else if payload.disk_bytes.is_some() {
+        let existing = runtime
+            .inspect_container(&payload.name)
+            .await
+            .map_err(|err| err.to_string())?;
+        verify_managed_labels(&existing, expected_instance_id.as_str())
+            .map_err(|err| err.to_string())?;
+    } else {
+        return Err(
+            "update_resources job payload must specify at least one resource limit".to_owned(),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "action": "update_resources",
+        "name": payload.name,
+        "applied_live": !live_spec.is_empty(),
+        "target_revision": payload.target_revision,
+    }))
 }
 
 #[cfg(test)]
@@ -1372,6 +1831,7 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
             host_port: 19250,
             profile: InstanceProfile::Headless,
+            public_url: None,
             data_dir: None,
             memory_bytes: None,
             cpus: None,
@@ -1384,6 +1844,7 @@ mod tests {
             instance_id: instance_id.clone(),
             revision: 1,
             spec,
+            webapp: None,
         })
         .expect("serialize create payload");
 
@@ -1438,6 +1899,7 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
             host_port: 19251,
             profile: InstanceProfile::Headless,
+            public_url: None,
             data_dir: None,
             memory_bytes: None,
             cpus: None,
@@ -1450,6 +1912,7 @@ mod tests {
             instance_id: instance_id.clone(),
             revision: 1,
             spec,
+            webapp: None,
         })
         .expect("serialize create payload");
 
@@ -1724,6 +2187,7 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
             host_port: 19260,
             profile: InstanceProfile::Desktop,
+            public_url: None,
             data_dir: None,
             memory_bytes: Some(4 * 1024 * 1024 * 1024),
             cpus: Some(2.0),
@@ -1842,6 +2306,7 @@ mod tests {
             image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
             host_port: 19261,
             profile: InstanceProfile::Headless,
+            public_url: None,
             data_dir: None,
             memory_bytes: None,
             cpus: None,
@@ -1871,5 +2336,385 @@ mod tests {
         assert_eq!(res.status, JobResultStatus::Failed);
         assert!(res.error.as_deref().unwrap_or("").contains("not managed"));
         assert!(rt.calls().is_empty());
+    }
+
+    #[test]
+    fn parses_hermes_version_output_truthfully() {
+        assert_eq!(
+            parse_hermes_version_output("hermes 0.9.4\n"),
+            Some("0.9.4".to_owned())
+        );
+        assert_eq!(
+            parse_hermes_version_output("hermes-agent v1.2.3 (commit abcdef)\n"),
+            Some("1.2.3".to_owned())
+        );
+        assert_eq!(parse_hermes_version_output("   \n  "), None);
+    }
+
+    #[tokio::test]
+    async fn create_provisions_webapp_via_exec_and_rolls_back_on_exec_failure() {
+        use backplane_platform::ExecOutput;
+
+        let temp = tempfile::tempdir().expect("temp data root");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-web-rb");
+        let cfg = test_config(node_id, temp.path().join("instances"));
+
+        let platform = FakePlatform::with_containers(Vec::new());
+        let rt = platform.fake_runtime();
+        rt.set_exec_handler(|_target, spec| {
+            if spec.cmd.iter().any(|arg| arg == "password") {
+                return Ok(ExecOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "failed writing password hash".to_owned(),
+                });
+            }
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+
+        let spec = InstanceSpec {
+            name: "hermes-web-rb".to_owned(),
+            node_id,
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            host_port: 19270,
+            profile: InstanceProfile::Desktop,
+            public_url: Some("https://rb.example.com".to_owned()),
+            data_dir: None,
+            memory_bytes: None,
+            cpus: None,
+            shm_bytes: None,
+            pids_limit: None,
+            disk_bytes: None,
+            env: BTreeMap::new(),
+        };
+        let payload_json = serde_json::to_string(&CreateInstanceJobPayload {
+            instance_id: instance_id.clone(),
+            revision: 1,
+            spec,
+            webapp: Some(WebappProvisioning {
+                username: "ops".to_owned(),
+                password: "super-secret-one-time-pass".to_owned(),
+                public_url: Some("https://rb.example.com".to_owned()),
+            }),
+        })
+        .expect("serialize create payload");
+
+        let job = AgentJob {
+            id: "job-web-rb".to_owned(),
+            kind: JobKind::CreateInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json,
+        };
+
+        let res = execute_job_with_readiness(rt.as_ref(), &cfg, &job, fast_readiness()).await;
+        assert_eq!(res.status, JobResultStatus::Failed);
+        let err_text = res.error.as_deref().unwrap_or("");
+        assert!(err_text.contains("webapp password"), "err={err_text}");
+        assert!(err_text.contains("rolled back"), "err={err_text}");
+        assert!(
+            !err_text.contains("super-secret-one-time-pass"),
+            "password must never appear in error output"
+        );
+        assert!(matches!(
+            rt.inspect_container("hermes-web-rb").await,
+            Err(PlatformError::NotFound { .. })
+        ));
+
+        let exec_calls = rt.exec_calls();
+        assert_eq!(exec_calls.len(), 5);
+        assert_eq!(
+            exec_calls[0].cmd,
+            vec!["hermes", "config", "set", "webapp.enabled", "true"]
+        );
+        assert_eq!(exec_calls[0].user.as_deref(), Some("hermes"));
+        assert_eq!(
+            exec_calls[1].cmd,
+            vec!["hermes", "config", "set", "webapp.host", "0.0.0.0"]
+        );
+        assert_eq!(
+            exec_calls[2].cmd,
+            vec!["hermes", "config", "set", "webapp.port", "9120"]
+        );
+        assert_eq!(
+            exec_calls[3].cmd,
+            vec![
+                "hermes",
+                "config",
+                "set",
+                "webapp.public_url",
+                "https://rb.example.com"
+            ]
+        );
+        assert_eq!(
+            exec_calls[4].cmd,
+            vec![
+                "hermes",
+                "webapp",
+                "password",
+                "--username",
+                "ops",
+                "--password-stdin"
+            ]
+        );
+        assert!(exec_calls[4].has_stdin);
+        assert_eq!(
+            rt.exec_stdins()[4].as_deref(),
+            Some(b"super-secret-one-time-pass\n".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn update_resources_job_succeeds_for_live_limits_and_fails_on_shm_or_unmanaged() {
+        let temp = tempfile::tempdir().expect("temp data root");
+        let node_id = Uuid::new_v4();
+        let managed_id = InstanceId::deterministic(node_id, "hermes-res");
+        let unmanaged_id = InstanceId::deterministic(node_id, "hermes-unm");
+        let cfg = test_config(node_id, temp.path().join("instances"));
+
+        let platform = FakePlatform::with_containers(vec![
+            RuntimeContainer {
+                id: "cid-res".to_owned(),
+                name: "hermes-res".to_owned(),
+                image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+                state: "running".to_owned(),
+                status_text: Some("Up 5m".to_owned()),
+                health: None,
+                ports: Vec::new(),
+                labels: BTreeMap::from([
+                    (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                    (LABEL_INSTANCE_ID.to_owned(), managed_id.as_str().to_owned()),
+                    (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+                ]),
+                restart_count: None,
+                version: None,
+                image_digest: None,
+                image_created_at: None,
+            },
+            RuntimeContainer {
+                id: "cid-unm".to_owned(),
+                name: "hermes-unm".to_owned(),
+                image: "ghcr.io/hermes/hermes-desktop:v1".to_owned(),
+                state: "running".to_owned(),
+                status_text: Some("Up 5m".to_owned()),
+                health: None,
+                ports: Vec::new(),
+                labels: BTreeMap::new(),
+                restart_count: None,
+                version: None,
+                image_digest: None,
+                image_created_at: None,
+            },
+        ]);
+        let rt = platform.fake_runtime();
+
+        // 1. Live memory/cpu/pids update succeeds.
+        let ok_job = AgentJob {
+            id: "job-res-ok".to_owned(),
+            kind: JobKind::UpdateResources,
+            node_id,
+            instance_id: Some(managed_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&UpdateResourcesJobPayload {
+                instance_id: managed_id.clone(),
+                name: "hermes-res".to_owned(),
+                host_port: Some(19280),
+                memory_bytes: Some(6 * 1024 * 1024 * 1024),
+                cpus: Some(3.0),
+                shm_bytes: None,
+                pids_limit: Some(1024),
+                disk_bytes: None,
+                target_revision: 2,
+            })
+            .expect("serialize update resources"),
+        };
+        let ok_res = execute_job_with_readiness(rt.as_ref(), &cfg, &ok_job, fast_readiness()).await;
+        assert_eq!(ok_res.status, JobResultStatus::Succeeded);
+        assert!(matches!(
+            rt.calls().last(),
+            Some(FakeRuntimeCall::UpdateResources { target, spec, .. })
+                if target == "hermes-res"
+                    && spec.memory_bytes == Some(6 * 1024 * 1024 * 1024)
+                    && spec.cpus == Some(3.0)
+                    && spec.pids_limit == Some(1024)
+        ));
+
+        // 2. shm_bytes change returns explicit unsupported error requiring recreate.
+        let shm_job = AgentJob {
+            id: "job-res-shm".to_owned(),
+            kind: JobKind::UpdateResources,
+            node_id,
+            instance_id: Some(managed_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&UpdateResourcesJobPayload {
+                instance_id: managed_id,
+                name: "hermes-res".to_owned(),
+                host_port: Some(19280),
+                memory_bytes: None,
+                cpus: None,
+                shm_bytes: Some(1024 * 1024 * 1024),
+                pids_limit: None,
+                disk_bytes: None,
+                target_revision: 3,
+            })
+            .expect("serialize shm update"),
+        };
+        let shm_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &shm_job, fast_readiness()).await;
+        assert_eq!(shm_res.status, JobResultStatus::Failed);
+        assert!(
+            shm_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("recreating the container")
+        );
+
+        // 3. Unmanaged container rejected.
+        let unm_job = AgentJob {
+            id: "job-res-unm".to_owned(),
+            kind: JobKind::UpdateResources,
+            node_id,
+            instance_id: Some(unmanaged_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&UpdateResourcesJobPayload {
+                instance_id: unmanaged_id,
+                name: "hermes-unm".to_owned(),
+                host_port: None,
+                memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                cpus: None,
+                shm_bytes: None,
+                pids_limit: None,
+                disk_bytes: None,
+                target_revision: 2,
+            })
+            .expect("serialize unm update"),
+        };
+        let unm_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &unm_job, fast_readiness()).await;
+        assert_eq!(unm_res.status, JobResultStatus::Failed);
+        assert!(
+            unm_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not managed")
+        );
+    }
+
+    #[tokio::test]
+    async fn export_prefers_in_container_python_zip_and_falls_back_to_host_on_failure() {
+        use backplane_platform::ExecOutput;
+
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let data_root = temp.path().join("data/instances");
+        let archive_root = temp.path().join("data/archives");
+        let node_id = Uuid::new_v4();
+        let instance_id = InstanceId::deterministic(node_id, "hermes-pyzip");
+
+        let inst_data = data_root.join("hermes-pyzip");
+        fs::create_dir_all(&inst_data).expect("create data dir");
+        fs::write(inst_data.join(".env"), b"API_KEY=from-container\n").expect("write .env");
+
+        let mut cfg = test_config(node_id, data_root);
+        cfg.archive_root = Some(archive_root);
+
+        let platform = FakePlatform::with_containers(vec![RuntimeContainer {
+            id: "cid-pyzip".to_owned(),
+            name: "hermes-pyzip".to_owned(),
+            image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+            state: "running".to_owned(),
+            status_text: Some("Up 5m".to_owned()),
+            health: None,
+            ports: Vec::new(),
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+                (
+                    LABEL_INSTANCE_ID.to_owned(),
+                    instance_id.as_str().to_owned(),
+                ),
+                (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+            ]),
+            restart_count: None,
+            version: None,
+            image_digest: None,
+            image_created_at: None,
+        }]);
+        let rt = platform.fake_runtime();
+
+        let inst_data_handler = inst_data.clone();
+        rt.set_exec_handler(move |_target, spec| {
+            if spec.cmd.first().map(String::as_str) == Some("python3") {
+                assert_eq!(spec.cmd.get(1).map(String::as_str), Some("-c"));
+                assert_eq!(spec.cmd.get(3).map(String::as_str), Some("/opt/data"));
+                let container_dst = spec.cmd.get(4).expect("container dst path");
+                let file_name = Path::new(container_dst)
+                    .file_name()
+                    .expect("temp file name");
+                let host_staged = inst_data_handler.join(file_name);
+                // Write a real ZIP containing .env to the staged path.
+                let file = fs::File::create(&host_staged).expect("create staged zip");
+                let mut z = zip::ZipWriter::new(file);
+                z.start_file(".env", zip::write::SimpleFileOptions::default())
+                    .expect("start .env");
+                io::Write::write_all(&mut z, b"API_KEY=from-container\n").expect("write .env");
+                z.finish().expect("finish staged zip");
+                return Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: r#"{"skipped_unreadable":0}"#.to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+
+        let export_job = AgentJob {
+            id: "job-pyzip-1".to_owned(),
+            kind: JobKind::ExportInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: instance_id.clone(),
+                name: "hermes-pyzip".to_owned(),
+                host_port: None,
+                data_dir: None,
+                delete_data: false,
+            })
+            .expect("serialize export payload"),
+        };
+
+        let res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &export_job, fast_readiness()).await;
+        assert_eq!(res.status, JobResultStatus::Succeeded);
+        let artifact: ArchiveArtifactResult =
+            serde_json::from_value(res.result.expect("result JSON")).expect("decode artifact");
+        assert!(!artifact.partial);
+        assert_eq!(artifact.skipped_unreadable, 0);
+        let zip_file = fs::File::open(&artifact.archive_path).expect("open finalized zip");
+        let mut archive = zip::ZipArchive::new(zip_file).expect("parse finalized zip");
+        assert!(
+            archive.by_name(".env").is_ok(),
+            ".env must be present in archive"
+        );
+
+        // Staged temp zip inside data_dir must be cleaned up.
+        let leftover_tmp: Vec<_> = fs::read_dir(&inst_data)
+            .expect("read data dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "staged temp zip must be removed");
+
+        // When exec fails, export falls back cleanly to host zip.
+        rt.set_exec_failure(Some("exec unavailable".to_owned()));
+        let fallback_res =
+            execute_job_with_readiness(rt.as_ref(), &cfg, &export_job, fast_readiness()).await;
+        assert_eq!(fallback_res.status, JobResultStatus::Succeeded);
     }
 }

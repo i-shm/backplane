@@ -4,13 +4,89 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use backplane_domain::{ArchiveArtifactResult, RemoveMode, validate_instance_name};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
+
+/// Python 3 script executed inside a running container to archive `/opt/data` with full access
+/// to container subuid-owned files (such as `.env`), skipping symlinks, special files, lock/tmp
+/// files, and `state/*.heartbeat`.
+///
+/// Expects `sys.argv[1]` = source data directory and `sys.argv[2]` = destination temporary ZIP path.
+pub const PYTHON_ARCHIVE_SCRIPT: &str = r#"import json, os, stat, sys, zipfile
+
+src = os.path.abspath(sys.argv[1])
+dst = os.path.abspath(sys.argv[2])
+skipped = 0
+
+def skip_file(rel):
+    name = os.path.basename(rel)
+    if name == "gateway.lock" or name.endswith(".lock") or name.endswith(".tmp"):
+        return True
+    parent = os.path.basename(os.path.dirname(rel))
+    return parent == "state" and name.endswith(".heartbeat")
+
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    def walk(cur):
+        global skipped
+        try:
+            names = sorted(os.listdir(cur))
+        except PermissionError:
+            skipped += 1
+            return
+        except FileNotFoundError:
+            return
+        for name in names:
+            full = os.path.join(cur, name)
+            if os.path.abspath(full) == dst:
+                continue
+            try:
+                st = os.lstat(full)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                skipped += 1
+                continue
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                continue
+            rel = os.path.relpath(full, src).replace(os.sep, "/")
+            if stat.S_ISDIR(mode):
+                zf.writestr(rel + "/", b"")
+                walk(full)
+            elif stat.S_ISREG(mode):
+                if skip_file(rel):
+                    continue
+                try:
+                    zf.write(full, arcname=rel)
+                except PermissionError:
+                    skipped += 1
+                except FileNotFoundError:
+                    continue
+    walk(src)
+
+os.chmod(dst, 0o644)
+print(json.dumps({"skipped_unreadable": skipped}))
+"#;
+
+/// Parses the JSON summary printed by [`PYTHON_ARCHIVE_SCRIPT`] and returns `skipped_unreadable`.
+#[must_use]
+pub fn parse_python_archive_skipped(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|val| {
+            val.get("skipped_unreadable")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .unwrap_or(0)
+}
 
 const SHA256_BUF_SIZE: usize = 64 * 1024;
 
@@ -140,26 +216,18 @@ pub(crate) fn create_instance_archive_at(
     let final_path = canonical_archive_root.join(&file_name);
     let temp_path = canonical_archive_root.join(format!(".{file_name}.part"));
 
-    let build_outcome = (|| -> Result<(u64, String), String> {
-        if let Err(err) = write_zip_from_dir(data_dir, &temp_path) {
-            // Rootless Podman maps container-owned files to subuid UIDs; the agent's host user
-            // cannot read them directly. Fall back to a short-lived rootless user namespace
-            // where those UIDs are readable, and let zip skip sockets/FIFOs it cannot open.
-            if !err.contains("Permission denied") {
-                return Err(err);
-            }
-            let _ = fs::remove_file(&temp_path);
-            write_zip_with_unshare_zip(data_dir, &temp_path)?;
-        }
-        sha256_file(&temp_path).map_err(|err| {
+    let build_outcome = (|| -> Result<(u64, String, u64), String> {
+        let skipped_unreadable = write_zip_from_dir(data_dir, &temp_path)?;
+        let (size_bytes, sha256) = sha256_file(&temp_path).map_err(|err| {
             format!(
                 "failed to hash temporary archive '{}': {err}",
                 temp_path.display()
             )
-        })
+        })?;
+        Ok((size_bytes, sha256, skipped_unreadable))
     })();
 
-    let (size_bytes, sha256) = match build_outcome {
+    let (size_bytes, sha256, skipped_unreadable) = match build_outcome {
         Ok(res) => res,
         Err(err) => {
             let _ = fs::remove_file(&temp_path);
@@ -197,28 +265,179 @@ pub(crate) fn create_instance_archive_at(
         size_bytes,
         sha256,
         mode,
+        partial: skipped_unreadable > 0,
+        skipped_unreadable,
     })
 }
 
-fn write_zip_with_unshare_zip(data_dir: &Path, zip_path: &Path) -> Result<(), String> {
-    let output = Command::new("podman")
-        .args(["unshare", "zip", "-r", "-q"])
-        .arg(zip_path)
-        .arg(".")
-        .current_dir(data_dir)
-        .output()
-        .map_err(|err| format!("failed to launch rootless archive helper: {err}"))?;
-    let valid = fs::metadata(zip_path).is_ok_and(|meta| meta.len() > 0);
-    if valid || output.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "rootless archive helper failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+/// Copies a prebuilt ZIP archive (for example produced inside a running container) into
+/// `archive_root` atomically, verifies SHA-256 and archive-root containment, and returns
+/// [`ArchiveArtifactResult`].
+///
+/// # Errors
+/// Returns a descriptive error string when inputs are invalid, `staged_zip` is missing/empty/a
+/// symlink, or atomic finalization fails.
+pub fn finalize_prebuilt_archive(
+    archive_root: &Path,
+    staged_zip: &Path,
+    instance_name: &str,
+    mode: RemoveMode,
+    skipped_unreadable: u64,
+) -> Result<ArchiveArtifactResult, String> {
+    let uuid_simple = Uuid::new_v4().simple().to_string();
+    let short_id = &uuid_simple[..8];
+    finalize_prebuilt_archive_at(
+        archive_root,
+        staged_zip,
+        instance_name,
+        mode,
+        skipped_unreadable,
+        Utc::now(),
+        short_id,
+    )
 }
 
-fn write_zip_from_dir(data_dir: &Path, zip_path: &Path) -> Result<(), String> {
+pub(crate) fn finalize_prebuilt_archive_at(
+    archive_root: &Path,
+    staged_zip: &Path,
+    instance_name: &str,
+    mode: RemoveMode,
+    skipped_unreadable: u64,
+    now: DateTime<Utc>,
+    short_id: &str,
+) -> Result<ArchiveArtifactResult, String> {
+    validate_instance_name(instance_name).map_err(|err| err.to_string())?;
+
+    if short_id.is_empty() || !short_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!("invalid archive short_id '{short_id}'"));
+    }
+
+    if !archive_root.is_absolute()
+        || archive_root
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "agent archive_root '{}' must be an absolute path without '..' components",
+            archive_root.display()
+        ));
+    }
+
+    let staged_meta = fs::symlink_metadata(staged_zip).map_err(|err| {
+        format!(
+            "failed to inspect staged archive '{}': {err}",
+            staged_zip.display()
+        )
+    })?;
+    if staged_meta.file_type().is_symlink() || !staged_meta.is_file() {
+        return Err(format!(
+            "staged archive '{}' must be a regular non-symlink file",
+            staged_zip.display()
+        ));
+    }
+    if staged_meta.len() == 0 {
+        return Err(format!(
+            "staged archive '{}' is empty",
+            staged_zip.display()
+        ));
+    }
+
+    fs::create_dir_all(archive_root).map_err(|err| {
+        format!(
+            "failed to create archive root '{}': {err}",
+            archive_root.display()
+        )
+    })?;
+    let canonical_archive_root = fs::canonicalize(archive_root).map_err(|err| {
+        format!(
+            "failed to canonicalize archive root '{}': {err}",
+            archive_root.display()
+        )
+    })?;
+
+    let timestamp = now.format("%Y%m%dT%H%M%SZ");
+    let file_name = format!("{instance_name}-{timestamp}-{short_id}.zip");
+    let final_path = canonical_archive_root.join(&file_name);
+    let temp_path = canonical_archive_root.join(format!(".{file_name}.part"));
+
+    let copy_outcome = (|| -> Result<(u64, String), String> {
+        let mut src = fs::File::open(staged_zip).map_err(|err| {
+            format!(
+                "failed to open staged archive '{}': {err}",
+                staged_zip.display()
+            )
+        })?;
+        let mut dst = fs::File::create(&temp_path).map_err(|err| {
+            format!(
+                "failed to create temporary archive '{}': {err}",
+                temp_path.display()
+            )
+        })?;
+        io::copy(&mut src, &mut dst).map_err(|err| {
+            format!(
+                "failed to copy staged archive '{}' into archive root: {err}",
+                staged_zip.display()
+            )
+        })?;
+        dst.sync_all().map_err(|err| {
+            format!(
+                "failed to sync temporary archive '{}': {err}",
+                temp_path.display()
+            )
+        })?;
+        drop(dst);
+        sha256_file(&temp_path).map_err(|err| {
+            format!(
+                "failed to hash temporary archive '{}': {err}",
+                temp_path.display()
+            )
+        })
+    })();
+
+    let (size_bytes, sha256) = match copy_outcome {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = fs::rename(&temp_path, &final_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to finalize archive '{}' from temporary file: {err}",
+            final_path.display()
+        ));
+    }
+
+    let canonical_final = fs::canonicalize(&final_path).map_err(|err| {
+        format!(
+            "failed to canonicalize finalized archive '{}': {err}",
+            final_path.display()
+        )
+    })?;
+    if !canonical_final.starts_with(&canonical_archive_root)
+        || canonical_final == canonical_archive_root
+    {
+        return Err(format!(
+            "finalized archive '{}' escapes configured archive root '{}'",
+            canonical_final.display(),
+            canonical_archive_root.display()
+        ));
+    }
+
+    Ok(ArchiveArtifactResult {
+        archive_path: canonical_final.display().to_string(),
+        file_name,
+        size_bytes,
+        sha256,
+        mode,
+        partial: skipped_unreadable > 0,
+        skipped_unreadable,
+    })
+}
+
+fn write_zip_from_dir(data_dir: &Path, zip_path: &Path) -> Result<u64, String> {
     let file = fs::File::create(zip_path).map_err(|err| {
         format!(
             "failed to create temporary archive '{}': {err}",
@@ -226,8 +445,9 @@ fn write_zip_from_dir(data_dir: &Path, zip_path: &Path) -> Result<(), String> {
         )
     })?;
     let mut zip = ZipWriter::new(file);
+    let mut skipped_unreadable: u64 = 0;
 
-    walk_and_add_dir(data_dir, data_dir, &mut zip)?;
+    walk_and_add_dir(data_dir, data_dir, &mut zip, &mut skipped_unreadable)?;
 
     let finished_file = zip.finish().map_err(|err| {
         format!(
@@ -242,18 +462,23 @@ fn write_zip_from_dir(data_dir: &Path, zip_path: &Path) -> Result<(), String> {
         )
     })?;
 
-    Ok(())
+    Ok(skipped_unreadable)
 }
 
 fn walk_and_add_dir(
     root: &Path,
     current: &Path,
     zip: &mut ZipWriter<fs::File>,
+    skipped_unreadable: &mut u64,
 ) -> Result<(), String> {
     let read_dir = match fs::read_dir(current) {
         Ok(entries) => entries,
-        // Skip directories whose mapped subuid owner makes them unreadable to the host agent.
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        // Skip directories whose mapped subuid owner makes them unreadable to the host agent,
+        // recording the skipped count so callers know the archive is partial.
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            *skipped_unreadable = skipped_unreadable.saturating_add(1);
+            return Ok(());
+        }
         Err(err) => {
             return Err(format!(
                 "failed to read directory '{}' during archive walk: {err}",
@@ -281,6 +506,10 @@ fn walk_and_add_dir(
         let meta = match fs::symlink_metadata(&entry_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                *skipped_unreadable = skipped_unreadable.saturating_add(1);
+                continue;
+            }
             Err(err) => {
                 return Err(format!(
                     "failed to stat '{}' during archive walk: {err}",
@@ -307,13 +536,16 @@ fn walk_and_add_dir(
                 .map_err(|err| {
                     format!("failed to add directory '{rel_unix}/' to archive: {err}")
                 })?;
-            walk_and_add_dir(root, &entry_path, zip)?;
+            walk_and_add_dir(root, &entry_path, zip, skipped_unreadable)?;
         } else if file_type.is_file() {
             let mut src = match fs::File::open(&entry_path) {
                 Ok(file) => file,
                 // Rootless container files can be owned by mapped subuid UIDs and unreadable by
-                // the host agent user; skip them rather than failing the entire export.
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
+                // the host agent user; skip them and mark the archive as partial.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    *skipped_unreadable = skipped_unreadable.saturating_add(1);
+                    continue;
+                }
                 Err(err) => {
                     return Err(format!(
                         "failed to open '{}' for archiving: {err}",
@@ -639,6 +871,8 @@ mod tests {
             "hermes-alpha-20261229T123456Z-deadbeef.zip"
         );
         assert_eq!(artifact.mode, RemoveMode::Export);
+        assert!(!artifact.partial);
+        assert_eq!(artifact.skipped_unreadable, 0);
 
         let zip_path = PathBuf::from(&artifact.archive_path);
         assert!(zip_path.is_file());
@@ -712,5 +946,73 @@ mod tests {
             create_instance_archive(&archive_root, &missing, "missing-inst", RemoveMode::Archive)
                 .expect_err("missing data dir must fail");
         assert!(err.contains("does not exist"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parses_python_archive_summary_and_finalizes_prebuilt_archive() {
+        assert_eq!(
+            parse_python_archive_skipped(r#"{"skipped_unreadable": 3}"#),
+            3
+        );
+        assert_eq!(
+            parse_python_archive_skipped("warn\n{\"skipped_unreadable\":0}\n"),
+            0
+        );
+        assert_eq!(parse_python_archive_skipped("not json"), 0);
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let archive_root = temp.path().join("archives");
+        let staged = temp.path().join("staged.zip.tmp");
+        let sample_bytes =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        fs::write(&staged, sample_bytes).expect("write staged zip");
+
+        let artifact = finalize_prebuilt_archive(
+            &archive_root,
+            &staged,
+            "hermes-staged",
+            RemoveMode::Export,
+            2,
+        )
+        .expect("finalize prebuilt archive");
+        assert!(artifact.partial);
+        assert_eq!(artifact.skipped_unreadable, 2);
+        assert_eq!(artifact.size_bytes, sample_bytes.len() as u64);
+        assert!(PathBuf::from(&artifact.archive_path).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_archive_marks_partial_when_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let data_dir = temp.path().join("instances/hermes-partial");
+        let archive_root = temp.path().join("archives");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::write(data_dir.join("ok.txt"), b"readable").expect("write ok file");
+        let secret_env = data_dir.join(".env");
+        fs::write(&secret_env, b"SECRET=1\n").expect("write env");
+        fs::set_permissions(&secret_env, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let is_unreadable = fs::File::open(&secret_env).is_err();
+        let artifact = create_instance_archive(
+            &archive_root,
+            &data_dir,
+            "hermes-partial",
+            RemoveMode::Export,
+        )
+        .expect("host archive succeeds even with unreadable file");
+
+        // Restore permissions so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&secret_env, fs::Permissions::from_mode(0o600));
+
+        if is_unreadable {
+            assert!(
+                artifact.partial,
+                "archive must be marked partial when files skipped"
+            );
+            assert_eq!(artifact.skipped_unreadable, 1);
+        }
     }
 }
