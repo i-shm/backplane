@@ -1393,7 +1393,7 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     let platform = Arc::new(FakePlatform::with_containers(Vec::new()));
     let rt = platform.fake_runtime();
     rt.set_exec_handler(|_target, spec| {
-        if spec.cmd == vec!["hermes", "--version"] {
+        if spec.cmd == vec!["/opt/hermes/bin/hermes", "--version"] {
             return Ok(ExecOutput {
                 exit_code: 0,
                 stdout: "hermes 1.8.2\n".to_owned(),
@@ -1441,15 +1441,33 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(execs.len(), 6);
     assert_eq!(
         execs[0].cmd,
-        vec!["hermes", "config", "set", "webapp.enabled", "true"]
+        vec![
+            "/opt/hermes/bin/hermes",
+            "config",
+            "set",
+            "webapp.enabled",
+            "true"
+        ]
     );
     assert_eq!(
         execs[1].cmd,
-        vec!["hermes", "config", "set", "webapp.host", "0.0.0.0"]
+        vec![
+            "/opt/hermes/bin/hermes",
+            "config",
+            "set",
+            "webapp.host",
+            "0.0.0.0"
+        ]
     );
     assert_eq!(
         execs[2].cmd,
-        vec!["hermes", "config", "set", "webapp.port", "9120"]
+        vec![
+            "/opt/hermes/bin/hermes",
+            "config",
+            "set",
+            "webapp.port",
+            "9120"
+        ]
     );
     assert_eq!(
         execs[3].cmd,
@@ -1476,7 +1494,7 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
         rt.exec_stdins()[4].as_deref(),
         Some(b"one-time-secret-value\n".as_slice())
     );
-    assert_eq!(execs[5].cmd, vec!["hermes", "--version"]);
+    assert_eq!(execs[5].cmd, vec!["/opt/hermes/bin/hermes", "--version"]);
 
     // Job result contains version & webapp_provisioned, NEVER the password.
     let results = mock_state

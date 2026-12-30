@@ -2445,7 +2445,7 @@ mod tests {
         assert_eq!(
             exec_calls[3].cmd,
             vec![
-                "hermes",
+                HERMES_EXEC_PATH,
                 "config",
                 "set",
                 "webapp.public_url",
@@ -2455,7 +2455,7 @@ mod tests {
         assert_eq!(
             exec_calls[4].cmd,
             vec![
-                "hermes",
+                HERMES_EXEC_PATH,
                 "webapp",
                 "password",
                 "--username",

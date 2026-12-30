@@ -820,7 +820,19 @@ fn build_exec_create_body(spec: &ExecSpec) -> Result<Vec<u8>, PlatformError> {
         attach_stderr: true,
         tty: false,
         user: spec.user.as_deref().map(|u| u.trim().to_owned()),
-        cmd: spec.cmd.clone(),
+        cmd: if spec.cmd.first().is_some_and(|c| c == "/opt/hermes/bin/hermes") {
+            let mut wrapped = vec![
+                "/usr/bin/env".to_owned(),
+                "HERMES_SITE=/opt/hermes".to_owned(),
+                "HERMES_HOME=/opt/data".to_owned(),
+                "HOME=/opt/data".to_owned(),
+                "PATH=/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin".to_owned(),
+            ];
+            wrapped.extend(spec.cmd.iter().cloned());
+            wrapped
+        } else {
+            spec.cmd.clone()
+        },
         // Podman's exec API starts with only the environment supplied here. The
         // Hermes image launcher needs HERMES_SITE/PATH/HERMES_HOME to import its
         // CLI modules when Backplane runs `hermes` inside a managed container.
