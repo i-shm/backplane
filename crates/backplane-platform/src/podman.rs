@@ -782,6 +782,8 @@ struct CompatExecCreateRequest {
     user: Option<String>,
     #[serde(rename = "Cmd")]
     cmd: Vec<String>,
+    #[serde(rename = "Env")]
+    env: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -819,6 +821,17 @@ fn build_exec_create_body(spec: &ExecSpec) -> Result<Vec<u8>, PlatformError> {
         tty: false,
         user: spec.user.as_deref().map(|u| u.trim().to_owned()),
         cmd: spec.cmd.clone(),
+        // Podman's exec API starts with only the environment supplied here. The
+        // Hermes image launcher needs HERMES_SITE/PATH/HERMES_HOME to import its
+        // CLI modules when Backplane runs `hermes` inside a managed container.
+        env: vec![
+            "HERMES_HOME=/opt/data".to_owned(),
+            "HERMES_SITE=/opt/hermes".to_owned(),
+            "HERMES_PYTHON=/opt/hermes/.venv/bin/python".to_owned(),
+            "HERMES_GATEWAY_DISABLE_PROMPTS=1".to_owned(),
+            "PATH=/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+            "HOME=/opt/data".to_owned(),
+        ],
     };
     serde_json::to_vec(&body).map_err(|err| PlatformError::InvalidSpec {
         reason: format!("failed to serialize exec create body: {err}"),
