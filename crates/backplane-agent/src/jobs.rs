@@ -758,6 +758,12 @@ async fn probe_runtime_metadata(
     let inspected = runtime.inspect_container(container_name).await.ok();
     let container_id = inspected.as_ref().map(|c| c.id.clone());
     let mut version = inspected.as_ref().and_then(|c| c.version.clone());
+    if version
+        .as_deref()
+        .is_some_and(|v| !v.chars().any(|c| c.is_ascii_digit()))
+    {
+        version = None;
+    }
     let image_digest = inspected.as_ref().and_then(|c| c.image_digest.clone());
     let image_created_at = inspected.as_ref().and_then(|c| c.image_created_at.clone());
 
