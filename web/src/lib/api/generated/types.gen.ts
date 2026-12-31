@@ -12,6 +12,7 @@ export type AgentHeartbeat = {
      * Discovered Hermes instances running on this node.
      */
     instances?: Array<ReportedInstance>;
+    metrics?: null | NodeMetricSample;
     /**
      * Host capacity and agent metadata.
      */
@@ -517,6 +518,28 @@ export type JobSummary = {
 };
 
 /**
+ * Mounted host filesystem capacity reported in [`NodeHardware`].
+ */
+export type NodeDisk = {
+    /**
+     * Available filesystem capacity in bytes.
+     */
+    available_bytes: number;
+    /**
+     * Optional underlying block device or filesystem source.
+     */
+    device?: string | null;
+    /**
+     * Filesystem mount point (for example `/` or `/data`).
+     */
+    mount: string;
+    /**
+     * Total filesystem capacity in bytes.
+     */
+    total_bytes: number;
+};
+
+/**
  * Host capacity and agent metadata reported in a heartbeat.
  */
 export type NodeFacts = {
@@ -532,6 +555,10 @@ export type NodeFacts = {
      * Optional available disk space in bytes.
      */
     disk_available_bytes?: number | null;
+    /**
+     * Static host hardware, OS, disk, and GPU inventory.
+     */
+    hardware?: NodeHardware;
     /**
      * Deterministic key-value labels attached to the node.
      */
@@ -550,6 +577,160 @@ export type NodeFacts = {
      * Reported Podman version string, if available.
      */
     podman_version?: string | null;
+};
+
+/**
+ * Static GPU hardware descriptor reported in [`NodeHardware`].
+ */
+export type NodeGpu = {
+    /**
+     * Optional GPU driver version string.
+     */
+    driver_version?: string | null;
+    /**
+     * Zero-based GPU index within the host's discovered GPU list.
+     */
+    index: number;
+    /**
+     * Optional total GPU VRAM in bytes.
+     */
+    memory_total_bytes?: number | null;
+    /**
+     * Human-readable GPU product name.
+     */
+    name: string;
+    /**
+     * Optional hardware vendor label (for example `NVIDIA`, `AMD`, `Intel`).
+     */
+    vendor?: string | null;
+};
+
+/**
+ * Per-GPU utilization, memory, and temperature point in a [`NodeMetricSample`].
+ */
+export type NodeGpuMetric = {
+    /**
+     * Zero-based GPU index matching [`NodeGpu::index`].
+     */
+    index: number;
+    /**
+     * Optional total GPU VRAM in bytes.
+     */
+    memory_total_bytes?: number | null;
+    /**
+     * Optional used GPU VRAM in bytes.
+     */
+    memory_used_bytes?: number | null;
+    /**
+     * Optional GPU core temperature in degrees Celsius.
+     */
+    temperature_c?: number | null;
+    /**
+     * Optional GPU compute utilization percentage (`0..=100`).
+     */
+    utilization_percent?: number | null;
+};
+
+/**
+ * Static host hardware, OS, disk, and GPU inventory reported by a node agent.
+ */
+export type NodeHardware = {
+    /**
+     * Optional CPU model name.
+     */
+    cpu_model?: string | null;
+    /**
+     * Mounted real filesystems discovered on the host.
+     */
+    disks?: Array<NodeDisk>;
+    /**
+     * Display or compute GPUs discovered on the host.
+     */
+    gpus?: Array<NodeGpu>;
+    /**
+     * Optional OS kernel release version.
+     */
+    kernel_version?: string | null;
+    /**
+     * Optional human-readable OS distribution name.
+     */
+    os_pretty_name?: string | null;
+    /**
+     * Optional count of physical CPU cores.
+     */
+    physical_cores?: number | null;
+    /**
+     * Optional total swap capacity in bytes.
+     */
+    swap_total_bytes?: number | null;
+};
+
+/**
+ * Point-in-time host utilization sample emitted periodically by a node agent.
+ */
+export type NodeMetricSample = {
+    /**
+     * Host CPU utilization percentage over the sampling interval (`0..=100`).
+     */
+    cpu_percent: number;
+    /**
+     * Summed total bytes across discovered real host filesystems.
+     */
+    disk_total_bytes: number;
+    /**
+     * Summed used bytes across discovered real host filesystems.
+     */
+    disk_used_bytes: number;
+    /**
+     * Optional per-GPU utilization samples.
+     */
+    gpus?: Array<NodeGpuMetric>;
+    /**
+     * One-minute load average reported by the host.
+     */
+    load1: number;
+    /**
+     * Total physical memory in bytes.
+     */
+    memory_total_bytes: number;
+    /**
+     * Used physical memory in bytes.
+     */
+    memory_used_bytes: number;
+    /**
+     * UTC timestamp when the metric sample was captured (or bucket start when downsampled).
+     */
+    sampled_at: string;
+    /**
+     * Total swap space in bytes.
+     */
+    swap_total_bytes: number;
+    /**
+     * Used swap space in bytes.
+     */
+    swap_used_bytes: number;
+};
+
+/**
+ * Time-series host metrics response returned by `GET /api/v1/nodes/{id}/metrics`.
+ */
+export type NodeMetricsResponse = {
+    /**
+     * Downsampling bucket width in seconds.
+     */
+    bucket_seconds: number;
+    /**
+     * Identifier of the queried node.
+     */
+    node_id: string;
+    /**
+     * Canonical time range string (for example `1h`, `6h`, `24h`, `7d`).
+     */
+    range: string;
+    /**
+     * Chronologically sorted metric samples within the requested range.
+     */
+    samples: Array<NodeMetricSample>;
 };
 
 /**
@@ -574,6 +755,10 @@ export type NodeSummary = {
      */
     disk_available_bytes?: number | null;
     /**
+     * Static host hardware, OS, disk, and GPU inventory.
+     */
+    hardware?: NodeHardware;
+    /**
      * Stable node UUID.
      */
     id: string;
@@ -581,6 +766,7 @@ export type NodeSummary = {
      * Timestamp of the last accepted heartbeat.
      */
     last_seen_at: string;
+    latest_metrics?: null | NodeMetricSample;
     /**
      * Total memory in bytes.
      */
@@ -1364,6 +1550,53 @@ export type GetJobArtifactResponses = {
 };
 
 export type GetJobArtifactResponse = GetJobArtifactResponses[keyof GetJobArtifactResponses];
+
+export type GetNodeMetricsData = {
+    body?: never;
+    path: {
+        /**
+         * Node UUID
+         */
+        id: string;
+    };
+    query?: {
+        /**
+         * Time range (`1h`, `6h`, `24h`, or `7d`; defaults to `24h`)
+         */
+        range?: string;
+    };
+    url: '/api/v1/nodes/{id}/metrics';
+};
+
+export type GetNodeMetricsErrors = {
+    /**
+     * Invalid node UUID or unsupported range parameter
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid Basic credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Node not found
+     */
+    404: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type GetNodeMetricsError = GetNodeMetricsErrors[keyof GetNodeMetricsErrors];
+
+export type GetNodeMetricsResponses = {
+    /**
+     * Downsampled host metrics history for the node
+     */
+    200: NodeMetricsResponse;
+};
+
+export type GetNodeMetricsResponse = GetNodeMetricsResponses[keyof GetNodeMetricsResponses];
 
 export type GetOpenApiData = {
     body?: never;

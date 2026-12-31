@@ -17,7 +17,7 @@ function detectInitialTheme(): ConsoleTheme {
 			// Ignore storage errors in restricted environments.
 		}
 	}
-	return 'dark';
+	return 'light';
 }
 
 function syncDocumentTheme(next: ConsoleTheme): void {
@@ -27,7 +27,7 @@ function syncDocumentTheme(next: ConsoleTheme): void {
 	root.classList.add(next);
 	const themeMeta = document.querySelector('meta[name="theme-color"]');
 	if (themeMeta) {
-		themeMeta.setAttribute('content', next === 'dark' ? '#080A0B' : '#F1F4F2');
+		themeMeta.setAttribute('content', next === 'dark' ? '#0b0d10' : '#ffffff');
 	}
 }
 

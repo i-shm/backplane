@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use backplane_domain::{
-    HERMES_GATEWAY_PORT, LABEL_VERSION, OsFamily, PlatformCapabilities, PortMapping, RuntimeKind,
-    SupportTier,
+    HERMES_GATEWAY_PORT, LABEL_VERSION, NodeHardware, NodeMetricSample, OsFamily,
+    PlatformCapabilities, PortMapping, RuntimeKind, SupportTier,
 };
 
 use crate::error::PlatformError;
@@ -797,6 +797,7 @@ pub struct FakePlatform {
     capabilities: PlatformCapabilities,
     paths: PlatformPaths,
     facts: HostFacts,
+    metrics: Option<NodeMetricSample>,
     runtime: Arc<FakeRuntime>,
     service_manager: Arc<FakeServiceManager>,
     ingress: Arc<FakeIngressConnector>,
@@ -848,7 +849,9 @@ impl FakePlatform {
                 cpu_count: 8,
                 memory_total_bytes: 16 * 1024 * 1024 * 1024,
                 disk_available_bytes: Some(128 * 1024 * 1024 * 1024),
+                hardware: NodeHardware::default(),
             },
+            metrics: None,
             runtime,
             service_manager: Arc::new(FakeServiceManager::default()),
             ingress: Arc::new(FakeIngressConnector::default()),
@@ -872,6 +875,13 @@ impl FakePlatform {
     #[must_use]
     pub fn with_capabilities(mut self, capabilities: PlatformCapabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// Overrides the optional [`NodeMetricSample`] returned by [`HostPlatform::sample_metrics`].
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Option<NodeMetricSample>) -> Self {
+        self.metrics = metrics;
         self
     }
 }
@@ -905,6 +915,10 @@ impl HostPlatform for FakePlatform {
 
     fn ingress(&self) -> Arc<dyn IngressConnector> {
         self.ingress.clone()
+    }
+
+    fn sample_metrics(&self) -> Option<NodeMetricSample> {
+        self.metrics.clone()
     }
 }
 

@@ -174,6 +174,7 @@ pub fn build_heartbeat(
         podman_version: version_str,
         agent_version: ctx.agent_version.to_owned(),
         labels: BTreeMap::new(),
+        hardware: facts.hardware.clone(),
     };
 
     AgentHeartbeat {
@@ -182,6 +183,7 @@ pub fn build_heartbeat(
         node,
         platform,
         instances,
+        metrics: None,
     }
 }
 
@@ -198,7 +200,9 @@ pub fn next_backoff(attempt: u32, base_secs: u64, max_secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use backplane_domain::{InstanceState, OsFamily, RuntimeKind, SupportTier};
+    use backplane_domain::{
+        InstanceState, NodeDisk, NodeGpu, NodeHardware, OsFamily, RuntimeKind, SupportTier,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -211,6 +215,7 @@ mod tests {
             cpu_count: 16,
             memory_total_bytes: 32 * 1024 * 1024 * 1024,
             disk_available_bytes: Some(500 * 1024 * 1024 * 1024),
+            hardware: NodeHardware::default(),
         };
         let caps = PlatformCapabilities {
             os: OsFamily::Linux,
@@ -313,6 +318,60 @@ mod tests {
         assert_eq!(hb.instances[1].health, HealthStatus::Unknown);
         assert_eq!(hb.instances[1].profile, None);
         assert_eq!(hb.instances[1].desktop_status, None);
+    }
+
+    #[test]
+    fn build_heartbeat_propagates_host_hardware() {
+        let hardware = NodeHardware {
+            cpu_model: Some("Intel(R) Xeon(R) Gold 6338".to_owned()),
+            physical_cores: Some(32),
+            kernel_version: Some("6.8.0-49-generic".to_owned()),
+            os_pretty_name: Some("Ubuntu 24.04.1 LTS".to_owned()),
+            swap_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            disks: vec![NodeDisk {
+                mount: "/".to_owned(),
+                device: Some("/dev/nvme0n1p2".to_owned()),
+                total_bytes: 1_000_000_000_000,
+                available_bytes: 600_000_000_000,
+            }],
+            gpus: vec![NodeGpu {
+                index: 0,
+                name: "NVIDIA L40S".to_owned(),
+                vendor: Some("NVIDIA".to_owned()),
+                memory_total_bytes: Some(48 * 1024 * 1024 * 1024),
+                driver_version: Some("550.90.07".to_owned()),
+            }],
+        };
+        let facts = HostFacts {
+            hostname: "gpu-host".to_owned(),
+            cpu_count: 64,
+            memory_total_bytes: 256 * 1024 * 1024 * 1024,
+            disk_available_bytes: Some(600_000_000_000),
+            hardware: hardware.clone(),
+        };
+        let caps = PlatformCapabilities {
+            os: OsFamily::Linux,
+            arch: "x86_64".to_owned(),
+            tier: SupportTier::Tier1,
+            runtime_kinds: vec![RuntimeKind::PodmanRootless],
+            runtime_kind: Some(RuntimeKind::PodmanRootless),
+            runtime_version: None,
+            service_manager: "systemd-user".to_owned(),
+            ingress_kind: "cloudflared".to_owned(),
+            supports_bot_screen: true,
+            capabilities: Vec::new(),
+            limitations: Vec::new(),
+        };
+        let ctx = HeartbeatContext {
+            node_id: Uuid::nil(),
+            node_name: "gpu-node-01",
+            agent_version: "0.1.0",
+            sent_at: Utc::now(),
+        };
+
+        let hb = build_heartbeat(ctx, &facts, caps, None, &[]);
+        assert_eq!(hb.node.hardware, hardware);
+        assert_eq!(hb.metrics, None);
     }
 
     #[test]

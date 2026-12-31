@@ -9,11 +9,11 @@ use backplane_domain::{
     CreateInstanceResponse, DEFAULT_WEBAPP_USERNAME, DesktopStatus, FleetSnapshot, FleetSummary,
     HERMES_GATEWAY_PORT, HealthStatus, InstanceAction, InstanceActionJobPayload, InstanceId,
     InstanceProfile, InstanceSpec, InstanceState, InstanceSummary, JobKind, JobResultRequest,
-    JobResultStatus, JobStatus, JobSummary, NodeId, NodeStatus, NodeSummary, PlatformCapabilities,
-    PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance, UpdateInstanceJobPayload,
-    UpdateInstanceRequest, UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse,
-    UpdateResourcesJobPayload, WebappCredentials, WebappProvisioning, validate_image_reference,
-    validate_webapp_username,
+    JobResultStatus, JobStatus, JobSummary, NodeGpuMetric, NodeHardware, NodeId, NodeMetricSample,
+    NodeStatus, NodeSummary, PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode,
+    ReportedInstance, UpdateInstanceJobPayload, UpdateInstanceRequest,
+    UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateResourcesJobPayload,
+    WebappCredentials, WebappProvisioning, validate_image_reference, validate_webapp_username,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
@@ -99,6 +99,7 @@ impl Store {
         let node_name = heartbeat.node.name.trim();
         let now_str = format_timestamp(now);
         let platform_json = serde_json::to_string(&heartbeat.platform)?;
+        let hardware_json = serde_json::to_string(&heartbeat.node.hardware)?;
 
         let mut tx = self.pool.begin().await?;
 
@@ -127,9 +128,10 @@ impl Store {
             r#"
             INSERT INTO nodes (
                 id, name, status, last_seen_at, cpu_count, memory_total_bytes,
-                disk_available_bytes, podman_version, agent_version, platform_json, updated_at
+                disk_available_bytes, podman_version, agent_version, platform_json,
+                hardware_json, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 status = excluded.status,
@@ -140,6 +142,7 @@ impl Store {
                 podman_version = excluded.podman_version,
                 agent_version = excluded.agent_version,
                 platform_json = excluded.platform_json,
+                hardware_json = excluded.hardware_json,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -153,9 +156,53 @@ impl Store {
         .bind(&heartbeat.node.podman_version)
         .bind(&heartbeat.node.agent_version)
         .bind(&platform_json)
+        .bind(&hardware_json)
         .bind(&now_str)
         .execute(&mut *tx)
         .await?;
+
+        if let Some(sample) = &heartbeat.metrics {
+            let sampled_at_str = format_timestamp(sample.sampled_at);
+            let gpus_json = serde_json::to_string(&sample.gpus)?;
+            let prune_cutoff = format_timestamp(now - chrono::Duration::days(7));
+
+            sqlx::query(
+                r#"
+                INSERT OR REPLACE INTO node_metrics (
+                    node_id, sampled_at, cpu_percent, load1,
+                    memory_used_bytes, memory_total_bytes,
+                    swap_used_bytes, swap_total_bytes,
+                    disk_used_bytes, disk_total_bytes,
+                    gpus_json
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+            )
+            .bind(&node_id_str)
+            .bind(&sampled_at_str)
+            .bind(sample.cpu_percent)
+            .bind(sample.load1)
+            .bind(i64::try_from(sample.memory_used_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(sample.memory_total_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(sample.swap_used_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(sample.swap_total_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(sample.disk_used_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(sample.disk_total_bytes).unwrap_or(i64::MAX))
+            .bind(&gpus_json)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                DELETE FROM node_metrics
+                WHERE node_id = ?1 AND sampled_at < ?2
+                "#,
+            )
+            .bind(&node_id_str)
+            .bind(&prune_cutoff)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         // Deduplicate instances within a single heartbeat by normalized name.
         let mut deduped: BTreeMap<String, &ReportedInstance> = BTreeMap::new();
@@ -1988,13 +2035,42 @@ impl Store {
             r#"
             SELECT
                 id, name, status, last_seen_at, cpu_count, memory_total_bytes,
-                disk_available_bytes, podman_version, agent_version, platform_json
+                disk_available_bytes, podman_version, agent_version, platform_json,
+                hardware_json
             FROM nodes
             ORDER BY name ASC, id ASC
             "#,
         )
         .fetch_all(&self.pool)
         .await?;
+
+        let latest_metric_rows = sqlx::query(
+            r#"
+            SELECT
+                nm.node_id, nm.sampled_at, nm.cpu_percent, nm.load1,
+                nm.memory_used_bytes, nm.memory_total_bytes,
+                nm.swap_used_bytes, nm.swap_total_bytes,
+                nm.disk_used_bytes, nm.disk_total_bytes,
+                nm.gpus_json
+            FROM node_metrics nm
+            INNER JOIN (
+                SELECT node_id, MAX(sampled_at) AS max_sampled_at
+                FROM node_metrics
+                GROUP BY node_id
+            ) latest
+                ON nm.node_id = latest.node_id
+               AND nm.sampled_at = latest.max_sampled_at
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut latest_metrics_by_node: BTreeMap<NodeId, NodeMetricSample> = BTreeMap::new();
+        for row in latest_metric_rows {
+            let node_id_raw: String = row.try_get("node_id")?;
+            let node_id = parse_uuid(&node_id_raw, "node_metrics.node_id")?;
+            latest_metrics_by_node.insert(node_id, decode_node_metric_sample(&row)?);
+        }
 
         let mut nodes = Vec::with_capacity(node_rows.len());
         let mut offline_node_ids = HashSet::new();
@@ -2031,6 +2107,12 @@ impl Store {
                 Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw)?),
                 _ => None,
             };
+            let hardware_raw: Option<String> = row.try_get("hardware_json")?;
+            let hardware: NodeHardware = match hardware_raw {
+                Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)?,
+                _ => NodeHardware::default(),
+            };
+            let latest_metrics = latest_metrics_by_node.remove(&id);
 
             nodes.push(NodeSummary {
                 id,
@@ -2043,6 +2125,8 @@ impl Store {
                 podman_version: row.try_get("podman_version")?,
                 agent_version: row.try_get("agent_version")?,
                 platform,
+                hardware,
+                latest_metrics,
             });
         }
 
@@ -2106,6 +2190,86 @@ impl Store {
             instances,
         })
     }
+
+    /// Returns `true` if a node with identifier `node_id` exists in inventory.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlx`] on database failures.
+    pub async fn node_exists(&self, node_id: NodeId) -> Result<bool, StoreError> {
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE id = ?1 LIMIT 1")
+            .bind(node_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.is_some())
+    }
+
+    /// Fetches stored host metric samples for `node_id` with `sampled_at >= since`, ordered
+    /// chronologically ascending.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn node_metrics_since(
+        &self,
+        node_id: NodeId,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<NodeMetricSample>, StoreError> {
+        let since_str = format_timestamp(since);
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                sampled_at, cpu_percent, load1,
+                memory_used_bytes, memory_total_bytes,
+                swap_used_bytes, swap_total_bytes,
+                disk_used_bytes, disk_total_bytes,
+                gpus_json
+            FROM node_metrics
+            WHERE node_id = ?1 AND sampled_at >= ?2
+            ORDER BY sampled_at ASC
+            "#,
+        )
+        .bind(node_id.to_string())
+        .bind(&since_str)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut samples = Vec::with_capacity(rows.len());
+        for row in rows {
+            samples.push(decode_node_metric_sample(&row)?);
+        }
+        Ok(samples)
+    }
+}
+
+fn decode_node_metric_sample(row: &SqliteRow) -> Result<NodeMetricSample, StoreError> {
+    let sampled_at_raw: String = row.try_get("sampled_at")?;
+    let sampled_at = parse_timestamp(&sampled_at_raw)?;
+    let cpu_percent: f64 = row.try_get("cpu_percent")?;
+    let load1: f64 = row.try_get("load1")?;
+    let memory_used_i64: i64 = row.try_get("memory_used_bytes")?;
+    let memory_total_i64: i64 = row.try_get("memory_total_bytes")?;
+    let swap_used_i64: i64 = row.try_get("swap_used_bytes")?;
+    let swap_total_i64: i64 = row.try_get("swap_total_bytes")?;
+    let disk_used_i64: i64 = row.try_get("disk_used_bytes")?;
+    let disk_total_i64: i64 = row.try_get("disk_total_bytes")?;
+    let gpus_raw: String = row.try_get("gpus_json")?;
+    let gpus: Vec<NodeGpuMetric> = if gpus_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&gpus_raw)?
+    };
+
+    Ok(NodeMetricSample {
+        sampled_at,
+        cpu_percent,
+        load1,
+        memory_used_bytes: u64::try_from(memory_used_i64).unwrap_or(0),
+        memory_total_bytes: u64::try_from(memory_total_i64).unwrap_or(0),
+        swap_used_bytes: u64::try_from(swap_used_i64).unwrap_or(0),
+        swap_total_bytes: u64::try_from(swap_total_i64).unwrap_or(0),
+        disk_used_bytes: u64::try_from(disk_used_i64).unwrap_or(0),
+        disk_total_bytes: u64::try_from(disk_total_i64).unwrap_or(0),
+        gpus,
+    })
 }
 
 fn decode_instance_summary(

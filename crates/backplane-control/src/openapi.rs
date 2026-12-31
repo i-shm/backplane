@@ -18,6 +18,7 @@ use crate::AppState;
     tags(
         (name = "health", description = "Liveness probe"),
         (name = "fleet", description = "Fleet inventory"),
+        (name = "nodes", description = "Node hardware inventory and host metrics history"),
         (name = "instances", description = "Managed instance creation and lifecycle actions"),
         (name = "jobs", description = "Durable lifecycle job status"),
         (name = "agents", description = "Node agent heartbeat ingestion and job reporting"),
@@ -64,6 +65,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
         .routes(routes!(crate::routes::heartbeat::post_heartbeat))
         .routes(routes!(crate::routes::jobs::post_job_result))
         .routes(routes!(crate::routes::fleet::get_fleet))
+        .routes(routes!(crate::routes::nodes::get_node_metrics))
         .routes(routes!(crate::routes::instances::post_instance))
         .routes(routes!(crate::routes::instances::post_instance_action))
         .routes(routes!(crate::routes::instances::post_instance_remove))
@@ -107,6 +109,7 @@ mod tests {
         let paths = parsed["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/healthz"));
         assert!(paths.contains_key("/api/v1/fleet"));
+        assert!(paths.contains_key("/api/v1/nodes/{id}/metrics"));
         assert!(paths.contains_key("/api/v1/instances"));
         assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
         assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
@@ -144,6 +147,12 @@ mod tests {
             "AgentJob",
             "JobResultRequest",
             "InstanceSummary",
+            "NodeDisk",
+            "NodeGpu",
+            "NodeHardware",
+            "NodeGpuMetric",
+            "NodeMetricSample",
+            "NodeMetricsResponse",
         ] {
             assert!(
                 schemas.contains_key(schema_name),

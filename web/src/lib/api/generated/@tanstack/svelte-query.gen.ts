@@ -3,8 +3,8 @@
 import { type DefaultError, type MutationOptions, queryOptions } from '@tanstack/svelte-query';
 
 import { client } from '../client.gen';
-import { getFleet, getHealthz, getJob, getJobArtifact, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove, postInstanceResourcesApply, postInstanceUpdate } from '../sdk.gen';
-import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResourcesApplyData, PostInstanceResourcesApplyError, PostInstanceResourcesApplyResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse } from '../types.gen';
+import { getFleet, getHealthz, getJob, getJobArtifact, getNodeMetrics, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postInstance, postInstanceAction, postInstanceRemove, postInstanceResourcesApply, postInstanceUpdate } from '../sdk.gen';
+import type { GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetNodeMetricsData, GetNodeMetricsError, GetNodeMetricsResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResourcesApplyData, PostInstanceResourcesApplyError, PostInstanceResourcesApplyResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse } from '../types.gen';
 
 /**
  * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
@@ -297,6 +297,24 @@ export const getJobArtifactOptions = (options: Options<GetJobArtifactData>) => q
         return data;
     },
     queryKey: getJobArtifactQueryKey(options)
+});
+
+export const getNodeMetricsQueryKey = (options: Options<GetNodeMetricsData>) => createQueryKey('getNodeMetrics', options);
+
+/**
+ * Returns downsampled host utilization metrics for a node over the requested time window.
+ */
+export const getNodeMetricsOptions = (options: Options<GetNodeMetricsData>) => queryOptions<GetNodeMetricsResponse, GetNodeMetricsError, GetNodeMetricsResponse, ReturnType<typeof getNodeMetricsQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await getNodeMetrics({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: getNodeMetricsQueryKey(options)
 });
 
 export const getOpenApiQueryKey = (options?: Options<GetOpenApiData>) => createQueryKey('getOpenApi', options);

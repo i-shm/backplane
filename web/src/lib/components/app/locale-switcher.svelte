@@ -37,14 +37,14 @@
 		aria-label={t('shell.languageSwitcher')}
 		class={cn(
 			compact
-				? 'bp-transition h-8 w-full min-w-0 justify-center gap-1 rounded-none border-border bg-background px-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] shadow-none'
-				: 'bp-transition h-9 min-w-0 max-w-full rounded-none border-border bg-background px-2 font-mono text-[11px] shadow-none md:h-7 md:min-w-28',
+				? 'bp-transition h-7 min-w-0 justify-center gap-1 rounded-none border-border bg-background px-2 text-xs font-medium shadow-none'
+				: 'bp-transition h-7 min-w-0 max-w-full rounded-none border-border bg-background px-2 text-xs font-medium shadow-none sm:min-w-26',
 			className
 		)}
 	>
-		<span class="inline-flex min-w-0 items-center gap-1 truncate">
+		<span class="inline-flex min-w-0 items-center gap-1.5 truncate">
 			{#if !compact}
-				<GlobeIcon class="size-3 shrink-0 text-muted-foreground" />
+				<GlobeIcon class="size-3.5 shrink-0 text-muted-foreground" />
 			{/if}
 			<span class="truncate">{compact ? currentOption.short : currentOption.label}</span>
 		</span>
@@ -57,7 +57,7 @@
 			<Select.Item
 				value={option.value}
 				label={option.label}
-				class="min-h-10 rounded-none font-mono text-[11px] md:min-h-0"
+				class="min-h-9 rounded-none text-xs sm:min-h-0"
 			>
 				{option.label}
 			</Select.Item>

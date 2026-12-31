@@ -32,19 +32,21 @@
 >
 	{#if kicker || title || description || actions}
 		<Card.Header
-			class="flex flex-col gap-2 rounded-none border-b border-border bg-background/40 px-3 py-2.5 md:grid md:gap-1"
+			class="flex flex-col gap-2 rounded-none border-b border-border px-4 py-3 [.border-b]:pb-3 md:grid md:gap-1"
 		>
 			<div class="flex min-w-0 flex-col gap-0.5">
 				{#if kicker}
-					<span class="bp-kicker">{kicker}</span>
+					<span class="text-xs text-muted-foreground">{kicker}</span>
 				{/if}
 				{#if title}
-					<Card.Title class="min-w-0 break-words text-xs font-semibold tracking-tight text-foreground">
+					<Card.Title
+						class="min-w-0 break-words text-sm font-semibold tracking-tight text-foreground"
+					>
 						{title}
 					</Card.Title>
 				{/if}
 				{#if description}
-					<Card.Description class="min-w-0 break-words text-[11px] text-muted-foreground">
+					<Card.Description class="min-w-0 break-words text-xs text-muted-foreground">
 						{description}
 					</Card.Description>
 				{/if}
@@ -58,11 +60,11 @@
 			{/if}
 		</Card.Header>
 	{/if}
-	<Card.Content class={cn('min-w-0', noPadding ? 'p-0' : 'p-3')}>
+	<Card.Content class={cn('min-w-0', noPadding ? 'p-0' : 'p-4')}>
 		{@render children?.()}
 	</Card.Content>
 	{#if footer}
-		<Card.Footer class="min-w-0 border-t border-border bg-background/30 px-3 py-2">
+		<Card.Footer class="min-w-0 rounded-none border-t border-border px-4 py-3 [.border-t]:pt-3">
 			{@render footer()}
 		</Card.Footer>
 	{/if}

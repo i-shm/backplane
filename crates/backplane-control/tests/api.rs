@@ -12,7 +12,8 @@ use backplane_domain::{
     CreateInstanceRequest, CreateInstanceResponse, DesktopStatus, FleetSnapshot, HealthStatus,
     HeartbeatAck, InstanceAction, InstanceActionJobPayload, InstanceActionRequest,
     InstanceActionResponse, InstanceId, InstanceProfile, InstanceState, JobKind, JobResultRequest,
-    JobResultStatus, JobStatus, JobSummary, NodeFacts, NodeStatus, OkResponse, OsFamily,
+    JobResultStatus, JobStatus, JobSummary, NodeDisk, NodeFacts, NodeGpu, NodeGpuMetric,
+    NodeHardware, NodeMetricSample, NodeMetricsResponse, NodeStatus, OkResponse, OsFamily,
     PlatformCapabilities, RemoveInstanceRequest, RemoveInstanceResponse, RemoveMode,
     ReportedInstance, RuntimeKind, SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest,
     UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateInstanceResponse,
@@ -71,6 +72,7 @@ fn sample_heartbeat(node_id: Uuid, node_name: &str) -> AgentHeartbeat {
             podman_version: Some("5.1.0".to_owned()),
             agent_version: "0.1.0".to_owned(),
             labels: BTreeMap::from([("env".to_owned(), "test".to_owned())]),
+            hardware: NodeHardware::default(),
         },
         platform: PlatformCapabilities {
             os: OsFamily::Linux,
@@ -99,6 +101,7 @@ fn sample_heartbeat(node_id: Uuid, node_name: &str) -> AgentHeartbeat {
             profile: None,
             desktop_status: None,
         }],
+        metrics: None,
     }
 }
 
@@ -208,6 +211,7 @@ async fn fleet_and_openapi_require_basic_auth() {
     let paths = spec["paths"].as_object().expect("paths object");
     assert!(paths.contains_key("/healthz"));
     assert!(paths.contains_key("/api/v1/fleet"));
+    assert!(paths.contains_key("/api/v1/nodes/{id}/metrics"));
     assert!(paths.contains_key("/api/v1/instances"));
     assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
     assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
@@ -1874,4 +1878,212 @@ async fn create_defaults_to_desktop_provisions_webapp_and_live_resources_apply_e
         .find(|i| i.name == "hermes-default-desk")
         .expect("instance present");
     assert_eq!(inst.revision, 2);
+}
+
+#[tokio::test]
+async fn node_hardware_and_metrics_endpoint_validation_and_downsampling() {
+    let (_dir, _state, app) = test_app().await;
+    let node_id = Uuid::new_v4();
+    let admin_auth = basic_header("admin-user", "admin-pass-123");
+
+    // 1. Unauthenticated request returns 401 Basic challenge.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/nodes/{node_id}/metrics"))
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call router");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Invalid UUID returns 400.
+    let bad_uuid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/nodes/not-a-uuid/metrics")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call router");
+    assert_eq!(bad_uuid.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Unknown node returns 404.
+    let missing_node = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/nodes/{node_id}/metrics?range=1h"))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call router");
+    assert_eq!(missing_node.status(), StatusCode::NOT_FOUND);
+
+    // 4. Send two heartbeats with hardware + metrics samples.
+    let now = Utc::now();
+    let mut hb1 = sample_heartbeat(node_id, "node-metrics-api");
+    hb1.node.hardware = NodeHardware {
+        cpu_model: Some("AMD EPYC 9554".to_owned()),
+        physical_cores: Some(2),
+        kernel_version: Some("6.8.0".to_owned()),
+        os_pretty_name: Some("Ubuntu 24.04 LTS".to_owned()),
+        swap_total_bytes: Some(2 * 1024 * 1024 * 1024),
+        disks: vec![NodeDisk {
+            mount: "/".to_owned(),
+            device: Some("/dev/nvme0n1p2".to_owned()),
+            total_bytes: 100_000_000_000,
+            available_bytes: 60_000_000_000,
+        }],
+        gpus: vec![NodeGpu {
+            index: 0,
+            name: "NVIDIA L4".to_owned(),
+            vendor: Some("NVIDIA".to_owned()),
+            memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            driver_version: Some("550.54.14".to_owned()),
+        }],
+    };
+    hb1.metrics = Some(NodeMetricSample {
+        sampled_at: now - Duration::minutes(10),
+        cpu_percent: 25.0,
+        load1: 0.8,
+        memory_used_bytes: 2 * 1024 * 1024 * 1024,
+        memory_total_bytes: 8 * 1024 * 1024 * 1024,
+        swap_used_bytes: 0,
+        swap_total_bytes: 2 * 1024 * 1024 * 1024,
+        disk_used_bytes: 40_000_000_000,
+        disk_total_bytes: 100_000_000_000,
+        gpus: vec![NodeGpuMetric {
+            index: 0,
+            utilization_percent: Some(30.0),
+            memory_used_bytes: Some(4 * 1024 * 1024 * 1024),
+            memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            temperature_c: Some(50.0),
+        }],
+    });
+
+    let mut hb2 = hb1.clone();
+    hb2.metrics = Some(NodeMetricSample {
+        sampled_at: now - Duration::minutes(2),
+        cpu_percent: 55.0,
+        load1: 1.6,
+        memory_used_bytes: 4 * 1024 * 1024 * 1024,
+        memory_total_bytes: 8 * 1024 * 1024 * 1024,
+        swap_used_bytes: 100,
+        swap_total_bytes: 2 * 1024 * 1024 * 1024,
+        disk_used_bytes: 41_000_000_000,
+        disk_total_bytes: 100_000_000_000,
+        gpus: vec![NodeGpuMetric {
+            index: 0,
+            utilization_percent: Some(70.0),
+            memory_used_bytes: Some(8 * 1024 * 1024 * 1024),
+            memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            temperature_c: Some(62.0),
+        }],
+    });
+
+    for hb in [&hb1, &hb2] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agents/heartbeat")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer agent-token-xyz")
+                    .body(Body::from(serde_json::to_vec(hb).expect("encode hb")))
+                    .expect("build request"),
+            )
+            .await
+            .expect("post heartbeat");
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    // 5. Invalid range returns 400 invalid_range.
+    let bad_range = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/nodes/{node_id}/metrics?range=99d"))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("bad range");
+    assert_eq!(bad_range.status(), StatusCode::BAD_REQUEST);
+    let bad_err: ApiErrorBody =
+        serde_json::from_slice(&body_bytes(bad_range).await).expect("parse err");
+    assert_eq!(bad_err.error.code, "invalid_range");
+
+    // 6. Default range (24h, bucket_seconds=300) and explicit 1h (bucket_seconds=60) succeed.
+    let default_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/nodes/{node_id}/metrics"))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("default metrics");
+    assert_eq!(default_resp.status(), StatusCode::OK);
+    let metrics_24h: NodeMetricsResponse =
+        serde_json::from_slice(&body_bytes(default_resp).await).expect("parse metrics 24h");
+    assert_eq!(metrics_24h.node_id, node_id);
+    assert_eq!(metrics_24h.range, "24h");
+    assert_eq!(metrics_24h.bucket_seconds, 300);
+    assert_eq!(metrics_24h.samples.len(), 2);
+
+    let one_hour_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/nodes/{node_id}/metrics?range=1h"))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("1h metrics");
+    assert_eq!(one_hour_resp.status(), StatusCode::OK);
+    let metrics_1h: NodeMetricsResponse =
+        serde_json::from_slice(&body_bytes(one_hour_resp).await).expect("parse metrics 1h");
+    assert_eq!(metrics_1h.range, "1h");
+    assert_eq!(metrics_1h.bucket_seconds, 60);
+    assert_eq!(metrics_1h.samples.len(), 2);
+
+    // 7. Fleet exposes hardware and latest_metrics on NodeSummary.
+    let fleet_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet")
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("get fleet");
+    let fleet: FleetSnapshot =
+        serde_json::from_slice(&body_bytes(fleet_resp).await).expect("parse fleet");
+    assert_eq!(fleet.nodes.len(), 1);
+    assert_eq!(
+        fleet.nodes[0].hardware.cpu_model.as_deref(),
+        Some("AMD EPYC 9554")
+    );
+    assert_eq!(fleet.nodes[0].hardware.gpus.len(), 1);
+    let latest = fleet.nodes[0]
+        .latest_metrics
+        .as_ref()
+        .expect("latest metrics present");
+    assert!((latest.cpu_percent - 55.0).abs() < 1e-6);
+    assert_eq!(latest.gpus.len(), 1);
 }

@@ -16,7 +16,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use backplane_domain::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
+pub use backplane_domain::{
+    NodeMetricSample, OsFamily, PlatformCapabilities, RuntimeKind, SupportTier,
+};
 pub use error::PlatformError;
 pub use fake::{
     FakeExecCall, FakeIngressConnector, FakePlatform, FakeRuntime, FakeRuntimeCall,
@@ -57,6 +59,14 @@ pub trait HostPlatform: fmt::Debug + Send + Sync {
 
     /// Returns the ingress connector adapter for this platform.
     fn ingress(&self) -> Arc<dyn IngressConnector>;
+
+    /// Samples per-minute host utilization metrics if supported and due.
+    ///
+    /// Returns `None` on platforms without host metric sampling or when the sampling window has
+    /// not yet elapsed since the previous baseline or emission.
+    fn sample_metrics(&self) -> Option<NodeMetricSample> {
+        None
+    }
 }
 
 /// Container runtime contract (Podman REST API over a [`RuntimeEndpoint`]).

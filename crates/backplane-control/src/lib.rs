@@ -77,6 +77,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let (admin_router, _) = OpenApiRouter::<AppState>::new()
         .routes(utoipa_routes!(routes::fleet::get_fleet))
+        .routes(utoipa_routes!(routes::nodes::get_node_metrics))
         .routes(utoipa_routes!(routes::instances::post_instance))
         .routes(utoipa_routes!(routes::instances::post_instance_action))
         .routes(utoipa_routes!(routes::instances::post_instance_remove))

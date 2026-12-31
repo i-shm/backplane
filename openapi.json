@@ -1027,6 +1027,92 @@
         ]
       }
     },
+    "/api/v1/nodes/{id}/metrics": {
+      "get": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Returns downsampled host utilization metrics for a node over the requested time window.",
+        "operationId": "getNodeMetrics",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Node UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "description": "Time range (`1h`, `6h`, `24h`, or `7d`; defaults to `24h`)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Downsampled host metrics history for the node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeMetricsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid node UUID or unsupported range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Basic credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Node not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "tags": [
@@ -1096,6 +1182,17 @@
               "$ref": "#/components/schemas/ReportedInstance"
             },
             "description": "Discovered Hermes instances running on this node."
+          },
+          "metrics": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NodeMetricSample",
+                "description": "Optional per-minute host utilization sample."
+              }
+            ]
           },
           "node": {
             "$ref": "#/components/schemas/NodeFacts",
@@ -1879,6 +1976,40 @@
           }
         }
       },
+      "NodeDisk": {
+        "type": "object",
+        "description": "Mounted host filesystem capacity reported in [`NodeHardware`].",
+        "required": [
+          "mount",
+          "total_bytes",
+          "available_bytes"
+        ],
+        "properties": {
+          "available_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Available filesystem capacity in bytes.",
+            "minimum": 0
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional underlying block device or filesystem source."
+          },
+          "mount": {
+            "type": "string",
+            "description": "Filesystem mount point (for example `/` or `/data`)."
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total filesystem capacity in bytes.",
+            "minimum": 0
+          }
+        }
+      },
       "NodeFacts": {
         "type": "object",
         "description": "Host capacity and agent metadata reported in a heartbeat.",
@@ -1908,6 +2039,10 @@
             "description": "Optional available disk space in bytes.",
             "minimum": 0
           },
+          "hardware": {
+            "$ref": "#/components/schemas/NodeHardware",
+            "description": "Static host hardware, OS, disk, and GPU inventory."
+          },
           "labels": {
             "type": "object",
             "description": "Deterministic key-value labels attached to the node.",
@@ -1934,6 +2069,266 @@
               "null"
             ],
             "description": "Reported Podman version string, if available."
+          }
+        }
+      },
+      "NodeGpu": {
+        "type": "object",
+        "description": "Static GPU hardware descriptor reported in [`NodeHardware`].",
+        "required": [
+          "index",
+          "name"
+        ],
+        "properties": {
+          "driver_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional GPU driver version string."
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero-based GPU index within the host's discovered GPU list.",
+            "minimum": 0
+          },
+          "memory_total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional total GPU VRAM in bytes.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable GPU product name."
+          },
+          "vendor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional hardware vendor label (for example `NVIDIA`, `AMD`, `Intel`)."
+          }
+        }
+      },
+      "NodeGpuMetric": {
+        "type": "object",
+        "description": "Per-GPU utilization, memory, and temperature point in a [`NodeMetricSample`].",
+        "required": [
+          "index"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero-based GPU index matching [`NodeGpu::index`].",
+            "minimum": 0
+          },
+          "memory_total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional total GPU VRAM in bytes.",
+            "minimum": 0
+          },
+          "memory_used_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional used GPU VRAM in bytes.",
+            "minimum": 0
+          },
+          "temperature_c": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional GPU core temperature in degrees Celsius."
+          },
+          "utilization_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional GPU compute utilization percentage (`0..=100`)."
+          }
+        }
+      },
+      "NodeHardware": {
+        "type": "object",
+        "description": "Static host hardware, OS, disk, and GPU inventory reported by a node agent.",
+        "properties": {
+          "cpu_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional CPU model name."
+          },
+          "disks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeDisk"
+            },
+            "description": "Mounted real filesystems discovered on the host."
+          },
+          "gpus": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeGpu"
+            },
+            "description": "Display or compute GPUs discovered on the host."
+          },
+          "kernel_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional OS kernel release version."
+          },
+          "os_pretty_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable OS distribution name."
+          },
+          "physical_cores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional count of physical CPU cores.",
+            "minimum": 0
+          },
+          "swap_total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional total swap capacity in bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "NodeMetricSample": {
+        "type": "object",
+        "description": "Point-in-time host utilization sample emitted periodically by a node agent.",
+        "required": [
+          "sampled_at",
+          "cpu_percent",
+          "load1",
+          "memory_used_bytes",
+          "memory_total_bytes",
+          "swap_used_bytes",
+          "swap_total_bytes",
+          "disk_used_bytes",
+          "disk_total_bytes"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "Host CPU utilization percentage over the sampling interval (`0..=100`)."
+          },
+          "disk_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Summed total bytes across discovered real host filesystems.",
+            "minimum": 0
+          },
+          "disk_used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Summed used bytes across discovered real host filesystems.",
+            "minimum": 0
+          },
+          "gpus": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeGpuMetric"
+            },
+            "description": "Optional per-GPU utilization samples."
+          },
+          "load1": {
+            "type": "number",
+            "format": "double",
+            "description": "One-minute load average reported by the host."
+          },
+          "memory_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total physical memory in bytes.",
+            "minimum": 0
+          },
+          "memory_used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Used physical memory in bytes.",
+            "minimum": 0
+          },
+          "sampled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the metric sample was captured (or bucket start when downsampled)."
+          },
+          "swap_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total swap space in bytes.",
+            "minimum": 0
+          },
+          "swap_used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Used swap space in bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "NodeMetricsResponse": {
+        "type": "object",
+        "description": "Time-series host metrics response returned by `GET /api/v1/nodes/{id}/metrics`.",
+        "required": [
+          "node_id",
+          "range",
+          "bucket_seconds",
+          "samples"
+        ],
+        "properties": {
+          "bucket_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Downsampling bucket width in seconds.",
+            "minimum": 0
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifier of the queried node."
+          },
+          "range": {
+            "type": "string",
+            "description": "Canonical time range string (for example `1h`, `6h`, `24h`, `7d`)."
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeMetricSample"
+            },
+            "description": "Chronologically sorted metric samples within the requested range."
           }
         }
       },
@@ -1978,6 +2373,10 @@
             "description": "Optional available disk space in bytes.",
             "minimum": 0
           },
+          "hardware": {
+            "$ref": "#/components/schemas/NodeHardware",
+            "description": "Static host hardware, OS, disk, and GPU inventory."
+          },
           "id": {
             "type": "string",
             "format": "uuid",
@@ -1987,6 +2386,17 @@
             "type": "string",
             "format": "date-time",
             "description": "Timestamp of the last accepted heartbeat."
+          },
+          "latest_metrics": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NodeMetricSample",
+                "description": "Most recent host utilization sample recorded for this node, if any."
+              }
+            ]
           },
           "memory_total_bytes": {
             "type": "integer",
@@ -2453,6 +2863,10 @@
     {
       "name": "fleet",
       "description": "Fleet inventory"
+    },
+    {
+      "name": "nodes",
+      "description": "Node hardware inventory and host metrics history"
     },
     {
       "name": "instances",

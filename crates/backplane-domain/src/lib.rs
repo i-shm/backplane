@@ -6,6 +6,8 @@ pub mod model;
 pub mod platform;
 pub mod state;
 
+/// Re-exported [`chrono`] crate for timestamp types exposed by domain models.
+pub use chrono;
 pub use error::{ApiErrorBody, ApiErrorDetail, DomainError};
 pub use lifecycle::{
     AgentJob, ApplyInstanceResourcesResponse, ArchiveArtifactResult, CreateInstanceJobPayload,
@@ -25,7 +27,8 @@ pub use lifecycle::{
 };
 pub use model::{
     AgentHeartbeat, DesktopStatus, FleetSnapshot, FleetSummary, InstanceId, InstanceSummary,
-    NodeFacts, NodeId, NodeSummary, OkResponse, PortMapping, ReportedContainer, ReportedInstance,
+    NodeDisk, NodeFacts, NodeGpu, NodeGpuMetric, NodeHardware, NodeId, NodeMetricSample,
+    NodeMetricsResponse, NodeSummary, OkResponse, PortMapping, ReportedContainer, ReportedInstance,
     ReportedPlatform,
 };
 pub use platform::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};

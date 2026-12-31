@@ -1,8 +1,7 @@
-<!-- Signal Backplane Device Action Command Bar: lifecycle controls for managed instances or read-only lock notice for discovered containers. -->
+<!-- Instance lifecycle actions bar: controls for managed instances or read-only lock notice for discovered containers. -->
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
-	import CircleArrowUpIcon from '@lucide/svelte/icons/circle-arrow-up';
 	import LockIcon from '@lucide/svelte/icons/lock';
 	import PlayIcon from '@lucide/svelte/icons/play';
 	import RotateCwIcon from '@lucide/svelte/icons/rotate-cw';
@@ -29,7 +28,6 @@
 	import StatusBadge from '$lib/components/app/status-badge.svelte';
 	import EditResourcesDialog from '$lib/components/patterns/edit-resources-dialog.svelte';
 	import RemoveInstanceDialog from '$lib/components/patterns/remove-instance-dialog.svelte';
-	import UpdateInstanceDialog from '$lib/components/patterns/update-instance-dialog.svelte';
 	import {
 		formatDesiredState,
 		formatInstanceAction,
@@ -56,7 +54,6 @@
 	const queryClient = useQueryClient();
 
 	let removeDialogOpen = $state(false);
-	let updateDialogOpen = $state(false);
 	let resourcesDialogOpen = $state(false);
 	let pendingAction = $state<InstanceAction | null>(null);
 	let rawActionError = $state<unknown>(null);
@@ -116,7 +113,6 @@
 
 {#if instance.managed === true}
 	<Panel
-		kicker="CMD // LIFECYCLE"
 		title={t('actionsBar.title')}
 		description={hostNodeOffline ? t('actionsBar.descOffline') : t('actionsBar.descOnline')}
 	>
@@ -125,14 +121,14 @@
 				<StatusBadge kind="managed" value={true} />
 				{#if instance.desired_state}
 					<span
-						class="border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+						class="border border-border bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground"
 					>
 						{t('actionsBar.desired', { state: formatDesiredState(instance.desired_state) })}
 					</span>
 				{/if}
 				{#if instance.revision != null && instance.revision > 0}
 					<span
-						class="border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums"
+						class="border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground tabular-nums"
 					>
 						r{instance.revision}
 					</span>
@@ -145,7 +141,7 @@
 				<Button
 					variant={instance.state === 'stopped' ? 'default' : 'outline'}
 					size="sm"
-					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
+					class="min-h-11 w-full sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy || instance.state === 'running'}
 					onclick={() => void runAction('start')}
 				>
@@ -160,7 +156,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
+					class="min-h-11 w-full sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy || instance.state === 'stopped'}
 					onclick={() => void runAction('stop')}
 				>
@@ -175,7 +171,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
+					class="min-h-11 w-full sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy}
 					onclick={() => void runAction('restart')}
 				>
@@ -190,18 +186,7 @@
 				<Button
 					variant="outline"
 					size="sm"
-					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
-					disabled={isBusy}
-					onclick={() => (updateDialogOpen = true)}
-				>
-					<CircleArrowUpIcon class="size-3" />
-					<span>{t('actions.updateHermes')}</span>
-				</Button>
-
-				<Button
-					variant="outline"
-					size="sm"
-					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto"
+					class="min-h-11 w-full sm:min-h-0 sm:h-7 sm:w-auto"
 					disabled={isBusy}
 					onclick={() => (resourcesDialogOpen = true)}
 				>
@@ -212,7 +197,7 @@
 				<Button
 					variant="destructive"
 					size="sm"
-					class="min-h-11 w-full font-mono text-[11px] uppercase tracking-[0.04em] sm:min-h-0 sm:h-7 sm:w-auto sm:ml-auto"
+					class="min-h-11 w-full sm:min-h-0 sm:h-7 sm:w-auto sm:ml-auto"
 					disabled={isBusy}
 					onclick={() => (removeDialogOpen = true)}
 				>
@@ -222,7 +207,7 @@
 
 				{#if busy && !actionMutation.isPending}
 					<span
-						class="col-span-2 inline-flex items-center gap-1.5 font-mono text-[11px] bp-warn-text sm:col-span-1"
+						class="col-span-2 inline-flex items-center gap-1.5 text-xs bp-warn-text sm:col-span-1"
 					>
 						<Spinner class="size-3" />
 						<span>{t('actionsBar.jobInProgress')}</span>
@@ -256,15 +241,6 @@
 
 	<RemoveInstanceDialog
 		bind:open={removeDialogOpen}
-		{instance}
-		onSubmitted={(job) => {
-			rawActionError = null;
-			onJobEnqueued?.(job);
-		}}
-	/>
-
-	<UpdateInstanceDialog
-		bind:open={updateDialogOpen}
 		{instance}
 		onSubmitted={(job) => {
 			rawActionError = null;
