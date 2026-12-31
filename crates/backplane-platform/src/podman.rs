@@ -1974,10 +1974,10 @@ mod tests {
         };
         let bytes = build_update_container_resources_body(&spec).expect("build update body");
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
-        assert_eq!(parsed["Memory"], 4_294_967_296_u64);
-        assert_eq!(parsed["CpuPeriod"], 100_000_u64);
-        assert_eq!(parsed["CpuQuota"], 150_000_i64);
-        assert_eq!(parsed["PidsLimit"], 512_i64);
+        assert_eq!(parsed["memory"]["limit"], 4_294_967_296_u64);
+        assert_eq!(parsed["cpu"]["period"], 100_000_u64);
+        assert_eq!(parsed["cpu"]["quota"], 150_000_i64);
+        assert_eq!(parsed["pids"]["limit"], 512_i64);
 
         let shm_spec = UpdateContainerResourcesSpec {
             shm_bytes: Some(512 * 1024 * 1024),
@@ -2080,47 +2080,48 @@ mod tests {
                     continue;
                 }
 
-                let (status_line, resp_body) = if first_line
-                    .starts_with("GET /v4.0.0/libpod/containers/hermes-pilot/json ")
-                {
-                    ("HTTP/1.1 200 OK", inspect_with_image.as_str())
-                } else if first_line
-                    .starts_with(&format!("GET /v4.0.0/libpod/images/{image_id}/json "))
-                {
-                    ("HTTP/1.1 200 OK", image_inspect.as_str())
-                } else if first_line.starts_with("POST /v4.0.0/containers/cid-managed/exec ") {
-                    let parsed: serde_json::Value =
-                        serde_json::from_slice(&body).expect("exec create body");
-                    assert_eq!(parsed["AttachStdin"], true);
-                    assert_eq!(parsed["User"], "hermes");
-                    assert_eq!(
-                        parsed["Cmd"],
-                        serde_json::json!([
-                            "hermes",
-                            "webapp",
-                            "password",
-                            "--username",
-                            "admin",
-                            "--password-stdin"
-                        ])
-                    );
-                    ("HTTP/1.1 201 Created", r#"{"Id":"exec-123"}"#)
-                } else if first_line.starts_with("GET /v4.0.0/exec/exec-123/json ") {
-                    ("HTTP/1.1 200 OK", r#"{"Running":false,"ExitCode":0}"#)
-                } else if first_line.starts_with("POST /v4.0.0/containers/cid-managed/update ") {
-                    let parsed: serde_json::Value =
-                        serde_json::from_slice(&body).expect("update body");
-                    assert_eq!(parsed["Memory"], 3_221_225_472_u64);
-                    assert_eq!(parsed["CpuPeriod"], 100_000_u64);
-                    assert_eq!(parsed["CpuQuota"], 200_000_i64);
-                    assert_eq!(parsed["PidsLimit"], 768_i64);
-                    ("HTTP/1.1 200 OK", r#"{"Warnings":[]}"#)
-                } else {
-                    (
-                        "HTTP/1.1 500 Internal Server Error",
-                        r#"{"message":"unexpected"}"#,
-                    )
-                };
+                let (status_line, resp_body) =
+                    if first_line.starts_with("GET /v4.0.0/libpod/containers/hermes-pilot/json ") {
+                        ("HTTP/1.1 200 OK", inspect_with_image.as_str())
+                    } else if first_line
+                        .starts_with(&format!("GET /v4.0.0/libpod/images/{image_id}/json "))
+                    {
+                        ("HTTP/1.1 200 OK", image_inspect.as_str())
+                    } else if first_line.starts_with("POST /v4.0.0/containers/cid-managed/exec ") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&body).expect("exec create body");
+                        assert_eq!(parsed["AttachStdin"], true);
+                        assert_eq!(parsed["User"], "hermes");
+                        assert_eq!(
+                            parsed["Cmd"],
+                            serde_json::json!([
+                                "hermes",
+                                "webapp",
+                                "password",
+                                "--username",
+                                "admin",
+                                "--password-stdin"
+                            ])
+                        );
+                        ("HTTP/1.1 201 Created", r#"{"Id":"exec-123"}"#)
+                    } else if first_line.starts_with("GET /v4.0.0/exec/exec-123/json ") {
+                        ("HTTP/1.1 200 OK", r#"{"Running":false,"ExitCode":0}"#)
+                    } else if first_line
+                        .starts_with("POST /v4.0.0/libpod/containers/cid-managed/update ")
+                    {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&body).expect("update body");
+                        assert_eq!(parsed["memory"]["limit"], 3_221_225_472_u64);
+                        assert_eq!(parsed["cpu"]["period"], 100_000_u64);
+                        assert_eq!(parsed["cpu"]["quota"], 200_000_i64);
+                        assert_eq!(parsed["pids"]["limit"], 768_i64);
+                        ("HTTP/1.1 201 Created", r#"{"ID":"cid-managed"}"#)
+                    } else {
+                        (
+                            "HTTP/1.1 500 Internal Server Error",
+                            r#"{"message":"unexpected"}"#,
+                        )
+                    };
 
                 let response = format!(
                     "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

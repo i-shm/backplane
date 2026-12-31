@@ -16,12 +16,15 @@ use backplane_domain::{
     AgentHeartbeat, AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, HERMES_GATEWAY_CMD,
     HealthStatus, HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceProfile,
     InstanceSpec, InstanceState, JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID,
-    LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, LABEL_URL, OkResponse,
-    OsFamily, PortMapping, RemoveMode, SupportTier, UpdateInstanceJobPayload, WebappProvisioning,
+    LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, LABEL_URL, NodeDisk, NodeGpu,
+    NodeGpuMetric, NodeHardware, NodeMetricSample, OkResponse, OsFamily, PortMapping, RemoveMode,
+    SupportTier, UpdateInstanceJobPayload, WebappProvisioning,
 };
 use backplane_platform::{
-    ContainerRuntime, ExecOutput, FakePlatform, FakeRuntimeCall, PlatformError, RuntimeContainer,
+    ContainerRuntime, ExecOutput, FakePlatform, FakeRuntimeCall, HostFacts, PlatformError,
+    RuntimeContainer,
 };
+use chrono::Utc;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -1523,4 +1526,90 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     assert_eq!(val["webapp_provisioned"], true);
     assert_eq!(val["webapp_username"], "admin");
     assert_eq!(val["version"], "1.8.2");
+}
+
+#[tokio::test]
+async fn agent_once_propagates_sampled_metrics_and_hardware_in_heartbeat() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let mock_state = MockControlState::default();
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+
+    let node_id = Uuid::new_v4();
+    let hardware = NodeHardware {
+        cpu_model: Some("AMD EPYC 9654".to_owned()),
+        physical_cores: Some(16),
+        kernel_version: Some("6.8.0".to_owned()),
+        os_pretty_name: Some("Debian GNU/Linux 12 (bookworm)".to_owned()),
+        swap_total_bytes: Some(2 * 1024 * 1024 * 1024),
+        disks: vec![NodeDisk {
+            mount: "/".to_owned(),
+            device: Some("/dev/sda1".to_owned()),
+            total_bytes: 500_000_000_000,
+            available_bytes: 250_000_000_000,
+        }],
+        gpus: vec![NodeGpu {
+            index: 0,
+            name: "NVIDIA RTX 4090".to_owned(),
+            vendor: Some("NVIDIA".to_owned()),
+            memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            driver_version: Some("550.54.14".to_owned()),
+        }],
+    };
+    let sample = NodeMetricSample {
+        sampled_at: Utc::now(),
+        cpu_percent: 42.5,
+        load1: 1.75,
+        memory_used_bytes: 8 * 1024 * 1024 * 1024,
+        memory_total_bytes: 16 * 1024 * 1024 * 1024,
+        swap_used_bytes: 128 * 1024 * 1024,
+        swap_total_bytes: 2 * 1024 * 1024 * 1024,
+        disk_used_bytes: 250_000_000_000,
+        disk_total_bytes: 500_000_000_000,
+        gpus: vec![NodeGpuMetric {
+            index: 0,
+            utilization_percent: Some(80.0),
+            memory_used_bytes: Some(12 * 1024 * 1024 * 1024),
+            memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            temperature_c: Some(67.0),
+        }],
+    };
+
+    let platform = Arc::new(
+        FakePlatform::with_containers(Vec::new())
+            .with_facts(HostFacts {
+                hostname: "metrics-node".to_owned(),
+                cpu_count: 32,
+                memory_total_bytes: 16 * 1024 * 1024 * 1024,
+                disk_available_bytes: Some(250_000_000_000),
+                hardware: hardware.clone(),
+            })
+            .with_metrics(Some(sample.clone())),
+    );
+
+    let config = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "metrics-token".to_owned(),
+        node_id,
+        node_name: "metrics-node-1".to_owned(),
+        podman_socket: None,
+        data_root: temp.path().join("instances"),
+        archive_root: None,
+        interval_secs: 10,
+        ready_timeout_secs: 2,
+        once: true,
+    };
+
+    let client = no_proxy_client(&control_url, &config.agent_token);
+    run_agent(platform, config, client, std::future::pending())
+        .await
+        .expect("agent --once succeeds with metrics sample");
+
+    let captured = mock_state
+        .captured_heartbeats
+        .lock()
+        .expect("lock captured heartbeats")
+        .clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].heartbeat.node.hardware, hardware);
+    assert_eq!(captured[0].heartbeat.metrics, Some(sample));
 }

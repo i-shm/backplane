@@ -7,10 +7,11 @@ use backplane_control::error::StoreError;
 use backplane_domain::{
     AgentHeartbeat, CreateInstanceJobPayload, CreateInstanceRequest, DesktopStatus, HealthStatus,
     InstanceAction, InstanceActionJobPayload, InstanceId, InstanceProfile, InstanceState, JobKind,
-    JobResultRequest, JobResultStatus, JobStatus, NodeFacts, NodeStatus, OsFamily,
-    PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance,
-    RuntimeKind, SupportTier, UpdateInstanceJobPayload, UpdateInstanceRequest,
-    UpdateInstanceResourcesRequest, UpdateResourcesJobPayload,
+    JobResultRequest, JobResultStatus, JobStatus, NodeDisk, NodeFacts, NodeGpu, NodeGpuMetric,
+    NodeHardware, NodeMetricSample, NodeStatus, OsFamily, PlatformCapabilities, PortMapping,
+    RemoveInstanceRequest, RemoveMode, ReportedInstance, RuntimeKind, SupportTier,
+    UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
+    UpdateResourcesJobPayload,
 };
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
@@ -48,9 +49,11 @@ fn sample_heartbeat(
             podman_version: Some("4.9.3".to_owned()),
             agent_version: "0.1.0".to_owned(),
             labels: BTreeMap::new(),
+            hardware: NodeHardware::default(),
         },
         platform: sample_platform(),
         instances,
+        metrics: None,
     }
 }
 
@@ -1695,4 +1698,173 @@ async fn webapp_credentials_one_time_version_cache_and_live_resource_apply_store
         .await
         .expect("snapshot after ok apply");
     assert_eq!(snap_after_ok_apply.instances[0].revision, 2);
+}
+
+#[tokio::test]
+async fn persists_node_hardware_metrics_history_latest_metrics_and_prunes_old_samples() {
+    let (_dir, store) = temp_store().await;
+    let node_id = Uuid::new_v4();
+    let other_node_id = Uuid::new_v4();
+    let now = Utc::now();
+
+    assert!(
+        !store
+            .node_exists(node_id)
+            .await
+            .expect("check missing node")
+    );
+
+    let hardware = NodeHardware {
+        cpu_model: Some("Intel Xeon E-2388G".to_owned()),
+        physical_cores: Some(8),
+        kernel_version: Some("6.8.0-45-generic".to_owned()),
+        os_pretty_name: Some("Ubuntu 24.04.1 LTS".to_owned()),
+        swap_total_bytes: Some(4 * 1024 * 1024 * 1024),
+        disks: vec![NodeDisk {
+            mount: "/".to_owned(),
+            device: Some("/dev/nvme0n1p2".to_owned()),
+            total_bytes: 500 * 1024 * 1024 * 1024,
+            available_bytes: 300 * 1024 * 1024 * 1024,
+        }],
+        gpus: vec![NodeGpu {
+            index: 0,
+            name: "NVIDIA RTX 4090".to_owned(),
+            vendor: Some("NVIDIA".to_owned()),
+            memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            driver_version: Some("550.54.14".to_owned()),
+        }],
+    };
+
+    // Sample older than 7 days should be pruned when a newer sample arrives.
+    let stale_sample = NodeMetricSample {
+        sampled_at: now - Duration::days(8),
+        cpu_percent: 10.0,
+        load1: 0.2,
+        memory_used_bytes: 1_000,
+        memory_total_bytes: 16_000,
+        swap_used_bytes: 0,
+        swap_total_bytes: 4_000,
+        disk_used_bytes: 20_000,
+        disk_total_bytes: 50_000,
+        gpus: Vec::new(),
+    };
+    let sample_1 = NodeMetricSample {
+        sampled_at: now - Duration::minutes(10),
+        cpu_percent: 30.0,
+        load1: 1.1,
+        memory_used_bytes: 4_000,
+        memory_total_bytes: 16_000,
+        swap_used_bytes: 100,
+        swap_total_bytes: 4_000,
+        disk_used_bytes: 21_000,
+        disk_total_bytes: 50_000,
+        gpus: vec![NodeGpuMetric {
+            index: 0,
+            utilization_percent: Some(50.0),
+            memory_used_bytes: Some(6_000),
+            memory_total_bytes: Some(24_000),
+            temperature_c: Some(55.0),
+        }],
+    };
+    let sample_2 = NodeMetricSample {
+        sampled_at: now - Duration::minutes(1),
+        cpu_percent: 65.0,
+        load1: 2.4,
+        memory_used_bytes: 8_000,
+        memory_total_bytes: 16_000,
+        swap_used_bytes: 200,
+        swap_total_bytes: 4_000,
+        disk_used_bytes: 22_000,
+        disk_total_bytes: 50_000,
+        gpus: vec![NodeGpuMetric {
+            index: 0,
+            utilization_percent: Some(90.0),
+            memory_used_bytes: Some(12_000),
+            memory_total_bytes: Some(24_000),
+            temperature_c: Some(71.0),
+        }],
+    };
+
+    let mut hb_old = sample_heartbeat(node_id, "node-hw", Vec::new());
+    hb_old.node.hardware = hardware.clone();
+    hb_old.metrics = Some(stale_sample);
+    store
+        .upsert_heartbeat(&hb_old, now - Duration::days(8))
+        .await
+        .expect("upsert old sample");
+
+    let mut hb1 = sample_heartbeat(node_id, "node-hw", Vec::new());
+    hb1.node.hardware = hardware.clone();
+    hb1.metrics = Some(sample_1.clone());
+    store
+        .upsert_heartbeat(&hb1, now - Duration::minutes(10))
+        .await
+        .expect("upsert sample 1");
+
+    let mut hb2 = sample_heartbeat(node_id, "node-hw", Vec::new());
+    hb2.node.hardware = hardware.clone();
+    hb2.metrics = Some(sample_2.clone());
+    store
+        .upsert_heartbeat(&hb2, now)
+        .await
+        .expect("upsert sample 2");
+
+    // Second node without metrics keeps latest_metrics = None.
+    store
+        .upsert_heartbeat(
+            &sample_heartbeat(other_node_id, "node-no-metrics", Vec::new()),
+            now,
+        )
+        .await
+        .expect("upsert second node");
+
+    assert!(
+        store
+            .node_exists(node_id)
+            .await
+            .expect("check existing node")
+    );
+
+    let history = store
+        .node_metrics_since(node_id, now - Duration::days(30))
+        .await
+        .expect("query metrics history");
+    assert_eq!(history.len(), 2, "8-day-old sample must be pruned");
+    assert!((history[0].cpu_percent - 30.0).abs() < 1e-6);
+    assert!((history[1].cpu_percent - 65.0).abs() < 1e-6);
+    assert_eq!(history[1].gpus.len(), 1);
+    assert_eq!(history[1].gpus[0].temperature_c, Some(71.0));
+
+    let recent_only = store
+        .node_metrics_since(node_id, now - Duration::minutes(5))
+        .await
+        .expect("query recent metrics");
+    assert_eq!(recent_only.len(), 1);
+    assert!((recent_only[0].cpu_percent - 65.0).abs() < 1e-6);
+
+    let snap = store
+        .fleet_snapshot(now, Duration::seconds(DEFAULT_STALE_AFTER_SECS))
+        .await
+        .expect("fleet snapshot");
+    let hw_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .expect("hw node present");
+    assert_eq!(hw_node.hardware, hardware);
+    let latest = hw_node
+        .latest_metrics
+        .as_ref()
+        .expect("latest metrics present");
+    assert!((latest.cpu_percent - 65.0).abs() < 1e-6);
+    assert_eq!(latest.memory_used_bytes, 8_000);
+    assert_eq!(latest.gpus.len(), 1);
+
+    let plain_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == other_node_id)
+        .expect("second node present");
+    assert_eq!(plain_node.hardware, NodeHardware::default());
+    assert_eq!(plain_node.latest_metrics, None);
 }

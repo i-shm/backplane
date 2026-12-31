@@ -263,6 +263,8 @@ export function formatJobKind(kind: JobKind | null | undefined): string {
 			return t('job.kind.export');
 		case 'update_instance':
 			return t('job.kind.update');
+		case 'update_resources':
+			return t('job.kind.updateResources');
 		default:
 			return t('job.kind.generic');
 	}
@@ -601,4 +603,58 @@ export function summarizeFleetVersionDrift(
 		driftedCount,
 		latestVersion: latestSemver?.raw ?? null
 	};
+}
+
+/**
+ * Clamps a numeric percentage value to the `[0, 100]` range, returning `0` for non-finite inputs.
+ */
+export function clampPercent(value: number): number {
+	if (!Number.isFinite(value)) return 0;
+	return Math.min(100, Math.max(0, value));
+}
+
+/**
+ * Formats a `0..100` percentage value for display (e.g. `42.5%`), returning `—` when missing.
+ */
+export function formatPercent(
+	value: number | null | undefined,
+	options?: { maximumFractionDigits?: number; minimumFractionDigits?: number },
+	activeLocale?: Locale
+): string {
+	if (value === null || value === undefined || !Number.isFinite(value)) {
+		return '—';
+	}
+	const clamped = clampPercent(value);
+	const formatted = formatNumber(
+		clamped,
+		{
+			minimumFractionDigits: options?.minimumFractionDigits ?? 0,
+			maximumFractionDigits: options?.maximumFractionDigits ?? 1
+		},
+		activeLocale
+	);
+	return `${formatted}%`;
+}
+
+/**
+ * Computes a clamped `0..100` utilization percentage from `used / total`, returning `null`
+ * when either operand is missing, non-finite, negative, or `total <= 0`.
+ */
+export function ratioPercent(
+	used: number | null | undefined,
+	total: number | null | undefined
+): number | null {
+	if (
+		used === null ||
+		used === undefined ||
+		total === null ||
+		total === undefined ||
+		!Number.isFinite(used) ||
+		!Number.isFinite(total) ||
+		total <= 0 ||
+		used < 0
+	) {
+		return null;
+	}
+	return clampPercent((used / total) * 100);
 }

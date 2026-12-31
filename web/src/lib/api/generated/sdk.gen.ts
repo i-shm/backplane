@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
+import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetNodeMetricsData, GetNodeMetricsErrors, GetNodeMetricsResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -216,6 +216,15 @@ export const getJob = <ThrowOnError extends boolean = false>(options: Options<Ge
 export const getJobArtifact = <ThrowOnError extends boolean = false>(options: Options<GetJobArtifactData, ThrowOnError>): RequestResult<GetJobArtifactResponses, GetJobArtifactErrors, ThrowOnError> => (options.client ?? client).get<GetJobArtifactResponses, GetJobArtifactErrors, ThrowOnError>({
     security: [{ scheme: 'basic', type: 'http' }],
     url: '/api/v1/jobs/{id}/artifact',
+    ...options
+});
+
+/**
+ * Returns downsampled host utilization metrics for a node over the requested time window.
+ */
+export const getNodeMetrics = <ThrowOnError extends boolean = false>(options: Options<GetNodeMetricsData, ThrowOnError>): RequestResult<GetNodeMetricsResponses, GetNodeMetricsErrors, ThrowOnError> => (options.client ?? client).get<GetNodeMetricsResponses, GetNodeMetricsErrors, ThrowOnError>({
+    security: [{ scheme: 'basic', type: 'http' }],
+    url: '/api/v1/nodes/{id}/metrics',
     ...options
 });
 

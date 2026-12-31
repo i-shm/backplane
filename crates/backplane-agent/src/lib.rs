@@ -155,13 +155,14 @@ async fn collect_and_send_once_with_cache(
         sent_at: Utc::now(),
     };
 
-    let heartbeat = build_heartbeat(
+    let mut heartbeat = build_heartbeat(
         ctx,
         &facts,
         platform.capabilities(),
         Some(&runtime_version),
         &containers,
     );
+    heartbeat.metrics = platform.sample_metrics();
 
     let ack = client.send_heartbeat(&heartbeat).await?;
     let jobs_processed = ack.jobs.len();

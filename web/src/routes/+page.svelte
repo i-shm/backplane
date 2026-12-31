@@ -2,37 +2,28 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import AlertCircleIcon from '@lucide/svelte/icons/alert-circle';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
-	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
 	import { toast } from 'svelte-sonner';
 	import { formatApiError, isTerminalJobStatus } from '$lib/api/client';
 	import { getFleetOptions } from '$lib/api/generated/@tanstack/svelte-query.gen';
-	import type { InstanceSummary, JobSummary } from '$lib/api/generated/types.gen';
+	import type { JobSummary } from '$lib/api/generated/types.gen';
 	import Alert from '$lib/components/app/alert.svelte';
 	import Button from '$lib/components/app/button.svelte';
-	import FleetSummary from '$lib/components/app/fleet-summary.svelte';
-	import Panel from '$lib/components/app/panel.svelte';
 	import Skeleton from '$lib/components/app/skeleton.svelte';
 	import Spinner from '$lib/components/app/spinner.svelte';
 	import InstancesTable from '$lib/components/patterns/instances-table.svelte';
 	import JobStatusPanel from '$lib/components/patterns/job-status-panel.svelte';
 	import NodesTable from '$lib/components/patterns/nodes-table.svelte';
-	import { formatJobKind, formatNumber, summarizeFleetVersionDrift } from '$lib/format';
+	import { formatJobKind, formatNumber } from '$lib/format';
 	import { t } from '$lib/i18n';
 	import { fleetActiveJob } from '$lib/state/active-job.svelte';
-	import { fleetUi } from '$lib/state/fleet-ui.svelte';
 
-	const fleetQuery = createQuery(() => getFleetOptions());
+	const fleetQuery = createQuery(() => ({
+		...getFleetOptions(),
+		refetchInterval: 30_000
+	}));
 	const formattedError = $derived(fleetQuery.isError ? formatApiError(fleetQuery.error) : null);
-	const fleetDrift = $derived(
-		fleetQuery.data ? summarizeFleetVersionDrift(fleetQuery.data.instances) : null
-	);
 
 	const activeJob = $derived(fleetActiveJob.current);
-	let linkedInstance = $state<InstanceSummary | null>(null);
-
-	function handleRowJobStarted(job: JobSummary, instanceName: string) {
-		fleetActiveJob.set({ job, instanceName });
-	}
 
 	function handleJobChange(job: JobSummary) {
 		fleetActiveJob.updateJob(job);
@@ -70,7 +61,7 @@
 	<title>{t('title.fleet')}</title>
 </svelte:head>
 
-<div class="flex min-w-0 flex-col gap-4">
+<div class="flex min-w-0 flex-col gap-6">
 	{#if activeJob}
 		<JobStatusPanel
 			jobId={activeJob.job.id}
@@ -84,33 +75,57 @@
 		/>
 	{/if}
 
+	<div class="flex flex-wrap items-start justify-between gap-3">
+		<div class="flex min-w-0 flex-col gap-1">
+			<h1 class="text-2xl font-semibold tracking-tight text-foreground">
+				{t('fleet.heading')}
+			</h1>
+			{#if fleetQuery.data}
+				<p class="text-xs text-muted-foreground tabular-nums">
+					{t('fleet.summaryLine', {
+						online: formatNumber(fleetQuery.data.summary.online_nodes),
+						totalNodes: formatNumber(fleetQuery.data.summary.total_nodes),
+						running: formatNumber(fleetQuery.data.summary.running_instances),
+						totalInstances: formatNumber(fleetQuery.data.summary.total_instances)
+					})}
+				</p>
+			{:else if fleetQuery.isPending}
+				<Skeleton class="h-4 w-56" />
+			{/if}
+		</div>
+
+		<Button
+			variant="outline"
+			size="default"
+			disabled={fleetQuery.isFetching}
+			onclick={() => fleetQuery.refetch()}
+		>
+			{#if fleetQuery.isFetching}
+				<Spinner class="size-3.5" />
+			{:else}
+				<RefreshCwIcon class="size-3.5" />
+			{/if}
+			<span>{t('common.refresh')}</span>
+		</Button>
+	</div>
+
 	{#if fleetQuery.isPending}
-		<FleetSummary loading />
-
-		<Panel
-			kicker={t('bus.nodeRailKicker')}
-			title={t('fleet.loadingNodesTitle')}
-			description={t('fleet.loadingNodesDesc')}
-		>
-			<div class="grid grid-cols-1 gap-2 md:grid-cols-3">
-				<Skeleton class="h-24 w-full" />
-				<Skeleton class="h-24 w-full" />
-				<Skeleton class="h-24 w-full" />
+		<section class="flex flex-col gap-2.5">
+			<Skeleton class="h-4 w-20" />
+			<div class="grid gap-3 sm:grid-cols-2">
+				<Skeleton class="h-36 w-full" />
+				<Skeleton class="h-36 w-full" />
 			</div>
-		</Panel>
+		</section>
 
-		<Panel
-			kicker={t('bus.instanceBusKicker')}
-			title={t('fleet.loadingInstancesTitle')}
-			description={t('fleet.loadingInstancesDesc')}
-		>
-			<div class="flex flex-col gap-2">
+		<section class="flex flex-col gap-2.5">
+			<Skeleton class="h-4 w-24" />
+			<div class="flex flex-col gap-2 border border-border bg-card p-3">
+				<Skeleton class="h-7 w-full" />
 				<Skeleton class="h-8 w-full" />
-				<Skeleton class="h-10 w-full" />
-				<Skeleton class="h-10 w-full" />
-				<Skeleton class="h-10 w-full" />
+				<Skeleton class="h-8 w-full" />
 			</div>
-		</Panel>
+		</section>
 	{:else if fleetQuery.isError && formattedError}
 		<Alert
 			variant="destructive"
@@ -132,66 +147,10 @@
 			{/snippet}
 		</Alert>
 	{:else if fleetQuery.data}
-		<FleetSummary
-			summary={fleetQuery.data.summary}
-			instances={fleetQuery.data.instances}
-			driftedCount={fleetDrift?.driftedCount ?? 0}
-			generatedAt={fleetQuery.data.generated_at}
-		>
-			{#snippet actions()}
-				<Button
-					variant="outline"
-					size="xs"
-					class="min-h-8 font-mono text-[10px] uppercase tracking-[0.05em] sm:min-h-0 sm:h-6"
-					disabled={fleetQuery.isFetching}
-					onclick={() => fleetQuery.refetch()}
-				>
-					{#if fleetQuery.isFetching}
-						<Spinner class="size-3" />
-					{:else}
-						<RefreshCwIcon class="size-3" />
-					{/if}
-					<span>{t('common.refresh')}</span>
-				</Button>
-			{/snippet}
-		</FleetSummary>
-
-		{#if fleetDrift && fleetDrift.driftedCount > 0}
-			<Alert
-				title={t('runtime.drift.fleetAlertTitle', {
-					count: formatNumber(fleetDrift.driftedCount)
-				})}
-				description={fleetDrift.latestVersion
-					? t('runtime.drift.fleetAlertDesc', {
-							count: formatNumber(fleetDrift.driftedCount),
-							latest: fleetDrift.latestVersion
-						})
-					: t('runtime.drift.fleetAlertDescMixed', {
-							count: formatNumber(fleetDrift.driftedCount)
-						})}
-			>
-				{#snippet icon()}
-					<TriangleAlertIcon />
-				{/snippet}
-			</Alert>
-		{/if}
-
-		<!-- Node Bus Rails -->
-		<NodesTable
-			nodes={fleetQuery.data.nodes}
-			instances={fleetQuery.data.instances}
-			selectedNodeId={fleetUi.selectedNodeId}
-			linkedNodeId={linkedInstance?.node_id ?? null}
-			linkedInstanceName={linkedInstance?.name ?? null}
-			onSelectNode={(nodeId) => fleetUi.toggleNodeSelection(nodeId)}
-		/>
-
-		<!-- Docked Instance Bus -->
+		<NodesTable nodes={fleetQuery.data.nodes} />
 		<InstancesTable
 			instances={fleetQuery.data.instances}
 			nodes={fleetQuery.data.nodes}
-			onJobStarted={handleRowJobStarted}
-			onActiveInstanceChange={(inst) => (linkedInstance = inst)}
 		/>
 	{/if}
 </div>

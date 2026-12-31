@@ -9,7 +9,6 @@
 		NodeStatus,
 		SupportTier
 	} from '$lib/api/generated/types.gen';
-	import StatusLed from '$lib/components/app/status-led.svelte';
 	import {
 		formatDesktopStatus,
 		formatHealthStatus,
@@ -47,63 +46,41 @@
 		(): {
 			label: string;
 			tone: SemanticTone;
-			led?: boolean;
-			pulse?: boolean;
 			title?: string;
 		} => {
 			switch (props.kind) {
 				case 'node':
 					switch (props.value) {
 						case 'online':
-							return { label: formatNodeStatus(props.value), tone: 'ok', led: true, pulse: true };
+							return { label: formatNodeStatus(props.value), tone: 'ok' };
 						case 'degraded':
-							return { label: formatNodeStatus(props.value), tone: 'warn', led: true, pulse: true };
+							return { label: formatNodeStatus(props.value), tone: 'warn' };
 						case 'offline':
-							return { label: formatNodeStatus(props.value), tone: 'error', led: true };
+							return { label: formatNodeStatus(props.value), tone: 'error' };
 					}
 				case 'instance':
 					switch (props.value) {
 						case 'running':
-							return {
-								label: formatInstanceState(props.value),
-								tone: 'ok',
-								led: true,
-								pulse: true
-							};
+							return { label: formatInstanceState(props.value), tone: 'ok' };
 						case 'pending':
-							return { label: formatInstanceState(props.value), tone: 'muted', led: true };
+							return { label: formatInstanceState(props.value), tone: 'muted' };
 						case 'provisioning':
-							return {
-								label: formatInstanceState(props.value),
-								tone: 'warn',
-								led: true,
-								pulse: true
-							};
+							return { label: formatInstanceState(props.value), tone: 'warn' };
 						case 'degraded':
-							return {
-								label: formatInstanceState(props.value),
-								tone: 'warn',
-								led: true,
-								pulse: true
-							};
+							return { label: formatInstanceState(props.value), tone: 'warn' };
 						case 'stopped':
-							return { label: formatInstanceState(props.value), tone: 'muted', led: true };
+							return { label: formatInstanceState(props.value), tone: 'muted' };
 						case 'failed':
-							return { label: formatInstanceState(props.value), tone: 'error', led: true };
+							return { label: formatInstanceState(props.value), tone: 'error' };
 						case 'deleting':
-							return {
-								label: formatInstanceState(props.value),
-								tone: 'warn',
-								led: true,
-								pulse: true
-							};
+							return { label: formatInstanceState(props.value), tone: 'warn' };
 					}
 				case 'health':
 					switch (props.value) {
 						case 'healthy':
-							return { label: formatHealthStatus(props.value), tone: 'ok', led: true };
+							return { label: formatHealthStatus(props.value), tone: 'ok' };
 						case 'unhealthy':
-							return { label: formatHealthStatus(props.value), tone: 'error', led: true };
+							return { label: formatHealthStatus(props.value), tone: 'error' };
 						case 'unknown':
 							return { label: formatHealthStatus(props.value), tone: 'muted' };
 					}
@@ -119,13 +96,13 @@
 				case 'job':
 					switch (props.value) {
 						case 'pending':
-							return { label: formatJobStatus(props.value), tone: 'muted', led: true, pulse: true };
+							return { label: formatJobStatus(props.value), tone: 'muted' };
 						case 'running':
-							return { label: formatJobStatus(props.value), tone: 'warn', led: true, pulse: true };
+							return { label: formatJobStatus(props.value), tone: 'warn' };
 						case 'succeeded':
-							return { label: formatJobStatus(props.value), tone: 'ok', led: true };
+							return { label: formatJobStatus(props.value), tone: 'ok' };
 						case 'failed':
-							return { label: formatJobStatus(props.value), tone: 'error', led: true };
+							return { label: formatJobStatus(props.value), tone: 'error' };
 					}
 				case 'managed':
 					return props.value
@@ -133,9 +110,7 @@
 						: { label: t('status.ownership.discovered'), tone: 'muted' };
 				case 'profile':
 					return {
-						label: t('bus.profileTag', {
-							profile: formatInstanceProfile(props.value).toUpperCase()
-						}),
+						label: formatInstanceProfile(props.value),
 						tone: props.value === 'desktop' ? 'cyan' : 'muted'
 					};
 				case 'desktop': {
@@ -150,13 +125,11 @@
 					return {
 						label: props.compact ? formatted.shortLabel : formatted.label,
 						tone: formatted.tone === 'ok' ? 'cyan' : formatted.tone,
-						led: formatted.tone === 'ok' || formatted.tone === 'warn',
-						pulse: formatted.tone === 'ok',
 						title: tooltipParts.join(' · ')
 					};
 				}
 				case 'drift':
-					return { label: t('runtime.drift.badge'), tone: 'warn', led: true };
+					return { label: t('runtime.drift.badge'), tone: 'warn' };
 			}
 		}
 	);
@@ -181,13 +154,10 @@
 	variant="outline"
 	title={props.title ?? resolved.title}
 	class={cn(
-		'h-5 gap-1.5 rounded-none border px-1.5 py-0 font-mono text-[10px] font-medium uppercase tracking-[0.04em] tabular-nums',
+		'h-5 rounded-none border px-1.5 py-0 text-[11px] font-medium tabular-nums',
 		toneClass,
 		props.class
 	)}
 >
-	{#if resolved.led}
-		<StatusLed tone={resolved.tone} pulse={Boolean(resolved.pulse)} size="xs" />
-	{/if}
 	<span>{resolved.label}</span>
 </UiBadge>

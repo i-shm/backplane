@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use backplane_domain::{OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
+use backplane_domain::{NodeHardware, OsFamily, PlatformCapabilities, RuntimeKind, SupportTier};
 
 use crate::error::PlatformError;
 use crate::podman::PodmanRuntime;
@@ -140,6 +140,7 @@ impl SystemProbe for MacosSystemProbe {
             cpu_count: default_cpu_count(),
             memory_total_bytes: 0,
             disk_available_bytes: None,
+            hardware: NodeHardware::default(),
         })
     }
 }

@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::{Component, PathBuf};
 
 use backplane_domain::{
-    HealthStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, PortMapping,
-    RuntimeKind, validate_host_port, validate_instance_name,
+    HealthStatus, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID,
+    NodeHardware, PortMapping, RuntimeKind, validate_host_port, validate_instance_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -479,6 +479,9 @@ pub struct HostFacts {
     /// Available disk bytes if probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_available_bytes: Option<u64>,
+    /// Static host hardware, OS, disk, and GPU inventory.
+    #[serde(default)]
+    pub hardware: NodeHardware,
 }
 
 /// Platform-conventional directory layout and runtime endpoint.

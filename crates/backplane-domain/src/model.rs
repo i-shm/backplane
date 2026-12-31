@@ -83,6 +83,123 @@ pub struct PortMapping {
     pub protocol: String,
 }
 
+/// Mounted host filesystem capacity reported in [`NodeHardware`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+pub struct NodeDisk {
+    /// Filesystem mount point (for example `/` or `/data`).
+    pub mount: String,
+    /// Optional underlying block device or filesystem source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Total filesystem capacity in bytes.
+    pub total_bytes: u64,
+    /// Available filesystem capacity in bytes.
+    pub available_bytes: u64,
+}
+
+/// Static GPU hardware descriptor reported in [`NodeHardware`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NodeGpu {
+    /// Zero-based GPU index within the host's discovered GPU list.
+    pub index: u32,
+    /// Human-readable GPU product name.
+    pub name: String,
+    /// Optional hardware vendor label (for example `NVIDIA`, `AMD`, `Intel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// Optional total GPU VRAM in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_bytes: Option<u64>,
+    /// Optional GPU driver version string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+}
+
+/// Static host hardware, OS, disk, and GPU inventory reported by a node agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+pub struct NodeHardware {
+    /// Optional CPU model name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
+    /// Optional count of physical CPU cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_cores: Option<u32>,
+    /// Optional OS kernel release version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<String>,
+    /// Optional human-readable OS distribution name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_pretty_name: Option<String>,
+    /// Optional total swap capacity in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_total_bytes: Option<u64>,
+    /// Mounted real filesystems discovered on the host.
+    #[serde(default)]
+    pub disks: Vec<NodeDisk>,
+    /// Display or compute GPUs discovered on the host.
+    #[serde(default)]
+    pub gpus: Vec<NodeGpu>,
+}
+
+/// Per-GPU utilization, memory, and temperature point in a [`NodeMetricSample`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NodeGpuMetric {
+    /// Zero-based GPU index matching [`NodeGpu::index`].
+    pub index: u32,
+    /// Optional GPU compute utilization percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_percent: Option<f64>,
+    /// Optional used GPU VRAM in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_bytes: Option<u64>,
+    /// Optional total GPU VRAM in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_bytes: Option<u64>,
+    /// Optional GPU core temperature in degrees Celsius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<f64>,
+}
+
+/// Point-in-time host utilization sample emitted periodically by a node agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NodeMetricSample {
+    /// UTC timestamp when the metric sample was captured (or bucket start when downsampled).
+    pub sampled_at: DateTime<Utc>,
+    /// Host CPU utilization percentage over the sampling interval (`0..=100`).
+    pub cpu_percent: f64,
+    /// One-minute load average reported by the host.
+    pub load1: f64,
+    /// Used physical memory in bytes.
+    pub memory_used_bytes: u64,
+    /// Total physical memory in bytes.
+    pub memory_total_bytes: u64,
+    /// Used swap space in bytes.
+    pub swap_used_bytes: u64,
+    /// Total swap space in bytes.
+    pub swap_total_bytes: u64,
+    /// Summed used bytes across discovered real host filesystems.
+    pub disk_used_bytes: u64,
+    /// Summed total bytes across discovered real host filesystems.
+    pub disk_total_bytes: u64,
+    /// Optional per-GPU utilization samples.
+    #[serde(default)]
+    pub gpus: Vec<NodeGpuMetric>,
+}
+
+/// Time-series host metrics response returned by `GET /api/v1/nodes/{id}/metrics`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NodeMetricsResponse {
+    /// Identifier of the queried node.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Canonical time range string (for example `1h`, `6h`, `24h`, `7d`).
+    pub range: String,
+    /// Downsampling bucket width in seconds.
+    pub bucket_seconds: u32,
+    /// Chronologically sorted metric samples within the requested range.
+    pub samples: Vec<NodeMetricSample>,
+}
+
 /// Host capacity and agent metadata reported in a heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct NodeFacts {
@@ -103,6 +220,9 @@ pub struct NodeFacts {
     /// Deterministic key-value labels attached to the node.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Static host hardware, OS, disk, and GPU inventory.
+    #[serde(default)]
+    pub hardware: NodeHardware,
 }
 
 /// Observed desktop and computer-use runtime availability for an instance.
@@ -222,7 +342,7 @@ impl From<ReportedContainer> for ReportedInstance {
 }
 
 /// Heartbeat payload sent periodically by `backplane-agent` to `backplane-control`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AgentHeartbeat {
     /// Stable node UUID.
     #[schema(value_type = String, format = Uuid)]
@@ -236,10 +356,13 @@ pub struct AgentHeartbeat {
     /// Discovered Hermes instances running on this node.
     #[serde(default)]
     pub instances: Vec<ReportedInstance>,
+    /// Optional per-minute host utilization sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<NodeMetricSample>,
 }
 
 /// Node inventory item exposed by `GET /api/v1/fleet`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct NodeSummary {
     /// Stable node UUID.
     #[schema(value_type = String, format = Uuid)]
@@ -265,6 +388,12 @@ pub struct NodeSummary {
     /// Reported platform capability block, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<PlatformCapabilities>,
+    /// Static host hardware, OS, disk, and GPU inventory.
+    #[serde(default)]
+    pub hardware: NodeHardware,
+    /// Most recent host utilization sample recorded for this node, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_metrics: Option<NodeMetricSample>,
 }
 
 /// Instance inventory item exposed by `GET /api/v1/fleet`.
@@ -357,7 +486,7 @@ pub struct FleetSummary {
 }
 
 /// Read-only fleet snapshot returned by `GET /api/v1/fleet`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct FleetSnapshot {
     /// UTC timestamp when the snapshot was assembled.
     pub generated_at: DateTime<Utc>,
@@ -463,6 +592,46 @@ mod tests {
             limitations: Vec::new(),
         };
 
+        let hardware = NodeHardware {
+            cpu_model: Some("AMD EPYC 7763".to_owned()),
+            physical_cores: Some(4),
+            kernel_version: Some("6.8.0-45-generic".to_owned()),
+            os_pretty_name: Some("Ubuntu 24.04.1 LTS".to_owned()),
+            swap_total_bytes: Some(4 * 1024 * 1024 * 1024),
+            disks: vec![NodeDisk {
+                mount: "/".to_owned(),
+                device: Some("/dev/nvme0n1p2".to_owned()),
+                total_bytes: 500 * 1024 * 1024 * 1024,
+                available_bytes: 200 * 1024 * 1024 * 1024,
+            }],
+            gpus: vec![NodeGpu {
+                index: 0,
+                name: "NVIDIA GeForce RTX 4090".to_owned(),
+                vendor: Some("NVIDIA".to_owned()),
+                memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+                driver_version: Some("550.54.14".to_owned()),
+            }],
+        };
+
+        let sample = NodeMetricSample {
+            sampled_at: now,
+            cpu_percent: 37.5,
+            load1: 1.25,
+            memory_used_bytes: 6 * 1024 * 1024 * 1024,
+            memory_total_bytes: 16 * 1024 * 1024 * 1024,
+            swap_used_bytes: 512 * 1024 * 1024,
+            swap_total_bytes: 4 * 1024 * 1024 * 1024,
+            disk_used_bytes: 300 * 1024 * 1024 * 1024,
+            disk_total_bytes: 500 * 1024 * 1024 * 1024,
+            gpus: vec![NodeGpuMetric {
+                index: 0,
+                utilization_percent: Some(45.0),
+                memory_used_bytes: Some(4 * 1024 * 1024 * 1024),
+                memory_total_bytes: Some(24 * 1024 * 1024 * 1024),
+                temperature_c: Some(61.0),
+            }],
+        };
+
         let heartbeat = AgentHeartbeat {
             node_id,
             sent_at: now,
@@ -474,6 +643,7 @@ mod tests {
                 podman_version: Some("4.9.3".to_owned()),
                 agent_version: "0.1.0".to_owned(),
                 labels: BTreeMap::from([("region".to_owned(), "cn-east".to_owned())]),
+                hardware: hardware.clone(),
             },
             platform: platform.clone(),
             instances: vec![ReportedInstance {
@@ -490,6 +660,7 @@ mod tests {
                 profile: Some(InstanceProfile::Headless),
                 desktop_status: None,
             }],
+            metrics: Some(sample.clone()),
         };
 
         let hb_json = serde_json::to_string(&heartbeat).expect("serialize AgentHeartbeat");
@@ -518,6 +689,8 @@ mod tests {
                 podman_version: Some("4.9.3".to_owned()),
                 agent_version: "0.1.0".to_owned(),
                 platform: Some(platform),
+                hardware,
+                latest_metrics: Some(sample.clone()),
             }],
             instances: vec![InstanceSummary {
                 id: InstanceId::deterministic(node_id, "hermes-alice"),
@@ -547,6 +720,59 @@ mod tests {
         let snap_back: FleetSnapshot =
             serde_json::from_str(&snap_json).expect("deserialize FleetSnapshot");
         assert_eq!(snap_back, snapshot);
+
+        let metrics_resp = NodeMetricsResponse {
+            node_id,
+            range: "24h".to_owned(),
+            bucket_seconds: 300,
+            samples: vec![sample],
+        };
+        let resp_json = serde_json::to_string(&metrics_resp).expect("serialize metrics response");
+        let resp_back: NodeMetricsResponse =
+            serde_json::from_str(&resp_json).expect("deserialize metrics response");
+        assert_eq!(resp_back, metrics_resp);
+    }
+
+    #[test]
+    fn legacy_heartbeat_and_node_summary_deserialize_without_hardware_or_metrics() {
+        let now = Utc::now();
+        let node_id = Uuid::nil();
+
+        let legacy_hb_json = serde_json::json!({
+            "node_id": node_id,
+            "sent_at": now,
+            "node": {
+                "name": "legacy-node",
+                "cpu_count": 4,
+                "memory_total_bytes": 8589934592u64,
+                "agent_version": "0.1.0"
+            },
+            "platform": {
+                "os": "linux",
+                "arch": "x86_64",
+                "tier": "tier1",
+                "service_manager": "systemd-user",
+                "ingress_kind": "cloudflared"
+            }
+        });
+        let legacy_hb: AgentHeartbeat =
+            serde_json::from_value(legacy_hb_json).expect("deserialize legacy AgentHeartbeat");
+        assert_eq!(legacy_hb.node.hardware, NodeHardware::default());
+        assert_eq!(legacy_hb.metrics, None);
+
+        let legacy_node_json = serde_json::json!({
+            "id": node_id,
+            "name": "legacy-node",
+            "status": "online",
+            "last_seen_at": now,
+            "cpu_count": 4,
+            "memory_total_bytes": 8589934592u64,
+            "agent_version": "0.1.0"
+        });
+        let legacy_node: NodeSummary =
+            serde_json::from_value(legacy_node_json).expect("deserialize legacy NodeSummary");
+        assert_eq!(legacy_node.hardware, NodeHardware::default());
+        assert_eq!(legacy_node.latest_metrics, None);
     }
 
     #[test]
@@ -588,11 +814,17 @@ mod tests {
         AgentHeartbeat::schemas(&mut schemas);
         NodeSummary::schemas(&mut schemas);
         InstanceSummary::schemas(&mut schemas);
+        NodeMetricsResponse::schemas(&mut schemas);
 
         for (type_name, schema, field_name) in [
             ("AgentHeartbeat", AgentHeartbeat::schema(), "node_id"),
             ("NodeSummary", NodeSummary::schema(), "id"),
             ("InstanceSummary", InstanceSummary::schema(), "node_id"),
+            (
+                "NodeMetricsResponse",
+                NodeMetricsResponse::schema(),
+                "node_id",
+            ),
         ] {
             let value = serde_json::to_value(schema).expect("serialize OpenAPI schema");
             let field = &value["properties"][field_name];
