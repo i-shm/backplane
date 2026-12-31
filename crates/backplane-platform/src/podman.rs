@@ -793,15 +793,29 @@ struct RawExecInspectResponse {
 }
 
 #[derive(Debug, Serialize)]
+struct CompatUpdateContainerMemory {
+    limit: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CompatUpdateContainerCpu {
+    period: u64,
+    quota: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct CompatUpdateContainerPids {
+    limit: i64,
+}
+
+#[derive(Debug, Serialize)]
 struct CompatUpdateContainerRequest {
-    #[serde(rename = "Memory", skip_serializing_if = "Option::is_none")]
-    memory: Option<u64>,
-    #[serde(rename = "CpuPeriod", skip_serializing_if = "Option::is_none")]
-    cpu_period: Option<u64>,
-    #[serde(rename = "CpuQuota", skip_serializing_if = "Option::is_none")]
-    cpu_quota: Option<i64>,
-    #[serde(rename = "PidsLimit", skip_serializing_if = "Option::is_none")]
-    pids_limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<CompatUpdateContainerMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu: Option<CompatUpdateContainerCpu>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pids: Option<CompatUpdateContainerPids>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -942,10 +956,16 @@ pub(crate) fn build_update_container_resources_body(
     }
     let (cpu_period, cpu_quota) = cpus_to_period_and_quota(spec.cpus)?;
     let body = CompatUpdateContainerRequest {
-        memory: spec.memory_bytes,
-        cpu_period,
-        cpu_quota,
-        pids_limit: spec.pids_limit,
+        memory: spec
+            .memory_bytes
+            .map(|limit| CompatUpdateContainerMemory { limit }),
+        cpu: match (cpu_period, cpu_quota) {
+            (Some(period), Some(quota)) => Some(CompatUpdateContainerCpu { period, quota }),
+            _ => None,
+        },
+        pids: spec
+            .pids_limit
+            .map(|limit| CompatUpdateContainerPids { limit }),
     };
     serde_json::to_vec(&body).map_err(|err| PlatformError::InvalidSpec {
         reason: format!("failed to serialize container update body: {err}"),
