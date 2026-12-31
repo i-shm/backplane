@@ -418,6 +418,10 @@ export type InstanceSummary = {
      * Optional Hermes/image semantic version reported by the node agent.
      */
     version?: string | null;
+    /**
+     * True when reported version differs from the desired spec image version.
+     */
+    version_drift?: boolean | null;
 };
 
 /**

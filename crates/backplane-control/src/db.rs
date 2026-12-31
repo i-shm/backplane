@@ -545,6 +545,7 @@ impl Store {
             managed: true,
             profile: spec.profile,
             version: None,
+            version_drift: None,
             image_digest: None,
             image_created_at: None,
             desktop_status: None,
@@ -2153,6 +2154,11 @@ fn decode_instance_summary(
     let profile_raw: Option<String> = row.try_get("profile")?;
     let profile = resolve_instance_profile(profile_raw.as_deref(), spec_raw.as_deref());
     let version: Option<String> = row.try_get("version")?;
+    let expected_version = spec_raw.as_deref().and_then(expected_version_from_spec);
+    let version_drift = version
+        .as_deref()
+        .zip(expected_version.as_deref())
+        .map(|(actual, expected)| actual != expected);
     let image_digest: Option<String> = row.try_get("image_digest")?;
     let image_created_at: Option<String> = row.try_get("image_created_at")?;
     let desktop_status_raw: Option<String> = row.try_get("desktop_status_json")?;
@@ -2184,6 +2190,7 @@ fn decode_instance_summary(
         managed: managed_i64 != 0,
         profile,
         version,
+        version_drift,
         image_digest,
         image_created_at,
         desktop_status,
@@ -2340,4 +2347,21 @@ fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, StoreError> {
         .map_err(|err| StoreError::CorruptedRecord {
             message: format!("invalid RFC3339 timestamp '{raw}': {err}"),
         })
+}
+
+fn expected_version_from_spec(spec_raw: &str) -> Option<String> {
+    let spec: serde_json::Value = serde_json::from_str(spec_raw).ok()?;
+    let image = spec.get("image")?.as_str()?;
+    let tag = image.rsplit('/').next()?.split(':').nth(1)?;
+    let start = tag.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = tag[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let trimmed = digits.trim_matches('.');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }

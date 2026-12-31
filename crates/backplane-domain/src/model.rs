@@ -301,6 +301,9 @@ pub struct InstanceSummary {
     /// Optional Hermes/image semantic version reported by the node agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// True when reported version differs from the desired spec image version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_drift: Option<bool>,
     /// Optional OCI image digest reported by the node agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
@@ -529,6 +532,7 @@ mod tests {
                 managed: false,
                 profile: InstanceProfile::Headless,
                 version: Some("1.2.0".to_owned()),
+                version_drift: None,
                 image_digest: Some("sha256:112233".to_owned()),
                 image_created_at: Some("2026-12-28T00:00:00Z".to_owned()),
                 desktop_status: None,

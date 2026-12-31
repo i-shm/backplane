@@ -1715,6 +1715,13 @@
               "null"
             ],
             "description": "Optional Hermes/image semantic version reported by the node agent."
+          },
+          "version_drift": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True when reported version differs from the desired spec image version."
           }
         }
       },
