@@ -159,11 +159,33 @@
 		}
 	}
 
+	const SHORT_SPAN_MS = 10 * 60_000;
+
+	const includeAxisSeconds = $derived.by((): boolean => {
+		if (chartRows.length === 0) return false;
+		let minTime = Infinity;
+		let maxTime = -Infinity;
+		for (const row of chartRows) {
+			const time = row.time.getTime();
+			if (time < minTime) minTime = time;
+			if (time > maxTime) maxTime = time;
+		}
+		return maxTime - minTime < SHORT_SPAN_MS;
+	});
+
 	function formatAxisTick(value: unknown): string {
 		const date = value instanceof Date ? value : new Date(String(value));
 		if (Number.isNaN(date.getTime())) return '';
 		const loc = getLocale();
 		try {
+			if (includeAxisSeconds) {
+				return new Intl.DateTimeFormat(loc, {
+					hour: '2-digit',
+					minute: '2-digit',
+					second: '2-digit',
+					hour12: false
+				}).format(date);
+			}
 			if (range === '7d') {
 				return new Intl.DateTimeFormat(loc, {
 					month: 'short',
@@ -176,7 +198,9 @@
 				hour12: false
 			}).format(date);
 		} catch {
-			return date.toISOString().slice(11, 16);
+			return includeAxisSeconds
+				? date.toISOString().slice(11, 19)
+				: date.toISOString().slice(11, 16);
 		}
 	}
 
