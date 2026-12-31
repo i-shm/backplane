@@ -430,7 +430,7 @@ impl ContainerRuntime for PodmanRuntime {
         }
         let target_id = validate_container_id(&inspected.id)?;
         let payload = build_update_container_resources_body(spec)?;
-        let path = format!("/v4.0.0/containers/{target_id}/update");
+        let path = format!("/v4.0.0/libpod/containers/{target_id}/update");
         let (status, body) = self
             .request_bytes(hyper::Method::POST, &path, Some(payload))
             .await?;
