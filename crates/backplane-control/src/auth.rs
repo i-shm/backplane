@@ -79,6 +79,7 @@ pub struct AgentAuthContext {
 type AgentNonceKey = (NodeId, String);
 type AgentNonceMap = HashMap<AgentNonceKey, DateTime<Utc>>;
 
+/// In-memory replay cache for signed per-node agent requests.
 #[derive(Debug, Clone)]
 pub struct AgentNonceCache {
     ttl: Duration,
