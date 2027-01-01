@@ -53,12 +53,19 @@ impl Modify for SecurityAddon {
             ),
         );
         components.add_security_scheme(
+            "agentHmac",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                "X-Backplane-Signature",
+                "Per-node agent HMAC-SHA256 authentication headers: X-Backplane-Node (node UUID), X-Backplane-Timestamp (Unix secs, ±60s), X-Backplane-Nonce (unique replay nonce, TTL >= 120s), and X-Backplane-Signature = hex(HMAC-SHA256(sha256_hex(secret), METHOD\\nPATH_AND_QUERY\\nTIMESTAMP\\nNONCE\\nSHA256_HEX(BODY)))",
+            ))),
+        );
+        components.add_security_scheme(
             "bearerAuth",
             SecurityScheme::Http(
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
-                        "HTTP Bearer token authentication for node agent heartbeats and job results",
+                        "Legacy global HTTP Bearer token fallback for node agent heartbeats and job results (controlled by BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN)",
                     ))
                     .build(),
             ),
@@ -80,6 +87,10 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
         .routes(routes!(crate::routes::jobs::post_job_result))
         .routes(routes!(crate::routes::fleet::get_fleet))
         .routes(routes!(crate::routes::nodes::get_node_metrics))
+        .routes(routes!(crate::routes::nodes::get_node_credentials))
+        .routes(routes!(crate::routes::nodes::post_node_credentials))
+        .routes(routes!(crate::routes::nodes::post_rotate_node_credentials))
+        .routes(routes!(crate::routes::nodes::delete_node_credentials))
         .routes(routes!(crate::routes::instances::post_instance))
         .routes(routes!(crate::routes::instances::post_instance_action))
         .routes(routes!(crate::routes::instances::post_instance_remove))
@@ -129,6 +140,8 @@ mod tests {
         assert!(paths.contains_key("/api/v1/audit"));
         assert!(paths.contains_key("/api/v1/fleet"));
         assert!(paths.contains_key("/api/v1/nodes/{id}/metrics"));
+        assert!(paths.contains_key("/api/v1/nodes/{id}/credentials"));
+        assert!(paths.contains_key("/api/v1/nodes/{id}/credentials/rotate"));
         assert!(paths.contains_key("/api/v1/instances"));
         assert!(paths.contains_key("/api/v1/instances/{id}/actions"));
         assert!(paths.contains_key("/api/v1/instances/{id}/remove"));
@@ -152,6 +165,11 @@ mod tests {
             "AuditEvent",
             "AuditOutcome",
             "AuditLogResponse",
+            "NodeCredentialStatus",
+            "NodeCredentialSummary",
+            "NodeCredentialIssuedResponse",
+            "NodeCredentialsListResponse",
+            "RevokeNodeCredentialsResponse",
             "CreateInstanceRequest",
             "CreateInstanceResponse",
             "InstanceActionRequest",
@@ -191,6 +209,7 @@ mod tests {
             .expect("securitySchemes object");
         assert!(schemes.contains_key("sessionCookie"));
         assert!(schemes.contains_key("basicAuth"));
+        assert!(schemes.contains_key("agentHmac"));
         assert!(schemes.contains_key("bearerAuth"));
     }
 }

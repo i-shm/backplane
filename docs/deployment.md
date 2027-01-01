@@ -53,6 +53,8 @@ BACKPLANE_DATABASE_URL=sqlite:///home/somhairle/backplane/data/backplane.db
 BACKPLANE_ADMIN_USER=admin
 BACKPLANE_ADMIN_PASSWORD=<random>
 BACKPLANE_AGENT_TOKEN=<random>
+# Set to false after migrating all nodes to per-node HMAC credentials:
+BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN=true
 BACKPLANE_ARCHIVE_ROOT=/home/somhairle/backplane/data/archives
 ```
 
@@ -60,6 +62,9 @@ BACKPLANE_ARCHIVE_ROOT=/home/somhairle/backplane/data/archives
 
 ```dotenv
 BACKPLANE_CONTROL_URL=http://127.0.0.1:8787
+# Preferred (Phase 2 per-node HMAC credential minted via POST /api/v1/nodes/{id}/credentials):
+# BACKPLANE_AGENT_SECRET=<one-time per-node token>   # also accepts AGENT_SECRET
+# Legacy shared Bearer fallback (used only when BACKPLANE_AGENT_SECRET / AGENT_SECRET is unset):
 BACKPLANE_AGENT_TOKEN=<same token as control plane>
 BACKPLANE_NODE_ID=<uuid>
 BACKPLANE_NODE_NAME=pangolin
@@ -68,6 +73,17 @@ BACKPLANE_DATA_ROOT=/home/somhairle/backplane/data/instances
 BACKPLANE_ARCHIVE_ROOT=/home/somhairle/backplane/data/archives
 BACKPLANE_INTERVAL_SECS=15
 ```
+
+### Migrating a node to per-node HMAC credentials
+
+1. As an `owner`, mint a per-node secret (returned **once**; only its SHA-256 hash is stored in SQLite):
+   ```bash
+   curl -fsS -X POST -u "$BACKPLANE_ADMIN_USER:$BACKPLANE_ADMIN_PASSWORD" \
+     "http://127.0.0.1:8787/api/v1/nodes/${NODE_ID}/credentials"
+   ```
+2. Place the returned `token` into `agent.env` (`0600`) as `BACKPLANE_AGENT_SECRET=<token>` (or `AGENT_SECRET=<token>`), remove `BACKPLANE_AGENT_TOKEN`, and restart `backplane-agent.service`.
+3. Verify the node stays `online` and `GET /api/v1/nodes/${NODE_ID}/credentials` shows `last_used_at` populated (without exposing any secret).
+4. Once all nodes use per-node credentials, set `BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN=false` in `backplane.env` and restart `backplane-control.service`. Rotate credentials anytime with `POST /api/v1/nodes/${NODE_ID}/credentials/rotate` or revoke immediately with `DELETE /api/v1/nodes/${NODE_ID}/credentials`.
 
 In the single-node pilot, `backplane-control` and `backplane-agent` share `BACKPLANE_ARCHIVE_ROOT` on the local filesystem (defaulting to `<data_root>/../archives`). Multi-node artifact upload from remote agents is tracked as future work. Exported ZIP archives prefer executing a Python 3 `zipfile` script inside the running managed container so rootless subuid-owned files (including `.env` and other secrets/credentials) are captured completely; when the container is stopped or unavailable, the agent falls back to host-side ZIP creation and reports `partial: true` and `skipped_unreadable` in the job result if permission errors skip unreadable entries. Always protect archive storage and downloads accordingly.
 

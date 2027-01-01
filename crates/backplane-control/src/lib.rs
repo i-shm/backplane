@@ -18,7 +18,9 @@ use tower_http::trace::TraceLayer;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes as utoipa_routes;
 
-use crate::auth::{LoginRateLimiter, SESSION_ABSOLUTE_TTL_SECS, SESSION_IDLE_TTL_SECS};
+use crate::auth::{
+    AgentNonceCache, LoginRateLimiter, SESSION_ABSOLUTE_TTL_SECS, SESSION_IDLE_TTL_SECS,
+};
 use crate::config::{AuthConfig, ConfiguredUser, DEFAULT_ARCHIVE_ROOT};
 use crate::db::{AuditEventInput, DEFAULT_STALE_AFTER_SECS, Store};
 
@@ -33,6 +35,11 @@ pub struct AppState {
     pub users: Vec<ConfiguredUser>,
     /// Whether legacy HTTP Basic authentication fallback is accepted alongside session cookies.
     pub allow_basic_auth: bool,
+    /// Whether legacy shared global Bearer token (`BACKPLANE_AGENT_TOKEN`) is accepted alongside
+    /// per-node HMAC credentials on `/api/v1/agents/*`.
+    pub allow_legacy_agent_token: bool,
+    /// In-memory per-node nonce replay cache for signed `/api/v1/agents/*` requests (TTL >= 120s).
+    pub agent_nonce_cache: AgentNonceCache,
     /// In-memory per-(IP, username) login rate limiter and lockout state.
     pub login_limiter: LoginRateLimiter,
     /// Absolute session lifetime (defaults to 12 hours).
@@ -56,6 +63,8 @@ impl AppState {
             auth,
             users: Vec::new(),
             allow_basic_auth: true,
+            allow_legacy_agent_token: true,
+            agent_nonce_cache: AgentNonceCache::default(),
             login_limiter: LoginRateLimiter::default(),
             session_absolute_ttl: Duration::seconds(SESSION_ABSOLUTE_TTL_SECS),
             session_idle_ttl: Duration::seconds(SESSION_IDLE_TTL_SECS),
@@ -85,6 +94,21 @@ impl AppState {
         self
     }
 
+    /// Enables or disables legacy global Bearer token fallback on `/api/v1/agents/*`
+    /// (per-node signed credentials always remain active).
+    #[must_use]
+    pub const fn with_legacy_agent_token_enabled(mut self, allow_legacy_agent_token: bool) -> Self {
+        self.allow_legacy_agent_token = allow_legacy_agent_token;
+        self
+    }
+
+    /// Overrides the in-memory agent nonce replay cache (useful in tests).
+    #[must_use]
+    pub fn with_agent_nonce_cache(mut self, agent_nonce_cache: AgentNonceCache) -> Self {
+        self.agent_nonce_cache = agent_nonce_cache;
+        self
+    }
+
     /// Overrides the login rate limiter (useful in tests).
     #[must_use]
     pub fn with_login_limiter(mut self, login_limiter: LoginRateLimiter) -> Self {
@@ -94,11 +118,7 @@ impl AppState {
 
     /// Overrides the absolute and idle session timeouts (useful in tests).
     #[must_use]
-    pub const fn with_session_ttls(
-        mut self,
-        absolute_ttl: Duration,
-        idle_ttl: Duration,
-    ) -> Self {
+    pub const fn with_session_ttls(mut self, absolute_ttl: Duration, idle_ttl: Duration) -> Self {
         self.session_absolute_ttl = absolute_ttl;
         self.session_idle_ttl = idle_ttl;
         self
@@ -143,7 +163,7 @@ pub fn build_router(state: AppState) -> Router {
         .split_for_parts();
     let agent_router = agent_router.route_layer(middleware::from_fn_with_state(
         state.clone(),
-        auth::require_agent_bearer,
+        auth::require_agent_auth,
     ));
 
     let (read_router, _) = OpenApiRouter::<AppState>::new()
@@ -203,6 +223,18 @@ pub fn build_router(state: AppState) -> Router {
         auth::require_permission,
     ));
 
+    let (node_credentials_router, _) = OpenApiRouter::<AppState>::new()
+        .routes(utoipa_routes!(routes::nodes::get_node_credentials))
+        .routes(utoipa_routes!(routes::nodes::post_node_credentials))
+        .routes(utoipa_routes!(routes::nodes::post_rotate_node_credentials))
+        .routes(utoipa_routes!(routes::nodes::delete_node_credentials))
+        .split_for_parts();
+    let node_credentials_router =
+        node_credentials_router.route_layer(middleware::from_fn_with_state(
+            (state.clone(), Permission::ManageNodeCredentials),
+            auth::require_permission,
+        ));
+
     Router::new()
         .merge(public_router)
         .merge(auth_session_router)
@@ -213,6 +245,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(instance_admin_router)
         .merge(audit_router)
         .merge(session_admin_router)
+        .merge(node_credentials_router)
         .fallback(static_assets::fallback_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),

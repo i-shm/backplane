@@ -72,6 +72,9 @@ pub struct ControlConfig {
     pub users: Vec<ConfiguredUser>,
     /// Whether legacy HTTP Basic authentication fallback is enabled (default `true`).
     pub allow_basic_auth: bool,
+    /// Whether legacy shared global Bearer token authentication (`BACKPLANE_AGENT_TOKEN`) is
+    /// accepted for `/api/v1/agents/*` alongside per-node HMAC credentials (default `true`).
+    pub allow_legacy_agent_token: bool,
     /// Root directory containing export/archive ZIP artifacts served by `GET /api/v1/jobs/{id}/artifact`.
     ///
     /// In the single-node pilot, `backplane-control` and `backplane-agent` share this directory via
@@ -87,6 +90,7 @@ impl fmt::Debug for ControlConfig {
             .field("auth", &self.auth)
             .field("users", &self.users)
             .field("allow_basic_auth", &self.allow_basic_auth)
+            .field("allow_legacy_agent_token", &self.allow_legacy_agent_token)
             .field("archive_root", &self.archive_root)
             .finish()
     }
@@ -125,7 +129,18 @@ impl ControlConfig {
 
         let admin_user = require_non_empty(&lookup, "BACKPLANE_ADMIN_USER")?;
         let admin_password = require_non_empty(&lookup, "BACKPLANE_ADMIN_PASSWORD")?;
-        let agent_token = require_non_empty(&lookup, "BACKPLANE_AGENT_TOKEN")?;
+        let allow_legacy_agent_token = parse_optional_bool(
+            lookup("BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN").as_deref(),
+            "BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN",
+            true,
+        )?;
+        let agent_token = if allow_legacy_agent_token {
+            require_non_empty(&lookup, "BACKPLANE_AGENT_TOKEN")?
+        } else {
+            lookup("BACKPLANE_AGENT_TOKEN")
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default()
+        };
 
         let users = parse_configured_users(lookup("BACKPLANE_USERS").as_deref(), &admin_user)?;
         let allow_basic_auth = parse_optional_bool(
@@ -149,6 +164,7 @@ impl ControlConfig {
             },
             users,
             allow_basic_auth,
+            allow_legacy_agent_token,
             archive_root,
         })
     }
@@ -183,7 +199,10 @@ fn parse_configured_users(
         if user.password.trim().is_empty() {
             return Err(ConfigError::InvalidEnv {
                 name: "BACKPLANE_USERS",
-                reason: format!("configured user '{}' password must not be empty", user.username),
+                reason: format!(
+                    "configured user '{}' password must not be empty",
+                    user.username
+                ),
             });
         }
         if !seen.insert(user.username.clone()) {
@@ -420,5 +439,23 @@ mod tests {
             ("BACKPLANE_ALLOW_BASIC_AUTH", "maybe"),
         ]);
         assert!(ControlConfig::from_lookup(lookup_from(&bad_bool)).is_err());
+
+        // Legacy agent token flag defaults to true and can be disabled cleanly without requiring BACKPLANE_AGENT_TOKEN.
+        let no_legacy_agent = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN", "false"),
+        ]);
+        let cfg_no_legacy = ControlConfig::from_lookup(lookup_from(&no_legacy_agent))
+            .expect("valid per-node config");
+        assert!(!cfg_no_legacy.allow_legacy_agent_token);
+        assert!(cfg_no_legacy.auth.agent_token.is_empty());
+
+        let bad_legacy_bool = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN", "invalid"),
+        ]);
+        assert!(ControlConfig::from_lookup(lookup_from(&bad_legacy_bool)).is_err());
     }
 }

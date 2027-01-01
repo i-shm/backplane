@@ -1,20 +1,27 @@
-//! Session cookie, legacy HTTP Basic, Bearer agent authentication, CSRF/Origin validation,
-//! RBAC authorization, and in-memory login rate limiting.
+//! Session cookie, legacy HTTP Basic, per-node HMAC + legacy Bearer agent authentication,
+//! nonce replay cache, CSRF/Origin validation, RBAC authorization, and in-memory login rate limiting.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, HOST, ORIGIN, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use backplane_domain::{AuditOutcome, AuthMethod, Permission, Role, SessionInfo};
+use backplane_domain::{
+    AGENT_HEADER_NODE, AGENT_HEADER_NONCE, AGENT_HEADER_SIGNATURE, AGENT_HEADER_TIMESTAMP,
+    AGENT_NONCE_DEFAULT_TTL_SECS, AGENT_NONCE_MIN_TTL_SECS, AGENT_TIMESTAMP_SKEW_SECS,
+    AuditOutcome, AuthMethod, NodeId, Permission, Role, SessionInfo,
+    sign_agent_request_with_secret_hash,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Duration, Utc};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::crypto::{constant_time_eq, derive_csrf_token, sha256_hex, verify_password};
@@ -40,6 +47,9 @@ pub const DEFAULT_MAX_LOGIN_FAILURES: u32 = 5;
 pub const DEFAULT_LOGIN_LOCKOUT_SECS: i64 = 15 * 60;
 
 const MAX_RATE_LIMIT_ENTRIES: usize = 10_000;
+const MAX_NONCE_CACHE_ENTRIES: usize = 50_000;
+const MAX_AGENT_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AGENT_NONCE_LEN: usize = 128;
 const BASIC_AUTH_CHALLENGE: &str = "Basic realm=\"Backplane\"";
 const BEARER_AUTH_CHALLENGE: &str = "Bearer realm=\"Backplane\"";
 const AGENT_API_PREFIX: &str = "/api/v1/agents/";
@@ -49,6 +59,92 @@ const AUTH_LOGIN_PATH: &str = "/auth/login";
 /// Request extension storing the observed client IP address for downstream handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIp(pub String);
+
+/// Authenticated node agent identity injected into request extensions by [`require_agent_auth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAuthContext {
+    /// Bound node UUID when authenticated with a per-node HMAC credential (`None` for legacy
+    /// shared global Bearer token fallback).
+    pub node_id: Option<NodeId>,
+    /// Credential token ID when authenticated with a per-node HMAC credential.
+    pub credential_id: Option<String>,
+    /// Authentication mode (`"per_node_hmac"` or `"legacy_bearer"`).
+    pub auth_mode: &'static str,
+    /// Observed client IP address (or `"unknown"`).
+    pub client_ip: String,
+}
+
+/// Thread-safe in-memory replay cache tracking recently observed `(node_id, nonce)` pairs for
+/// signed `/api/v1/agents/*` requests with a minimum TTL of 120 seconds (default 180 seconds).
+type AgentNonceKey = (NodeId, String);
+type AgentNonceMap = HashMap<AgentNonceKey, DateTime<Utc>>;
+
+/// In-memory replay cache for signed per-node agent requests.
+#[derive(Debug, Clone)]
+pub struct AgentNonceCache {
+    ttl: Duration,
+    entries: Arc<Mutex<AgentNonceMap>>,
+}
+
+impl Default for AgentNonceCache {
+    fn default() -> Self {
+        Self::new(Duration::seconds(AGENT_NONCE_DEFAULT_TTL_SECS))
+    }
+}
+
+impl AgentNonceCache {
+    /// Creates an [`AgentNonceCache`] enforcing at least [`AGENT_NONCE_MIN_TTL_SECS`] (120s) TTL.
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        let min_ttl = Duration::seconds(AGENT_NONCE_MIN_TTL_SECS);
+        Self {
+            ttl: ttl.max(min_ttl),
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the effective nonce retention TTL.
+    #[must_use]
+    pub const fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Atomically checks whether `(node_id, nonce)` is already cached and unexpired at `now`.
+    ///
+    /// Returns `true` when the nonce is fresh and has been recorded until `now + ttl`, or `false`
+    /// when it is a replay within its retention window.
+    #[must_use]
+    pub fn check_and_record(&self, node_id: NodeId, nonce: &str, now: DateTime<Utc>) -> bool {
+        let key = (node_id, nonce.to_owned());
+        let mut guard = self
+            .entries
+            .lock()
+            .expect("agent nonce cache lock poisoned");
+
+        if let Some(&expires_at) = guard.get(&key) {
+            if expires_at > now {
+                return false;
+            }
+            guard.remove(&key);
+        }
+
+        if guard.len() >= MAX_NONCE_CACHE_ENTRIES {
+            guard.retain(|_, &mut expires_at| expires_at > now);
+            if guard.len() >= MAX_NONCE_CACHE_ENTRIES {
+                let mut by_expiry: Vec<((NodeId, String), DateTime<Utc>)> =
+                    guard.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                by_expiry.sort_by_key(|(_, exp)| *exp);
+                let evict_count = (MAX_NONCE_CACHE_ENTRIES / 10).max(1);
+                for (old_key, _) in by_expiry.into_iter().take(evict_count) {
+                    guard.remove(&old_key);
+                }
+            }
+        }
+
+        guard.insert(key, now + self.ttl);
+        true
+    }
+}
 
 /// Authenticated principal context injected into request extensions by [`require_console_auth`].
 #[derive(Clone, PartialEq, Eq)]
@@ -148,7 +244,10 @@ impl LoginRateLimiter {
     #[must_use]
     pub fn check_locked(&self, ip: &str, username: &str, now: DateTime<Utc>) -> Option<i64> {
         let key = rate_limit_key(ip, username);
-        let mut guard = self.entries.lock().expect("login rate limiter lock poisoned");
+        let mut guard = self
+            .entries
+            .lock()
+            .expect("login rate limiter lock poisoned");
         let entry = guard.get_mut(&key)?;
 
         if let Some(until) = entry.locked_until {
@@ -178,7 +277,10 @@ impl LoginRateLimiter {
         now: DateTime<Utc>,
     ) -> (u32, Option<i64>) {
         let key = rate_limit_key(ip, username);
-        let mut guard = self.entries.lock().expect("login rate limiter lock poisoned");
+        let mut guard = self
+            .entries
+            .lock()
+            .expect("login rate limiter lock poisoned");
 
         if guard.len() >= MAX_RATE_LIMIT_ENTRIES && !guard.contains_key(&key) {
             let window = self.lockout_duration;
@@ -220,16 +322,16 @@ impl LoginRateLimiter {
     /// Clears failure and lockout tracking for `(ip, username)` after a successful login.
     pub fn record_success(&self, ip: &str, username: &str) {
         let key = rate_limit_key(ip, username);
-        let mut guard = self.entries.lock().expect("login rate limiter lock poisoned");
+        let mut guard = self
+            .entries
+            .lock()
+            .expect("login rate limiter lock poisoned");
         guard.remove(&key);
     }
 }
 
 fn rate_limit_key(ip: &str, username: &str) -> (String, String) {
-    (
-        ip.trim().to_owned(),
-        username.trim().to_ascii_lowercase(),
-    )
+    (ip.trim().to_owned(), username.trim().to_ascii_lowercase())
 }
 
 /// Middleware enforcing session cookie (preferred) or legacy HTTP Basic authentication across the
@@ -254,9 +356,7 @@ pub async fn require_console_auth(
     next: Next,
 ) -> Response {
     let client_ip = extract_client_ip_from_request(&request);
-    request
-        .extensions_mut()
-        .insert(ClientIp(client_ip.clone()));
+    request.extensions_mut().insert(ClientIp(client_ip.clone()));
 
     if is_console_auth_exempt(request.method(), request.uri().path()) {
         return next.run(request).await;
@@ -277,7 +377,8 @@ pub async fn require_console_auth(
         };
 
         let expected_csrf = derive_csrf_token(&raw_token);
-        let idle_expires_at = (session.last_seen_at + state.session_idle_ttl).min(session.expires_at);
+        let idle_expires_at =
+            (session.last_seen_at + state.session_idle_ttl).min(session.expires_at);
         let auth_ctx = AuthContext {
             user: session.user,
             role: session.role,
@@ -421,20 +522,319 @@ pub async fn require_permission(
     next.run(request).await
 }
 
-/// Middleware enforcing HTTP Bearer auth against `BACKPLANE_AGENT_TOKEN`.
-pub async fn require_agent_bearer(
+/// Middleware enforcing per-node HMAC-SHA256 authentication (`X-Backplane-Node`,
+/// `X-Backplane-Timestamp`, `X-Backplane-Nonce`, `X-Backplane-Signature`) for `/api/v1/agents/*`,
+/// with optional legacy global Bearer token fallback (`BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN`).
+///
+/// If any `X-Backplane-*` header is present on the request, per-node HMAC verification is always
+/// enforced and never silently falls back to the legacy Bearer token.
+///
+/// On success, inserts [`AgentAuthContext`] into request extensions for downstream node-binding
+/// checks in heartbeat and job-result handlers. Every failure records an `agent.auth.failure`
+/// audit event without logging secrets or signatures.
+pub async fn require_agent_auth(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let authorized = request
+    let client_ip = request
+        .extensions()
+        .get::<ClientIp>()
+        .map(|ip| ip.0.clone())
+        .unwrap_or_else(|| extract_client_ip_from_request(&request));
+    let method_str = request.method().as_str().to_owned();
+    let path_only = request.uri().path().to_owned();
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map(axum::http::uri::PathAndQuery::as_str)
+        .unwrap_or(path_only.as_str())
+        .to_owned();
+    let audit_target = format!("{method_str} {path_only}");
+    let now = Utc::now();
+
+    let has_per_node_headers = has_any_agent_hmac_header(request.headers());
+
+    if has_per_node_headers {
+        let parsed = match parse_agent_hmac_headers(request.headers()) {
+            Ok(headers) => headers,
+            Err((code, reason)) => {
+                record_agent_auth_failure(
+                    &state,
+                    AgentAuthFailureAudit {
+                        at: now,
+                        actor: "agent:unknown".to_owned(),
+                        target: audit_target,
+                        outcome: AuditOutcome::Failure,
+                        client_ip,
+                        details: serde_json::json!({
+                            "auth_mode": "per_node_hmac",
+                            "reason": code,
+                            "detail": reason,
+                        }),
+                    },
+                )
+                .await;
+                return ApiError::new(StatusCode::UNAUTHORIZED, code, reason).into_response();
+            }
+        };
+
+        let actor = format!("node:{}", parsed.node_id);
+        let now_secs = now.timestamp();
+        let skew = now_secs.abs_diff(parsed.timestamp);
+        if skew > AGENT_TIMESTAMP_SKEW_SECS {
+            record_agent_auth_failure(
+                &state,
+                AgentAuthFailureAudit {
+                    at: now,
+                    actor,
+                    target: audit_target,
+                    outcome: AuditOutcome::Failure,
+                    client_ip,
+                    details: serde_json::json!({
+                        "auth_mode": "per_node_hmac",
+                        "node_id": parsed.node_id,
+                        "reason": "timestamp_expired",
+                        "skew_secs": skew,
+                    }),
+                },
+            )
+            .await;
+            return ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "timestamp_expired",
+                format!(
+                    "X-Backplane-Timestamp is outside the allowed ±{AGENT_TIMESTAMP_SKEW_SECS}s window"
+                ),
+            )
+            .into_response();
+        }
+
+        let (parts, body) = request.into_parts();
+        let body_bytes = match to_bytes(body, MAX_AGENT_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                record_agent_auth_failure(
+                    &state,
+                    AgentAuthFailureAudit {
+                        at: now,
+                        actor,
+                        target: audit_target,
+                        outcome: AuditOutcome::Failure,
+                        client_ip,
+                        details: serde_json::json!({
+                            "auth_mode": "per_node_hmac",
+                            "node_id": parsed.node_id,
+                            "reason": "body_read_failed",
+                            "detail": err.to_string(),
+                        }),
+                    },
+                )
+                .await;
+                return ApiError::bad_request(
+                    "invalid_body",
+                    "failed to read request body within size limit",
+                )
+                .into_response();
+            }
+        };
+
+        let active_credentials = match state
+            .store
+            .list_active_node_credentials(parsed.node_id)
+            .await
+        {
+            Ok(creds) => creds,
+            Err(err) => return ApiError::from(err).into_response(),
+        };
+
+        if active_credentials.is_empty() {
+            let revoked = state
+                .store
+                .has_revoked_node_credential(parsed.node_id)
+                .await
+                .unwrap_or(false);
+            let reason_code = if revoked {
+                "credential_revoked"
+            } else {
+                "credential_not_found"
+            };
+            record_agent_auth_failure(
+                &state,
+                AgentAuthFailureAudit {
+                    at: now,
+                    actor,
+                    target: audit_target,
+                    outcome: AuditOutcome::Denied,
+                    client_ip,
+                    details: serde_json::json!({
+                        "auth_mode": "per_node_hmac",
+                        "node_id": parsed.node_id,
+                        "reason": reason_code,
+                    }),
+                },
+            )
+            .await;
+            return ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                reason_code,
+                "node credential is missing, unknown, or revoked",
+            )
+            .into_response();
+        }
+
+        let provided_sig_lower = parsed.signature.to_ascii_lowercase();
+        let matched = active_credentials.into_iter().find(|cred| {
+            let expected = sign_agent_request_with_secret_hash(
+                &cred.secret_hash,
+                &method_str,
+                &path_and_query,
+                &parsed.timestamp_raw,
+                &parsed.nonce,
+                &body_bytes,
+            );
+            constant_time_eq(provided_sig_lower.as_bytes(), expected.as_bytes())
+        });
+
+        let Some(matched_cred) = matched else {
+            record_agent_auth_failure(
+                &state,
+                AgentAuthFailureAudit {
+                    at: now,
+                    actor,
+                    target: audit_target,
+                    outcome: AuditOutcome::Failure,
+                    client_ip,
+                    details: serde_json::json!({
+                        "auth_mode": "per_node_hmac",
+                        "node_id": parsed.node_id,
+                        "reason": "invalid_signature",
+                    }),
+                },
+            )
+            .await;
+            return ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_signature",
+                "X-Backplane-Signature verification failed",
+            )
+            .into_response();
+        };
+
+        if !state
+            .agent_nonce_cache
+            .check_and_record(parsed.node_id, &parsed.nonce, now)
+        {
+            record_agent_auth_failure(
+                &state,
+                AgentAuthFailureAudit {
+                    at: now,
+                    actor,
+                    target: audit_target,
+                    outcome: AuditOutcome::Denied,
+                    client_ip,
+                    details: serde_json::json!({
+                        "auth_mode": "per_node_hmac",
+                        "node_id": parsed.node_id,
+                        "credential_id": matched_cred.id,
+                        "reason": "nonce_replayed",
+                    }),
+                },
+            )
+            .await;
+            return ApiError::conflict(
+                "nonce_replayed",
+                "X-Backplane-Nonce has already been used within the replay window",
+            )
+            .into_response();
+        }
+
+        if let Err(err) = state
+            .store
+            .touch_node_credential_last_used(&matched_cred.id, now)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                node_id = %parsed.node_id,
+                credential_id = %matched_cred.id,
+                "failed to update agent credential last_used_at"
+            );
+        }
+
+        let mut rebuilt = Request::from_parts(parts, Body::from(body_bytes));
+        rebuilt.extensions_mut().insert(AgentAuthContext {
+            node_id: Some(parsed.node_id),
+            credential_id: Some(matched_cred.id),
+            auth_mode: "per_node_hmac",
+            client_ip,
+        });
+        return next.run(rebuilt).await;
+    }
+
+    // Legacy global Bearer fallback path (only when no X-Backplane-* headers were supplied).
+    let bearer = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_bearer_header)
-        .is_some_and(|token| constant_time_eq(token.as_bytes(), state.auth.agent_token.as_bytes()));
+        .and_then(parse_bearer_header);
+
+    if !state.allow_legacy_agent_token {
+        let (code, message) = if bearer.is_some() {
+            (
+                "legacy_agent_auth_disabled",
+                "legacy global Bearer agent token is disabled; authenticate with per-node signed headers",
+            )
+        } else {
+            (
+                "unauthorized",
+                "per-node agent signature headers required (X-Backplane-Node, X-Backplane-Timestamp, X-Backplane-Nonce, X-Backplane-Signature)",
+            )
+        };
+        record_agent_auth_failure(
+            &state,
+            AgentAuthFailureAudit {
+                at: now,
+                actor: "agent:legacy".to_owned(),
+                target: audit_target,
+                outcome: AuditOutcome::Denied,
+                client_ip,
+                details: serde_json::json!({
+                    "auth_mode": "legacy_bearer",
+                    "reason": code,
+                }),
+            },
+        )
+        .await;
+        return ApiError::new(StatusCode::UNAUTHORIZED, code, message).into_response();
+    }
+
+    let authorized = bearer.is_some_and(|token| {
+        !state.auth.agent_token.is_empty()
+            && constant_time_eq(token.as_bytes(), state.auth.agent_token.as_bytes())
+    });
 
     if !authorized {
+        let reason = if bearer.is_some() {
+            "invalid_legacy_bearer"
+        } else {
+            "missing_agent_credentials"
+        };
+        record_agent_auth_failure(
+            &state,
+            AgentAuthFailureAudit {
+                at: now,
+                actor: "agent:legacy".to_owned(),
+                target: audit_target,
+                outcome: AuditOutcome::Failure,
+                client_ip,
+                details: serde_json::json!({
+                    "auth_mode": "legacy_bearer",
+                    "reason": reason,
+                }),
+            },
+        )
+        .await;
         let mut resp = ApiError::unauthorized("valid Bearer agent token required").into_response();
         resp.headers_mut().insert(
             WWW_AUTHENTICATE,
@@ -444,7 +844,142 @@ pub async fn require_agent_bearer(
         return resp;
     }
 
+    request.extensions_mut().insert(AgentAuthContext {
+        node_id: None,
+        credential_id: None,
+        auth_mode: "legacy_bearer",
+        client_ip,
+    });
     next.run(request).await
+}
+
+/// Backward-compatible alias for [`require_agent_auth`].
+pub async fn require_agent_bearer(
+    state: State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    require_agent_auth(state, request, next).await
+}
+
+struct ParsedAgentHmacHeaders {
+    node_id: NodeId,
+    timestamp: i64,
+    timestamp_raw: String,
+    nonce: String,
+    signature: String,
+}
+
+fn has_any_agent_hmac_header(headers: &HeaderMap) -> bool {
+    headers.contains_key(AGENT_HEADER_NODE)
+        || headers.contains_key(AGENT_HEADER_TIMESTAMP)
+        || headers.contains_key(AGENT_HEADER_NONCE)
+        || headers.contains_key(AGENT_HEADER_SIGNATURE)
+}
+
+fn parse_agent_hmac_headers(
+    headers: &HeaderMap,
+) -> Result<ParsedAgentHmacHeaders, (&'static str, String)> {
+    let node_raw = required_agent_header(headers, AGENT_HEADER_NODE, "X-Backplane-Node")?;
+    let node_id = Uuid::parse_str(node_raw).map_err(|_| {
+        (
+            "invalid_node_id",
+            format!("X-Backplane-Node '{node_raw}' is not a valid UUID"),
+        )
+    })?;
+
+    let ts_raw = required_agent_header(headers, AGENT_HEADER_TIMESTAMP, "X-Backplane-Timestamp")?;
+    let timestamp = ts_raw.parse::<i64>().map_err(|_| {
+        (
+            "invalid_timestamp",
+            "X-Backplane-Timestamp must be a Unix epoch integer in seconds".to_owned(),
+        )
+    })?;
+
+    let nonce = required_agent_header(headers, AGENT_HEADER_NONCE, "X-Backplane-Nonce")?;
+    if nonce.len() > MAX_AGENT_NONCE_LEN
+        || !nonce
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_control() && !b.is_ascii_whitespace())
+    {
+        return Err((
+            "invalid_nonce",
+            format!(
+                "X-Backplane-Nonce must be 1..={MAX_AGENT_NONCE_LEN} printable non-whitespace ASCII characters"
+            ),
+        ));
+    }
+
+    let signature =
+        required_agent_header(headers, AGENT_HEADER_SIGNATURE, "X-Backplane-Signature")?;
+    if signature.len() != 64 || !signature.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err((
+            "invalid_signature",
+            "X-Backplane-Signature must be a 64-character hex HMAC-SHA256 digest".to_owned(),
+        ));
+    }
+
+    Ok(ParsedAgentHmacHeaders {
+        node_id,
+        timestamp,
+        timestamp_raw: ts_raw.to_owned(),
+        nonce: nonce.to_owned(),
+        signature: signature.to_owned(),
+    })
+}
+
+fn required_agent_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+    display_name: &'static str,
+) -> Result<&'a str, (&'static str, String)> {
+    let raw = headers
+        .get(name)
+        .ok_or_else(|| {
+            (
+                "unauthorized",
+                format!("missing required header {display_name}"),
+            )
+        })?
+        .to_str()
+        .map_err(|_| {
+            (
+                "unauthorized",
+                format!("header {display_name} must be valid UTF-8"),
+            )
+        })?
+        .trim();
+    if raw.is_empty() {
+        return Err((
+            "unauthorized",
+            format!("header {display_name} must not be empty"),
+        ));
+    }
+    Ok(raw)
+}
+
+struct AgentAuthFailureAudit {
+    at: DateTime<Utc>,
+    actor: String,
+    target: String,
+    outcome: AuditOutcome,
+    client_ip: String,
+    details: serde_json::Value,
+}
+
+async fn record_agent_auth_failure(state: &AppState, event: AgentAuthFailureAudit) {
+    state
+        .record_audit(AuditEventInput {
+            at: event.at,
+            actor: event.actor,
+            role: None,
+            action: "agent.auth.failure".to_owned(),
+            target: Some(event.target),
+            outcome: event.outcome,
+            ip: Some(event.client_ip),
+            details: Some(event.details),
+        })
+        .await;
 }
 
 /// Verifies `username` and `password` against the bootstrap owner, configured static users, and
@@ -824,7 +1359,10 @@ mod tests {
         // Matching http origin succeeds (including default port normalization).
         let mut ok_http = HeaderMap::new();
         ok_http.insert(HOST, HeaderValue::from_static("backplane.local"));
-        ok_http.insert(ORIGIN, HeaderValue::from_static("http://backplane.local:80"));
+        ok_http.insert(
+            ORIGIN,
+            HeaderValue::from_static("http://backplane.local:80"),
+        );
         assert!(validate_origin_for_write(&ok_http, &uri).is_ok());
 
         // Matching https via X-Forwarded-Proto succeeds.
@@ -895,5 +1433,29 @@ mod tests {
         limiter.record_success("10.0.0.3", "alice");
         let (after_clear, _) = limiter.record_failure("10.0.0.3", "alice", t0);
         assert_eq!(after_clear, 1);
+    }
+
+    #[test]
+    fn agent_nonce_cache_enforces_min_ttl_rejects_replay_and_expires() {
+        let cache = AgentNonceCache::new(Duration::seconds(30));
+        assert_eq!(cache.ttl(), Duration::seconds(AGENT_NONCE_MIN_TTL_SECS));
+
+        let node_a = Uuid::new_v4();
+        let node_b = Uuid::new_v4();
+        let t0 = Utc::now();
+
+        assert!(cache.check_and_record(node_a, "nonce-1", t0));
+        assert!(
+            !cache.check_and_record(node_a, "nonce-1", t0 + Duration::seconds(60)),
+            "replayed nonce within TTL must be rejected"
+        );
+        assert!(
+            cache.check_and_record(node_b, "nonce-1", t0 + Duration::seconds(60)),
+            "independent node can use distinct namespace"
+        );
+        assert!(
+            cache.check_and_record(node_a, "nonce-1", t0 + Duration::seconds(121)),
+            "expired nonce after TTL may be accepted again"
+        );
     }
 }

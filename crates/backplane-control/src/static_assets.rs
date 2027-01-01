@@ -87,10 +87,11 @@ fn merge_csp_frame_ancestors(headers: &mut axum::http::HeaderMap) {
         return;
     };
 
-    let has_frame_ancestors = existing
-        .split(';')
-        .map(str::trim)
-        .any(|directive| directive.to_ascii_lowercase().starts_with("frame-ancestors"));
+    let has_frame_ancestors = existing.split(';').map(str::trim).any(|directive| {
+        directive
+            .to_ascii_lowercase()
+            .starts_with("frame-ancestors")
+    });
     if has_frame_ancestors {
         return;
     }

@@ -1,10 +1,10 @@
-# Backplane Security Architecture (Phase 1a)
+# Backplane Security Architecture (Phase 1a & Phase 2 Agent Identity)
 
-This document describes the authentication, session management, CSRF/Origin protection, RBAC, login rate limiting, HTTP security headers, and audit logging implemented in `backplane-control`.
+This document describes the authentication, session management, CSRF/Origin protection, RBAC, login rate limiting, HTTP security headers, per-node agent identity/HMAC signing, replay protection, and audit logging implemented in `backplane-control` and `backplane-agent`.
 
 ## 1. Authentication model
 
-Backplane supports two console/API authentication mechanisms and preserves the separate agent Bearer token contract:
+Backplane supports two console/API authentication mechanisms plus per-node HMAC-SHA256 agent authentication (with optional legacy Bearer fallback):
 
 1. **Admin Session Cookie (preferred for browser console and interactive API clients)**
    - Login via `POST /auth/login` with JSON `{ "username": "...", "password": "..." }`.
@@ -24,8 +24,27 @@ Backplane supports two console/API authentication mechanisms and preserves the s
    - Enabled by default (`BACKPLANE_ALLOW_BASIC_AUTH=true`) for automation, emergency access, and backwards compatibility; can be disabled by setting `BACKPLANE_ALLOW_BASIC_AUTH=false` so only session cookies are accepted.
    - Basic-authenticated machine clients are exempt from `X-CSRF-Token` and `Origin` checks.
 
-3. **Node Agent Authentication (unchanged)**
-   - `/api/v1/agents/*` continues to use constant-time `Authorization: Bearer <BACKPLANE_AGENT_TOKEN>`.
+3. **Per-Node Agent Identity & HMAC-SHA256 Authentication (Phase 2 — preferred)**
+   - Migration `0006_agent_node_credentials.sql` adds `agent_node_credentials` (`id`, `node_id`, `secret_hash`, `status` [`active` | `revoked`], `created_at`, `rotated_at`, `revoked_at`, `last_used_at`).
+   - Only the lowercase hex SHA-256 hash (`secret_hash = sha256_hex(token)`) is persisted in SQLite. Plaintext per-node tokens (`bpa_<256-bit-random>`) are returned **once** on creation or rotation and never stored, logged, or returned by list/audit APIs.
+   - Owner-only credential management endpoints (protected by session+CSRF or Basic auth and `Permission::ManageNodeCredentials`):
+     - `GET /api/v1/nodes/{id}/credentials` — lists credential metadata (`id`, `node_id`, `status`, timestamps) without exposing secrets or hashes.
+     - `POST /api/v1/nodes/{id}/credentials` — mints a new active credential and returns plaintext `token` once (`409 Conflict` if an active credential already exists).
+     - `POST /api/v1/nodes/{id}/credentials/rotate` — atomically revokes existing active credential(s) and returns a fresh plaintext `token` once.
+     - `DELETE /api/v1/nodes/{id}/credentials` — revokes active credential(s) for the node immediately.
+   - Signed agent requests to `/api/v1/agents/*` supply four headers:
+     - `X-Backplane-Node`: authenticating node UUID
+     - `X-Backplane-Timestamp`: UTC Unix epoch seconds (must be within **±60s** of control-plane time)
+     - `X-Backplane-Nonce`: per-request unique printable ASCII nonce (cached in-memory per `(node_id, nonce)` for **180s**; minimum enforced TTL **120s**; replays rejected with `409 Conflict` / `nonce_replayed`)
+     - `X-Backplane-Signature`: lowercase hex `HMAC-SHA256(secret_hash, METHOD + "\n" + PATH_AND_QUERY + "\n" + TIMESTAMP + "\n" + NONCE + "\n" + sha256_hex(BODY))`, verified in constant time against the node's active credential(s).
+   - **Strict node identity binding:** When authenticated with per-node credentials:
+     - `POST /api/v1/agents/heartbeat` rejects any payload where `body.node_id != authenticated_node_id` (`409 Conflict`, `node_id_mismatch`).
+     - `POST /api/v1/agents/jobs/{job_id}/result` rejects both mismatched `body.node_id != authenticated_node_id` (`409`, `node_id_mismatch`) and jobs assigned to a different node (`409`, `job_node_mismatch`).
+   - **No silent downgrade:** If any `X-Backplane-*` header is present on an `/api/v1/agents/*` request, the server strictly enforces per-node verification and never falls back to legacy Bearer auth.
+   - **Legacy global Bearer fallback (opt-out supported):** Controlled by `BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN` (default `true` for backward compatibility; set `BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN=false` to disable shared Bearer tokens and require per-node signed credentials exclusively). When disabled, `BACKPLANE_AGENT_TOKEN` is no longer required at startup.
+   - **Node agent configuration:** `backplane-agent` reads per-node secrets from `--agent-secret`, `BACKPLANE_AGENT_SECRET`, or `AGENT_SECRET` and automatically sends per-node HMAC headers when configured, falling back to legacy `BACKPLANE_AGENT_TOKEN` Bearer auth only when no per-node secret is set.
+   - **Storage trade-off note:** Because `secret_hash` (`sha256_hex(raw_token)`) is the derived symmetric HMAC verification key stored in SQLite (so plaintext tokens are never stored), `backplane.db` must remain protected (`0600`, `0700` directory, host disk encryption), and node credentials must be rotated/revoked immediately if database files are exposed. Asymmetric Ed25519/mTLS node certificates remain tracked for Phase 3.
+   - `GET /healthz` remains public and untouched.
 
 ## 2. Users and RBAC roles
 
@@ -44,6 +63,7 @@ Additional users and roles can be provisioned via either:
 | Support operations (future terminal/screen/file; no endpoints yet) | Yes | No | Reserved | No |
 | Audit log inspection (`GET /api/v1/audit`) | Yes | No (`403`) | No (`403`) | No (`403`) |
 | Arbitrary session revocation (`POST /auth/sessions/{id}/revoke`) | Yes | No (`403`) | No (`403`) | No (`403`) |
+| Per-node agent credentials (`GET`/`POST`/`DELETE /api/v1/nodes/{id}/credentials`, `POST /api/v1/nodes/{id}/credentials/rotate`) | Yes | No (`403`) | No (`403`) | No (`403`) |
 
 Every permission denial returns `403 Forbidden` with `{"error":{"code":"forbidden",...}}` and records a `rbac.denied` audit event.
 
@@ -80,8 +100,9 @@ Migration `0005_security_auth_audit.sql` creates `audit_events` (`id, at, actor,
 Recorded events include:
 - Authentication: `auth.login` (`success`, `failure`, `locked_out`), `auth.logout`, `auth.session_revoke`
 - Security denials: `rbac.denied`, `security.csrf_rejected`, `security.origin_rejected`
+- Agent identity & credentials: `agent.credential.create`, `agent.credential.rotate`, `agent.credential.revoke`, `agent.auth.failure` (missing/invalid headers, expired timestamp, invalid signature, revoked/unknown credential, replayed nonce, disabled legacy Bearer, cross-node heartbeat/job-result spoofing)
 - Instance state changes: `instance.create`, `instance.start`, `instance.stop`, `instance.restart`, `instance.delete`, `instance.archive`, `instance.export`, `instance.update`, `instance.resources.update`, `instance.resources.apply`
 
-Secrets (login passwords, session tokens, CSRF tokens, generated webapp passwords) are never written to audit records.
+Secrets (login passwords, session tokens, CSRF tokens, per-node agent tokens, secret hashes, HMAC signatures, generated webapp passwords) are never written to audit records.
 
 Owners query audit history via `GET /api/v1/audit` with optional `limit` (`1..=500`, default `50`), `offset`, `since` (RFC3339), `actor`, `action`, and `outcome` query parameters.

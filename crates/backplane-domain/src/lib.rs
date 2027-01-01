@@ -1,5 +1,6 @@
 //! OS-independent domain types, state mappings, and API contracts for Backplane.
 
+pub mod agent_auth;
 pub mod auth;
 pub mod error;
 pub mod lifecycle;
@@ -7,9 +8,16 @@ pub mod model;
 pub mod platform;
 pub mod state;
 
+pub use agent_auth::{
+    AGENT_HEADER_NODE, AGENT_HEADER_NONCE, AGENT_HEADER_SIGNATURE, AGENT_HEADER_TIMESTAMP,
+    AGENT_NONCE_DEFAULT_TTL_SECS, AGENT_NONCE_MIN_TTL_SECS, AGENT_TIMESTAMP_SKEW_SECS,
+    agent_canonical_string, derive_agent_secret_hash, hmac_sha256, hmac_sha256_hex, sha256,
+    sha256_hex, sign_agent_request, sign_agent_request_with_secret_hash,
+};
 pub use auth::{
-    AuditEvent, AuditLogResponse, AuditOutcome, AuthMethod, LoginRequest, Permission, Role,
-    SessionInfo,
+    AuditEvent, AuditLogResponse, AuditOutcome, AuthMethod, LoginRequest,
+    NodeCredentialIssuedResponse, NodeCredentialStatus, NodeCredentialSummary,
+    NodeCredentialsListResponse, Permission, RevokeNodeCredentialsResponse, Role, SessionInfo,
 };
 /// Re-exported [`chrono`] crate for timestamp types exposed by domain models.
 pub use chrono;

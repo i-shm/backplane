@@ -11,11 +11,12 @@ use backplane_domain::{
     FleetSnapshot, FleetSummary, HERMES_GATEWAY_PORT, HealthStatus, InstanceAction,
     InstanceActionJobPayload, InstanceId, InstanceProfile, InstanceSpec, InstanceState,
     InstanceSummary, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary,
-    NodeGpuMetric, NodeHardware, NodeId, NodeMetricSample, NodeStatus, NodeSummary,
-    PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance, Role,
-    UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
-    UpdateInstanceResourcesResponse, UpdateResourcesJobPayload, WebappCredentials,
-    WebappProvisioning, validate_image_reference, validate_webapp_username,
+    NodeCredentialStatus, NodeCredentialSummary, NodeGpuMetric, NodeHardware, NodeId,
+    NodeMetricSample, NodeStatus, NodeSummary, PlatformCapabilities, PortMapping,
+    RemoveInstanceRequest, RemoveMode, ReportedInstance, Role, UpdateInstanceJobPayload,
+    UpdateInstanceRequest, UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse,
+    UpdateResourcesJobPayload, WebappCredentials, WebappProvisioning, validate_image_reference,
+    validate_webapp_username,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
@@ -96,6 +97,59 @@ impl fmt::Debug for AdminUserRecord {
             .field("disabled", &self.disabled)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Persisted per-node agent credential row stored in `agent_node_credentials` (stores only the
+/// lowercase hex SHA-256 hash of the issued token, never plaintext).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NodeCredentialRecord {
+    /// Unique credential token identifier.
+    pub id: String,
+    /// Bound node UUID.
+    pub node_id: NodeId,
+    /// Lowercase hex SHA-256 hash of the raw credential token.
+    pub secret_hash: String,
+    /// Credential lifecycle state (`active` or `revoked`).
+    pub status: NodeCredentialStatus,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Optional UTC rotation timestamp.
+    pub rotated_at: Option<DateTime<Utc>>,
+    /// Optional UTC revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Optional UTC timestamp of most recent authenticated agent request.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl NodeCredentialRecord {
+    /// Converts this internal record into a public [`NodeCredentialSummary`] omitting `secret_hash`.
+    #[must_use]
+    pub fn to_summary(&self) -> NodeCredentialSummary {
+        NodeCredentialSummary {
+            id: self.id.clone(),
+            node_id: self.node_id,
+            status: self.status,
+            created_at: self.created_at,
+            rotated_at: self.rotated_at,
+            revoked_at: self.revoked_at,
+            last_used_at: self.last_used_at,
+        }
+    }
+}
+
+impl fmt::Debug for NodeCredentialRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeCredentialRecord")
+            .field("id", &self.id)
+            .field("node_id", &self.node_id)
+            .field("secret_hash", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("rotated_at", &self.rotated_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("last_used_at", &self.last_used_at)
             .finish()
     }
 }
@@ -2785,6 +2839,331 @@ impl Store {
             total: u64::try_from(total_i64).unwrap_or(0),
         })
     }
+
+    /// Creates a new active per-node agent credential storing only `secret_hash` (lowercase hex
+    /// SHA-256 of the raw token).
+    ///
+    /// Rejects creation with [`StoreError::NodeCredentialAlreadyExists`] if `node_id` already has
+    /// an active credential; callers should use [`Self::rotate_node_credential`] or revoke first.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NodeCredentialAlreadyExists`] or database errors.
+    pub async fn create_node_credential(
+        &self,
+        node_id: NodeId,
+        token_id: &str,
+        secret_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<NodeCredentialSummary, StoreError> {
+        let node_id_str = node_id.to_string();
+        let now_str = format_timestamp(now);
+        let mut tx = self.pool.begin().await?;
+
+        let existing_active: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM agent_node_credentials
+            WHERE node_id = ?1 AND status = ?2
+            LIMIT 1
+            "#,
+        )
+        .bind(&node_id_str)
+        .bind(NodeCredentialStatus::Active.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if existing_active.is_some() {
+            return Err(StoreError::NodeCredentialAlreadyExists { node_id });
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO agent_node_credentials (
+                id, node_id, secret_hash, status, created_at, rotated_at, revoked_at, last_used_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)
+            "#,
+        )
+        .bind(token_id)
+        .bind(&node_id_str)
+        .bind(secret_hash)
+        .bind(NodeCredentialStatus::Active.as_str())
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(NodeCredentialSummary {
+            id: token_id.to_owned(),
+            node_id,
+            status: NodeCredentialStatus::Active,
+            created_at: now,
+            rotated_at: None,
+            revoked_at: None,
+            last_used_at: None,
+        })
+    }
+
+    /// Atomically revokes all currently active credentials for `node_id` and inserts a fresh
+    /// active credential storing only `new_secret_hash`.
+    ///
+    /// Returns `(new_summary, revoked_count)`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NodeCredentialNotFound`] if `node_id` has no active credential to
+    /// rotate, or database errors.
+    pub async fn rotate_node_credential(
+        &self,
+        node_id: NodeId,
+        new_token_id: &str,
+        new_secret_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(NodeCredentialSummary, u64), StoreError> {
+        let node_id_str = node_id.to_string();
+        let now_str = format_timestamp(now);
+        let mut tx = self.pool.begin().await?;
+
+        let revoked = sqlx::query(
+            r#"
+            UPDATE agent_node_credentials
+            SET status = ?1,
+                rotated_at = ?2,
+                revoked_at = COALESCE(revoked_at, ?2)
+            WHERE node_id = ?3 AND status = ?4
+            "#,
+        )
+        .bind(NodeCredentialStatus::Revoked.as_str())
+        .bind(&now_str)
+        .bind(&node_id_str)
+        .bind(NodeCredentialStatus::Active.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        let revoked_count = revoked.rows_affected();
+        if revoked_count == 0 {
+            return Err(StoreError::NodeCredentialNotFound { node_id });
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO agent_node_credentials (
+                id, node_id, secret_hash, status, created_at, rotated_at, revoked_at, last_used_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)
+            "#,
+        )
+        .bind(new_token_id)
+        .bind(&node_id_str)
+        .bind(new_secret_hash)
+        .bind(NodeCredentialStatus::Active.as_str())
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok((
+            NodeCredentialSummary {
+                id: new_token_id.to_owned(),
+                node_id,
+                status: NodeCredentialStatus::Active,
+                created_at: now,
+                rotated_at: Some(now),
+                revoked_at: None,
+                last_used_at: None,
+            },
+            revoked_count,
+        ))
+    }
+
+    /// Revokes all active per-node agent credentials for `node_id`.
+    ///
+    /// Returns the number of previously active credentials transitioned to `revoked` (0 when
+    /// credentials existed for `node_id` but were already revoked).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NodeCredentialNotFound`] when no credentials exist for `node_id`, or
+    /// database errors.
+    pub async fn revoke_node_credentials(
+        &self,
+        node_id: NodeId,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let node_id_str = node_id.to_string();
+        let now_str = format_timestamp(now);
+        let mut tx = self.pool.begin().await?;
+
+        let total_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_node_credentials WHERE node_id = ?1")
+                .bind(&node_id_str)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        if total_rows == 0 {
+            return Err(StoreError::NodeCredentialNotFound { node_id });
+        }
+
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_node_credentials
+            SET status = ?1,
+                revoked_at = COALESCE(revoked_at, ?2)
+            WHERE node_id = ?3 AND status = ?4
+            "#,
+        )
+        .bind(NodeCredentialStatus::Revoked.as_str())
+        .bind(&now_str)
+        .bind(&node_id_str)
+        .bind(NodeCredentialStatus::Active.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Lists credential metadata for `node_id` ordered newest-first without selecting `secret_hash`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn list_node_credentials(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Vec<NodeCredentialSummary>, StoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, node_id, status, created_at, rotated_at, revoked_at, last_used_at
+            FROM agent_node_credentials
+            WHERE node_id = ?1
+            ORDER BY created_at DESC, id DESC
+            "#,
+        )
+        .bind(node_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            list.push(decode_node_credential_summary(&row)?);
+        }
+        Ok(list)
+    }
+
+    /// Fetches all `active` credential records (including `secret_hash`) for `node_id` for HMAC
+    /// verification.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn list_active_node_credentials(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Vec<NodeCredentialRecord>, StoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, node_id, secret_hash, status, created_at, rotated_at, revoked_at, last_used_at
+            FROM agent_node_credentials
+            WHERE node_id = ?1 AND status = ?2
+            ORDER BY created_at DESC, id DESC
+            "#,
+        )
+        .bind(node_id.to_string())
+        .bind(NodeCredentialStatus::Active.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            list.push(decode_node_credential_record(&row)?);
+        }
+        Ok(list)
+    }
+
+    /// Returns `true` if `node_id` has at least one `revoked` credential row (used for diagnostic
+    /// audit classification when no active credential exists).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlx`] on database failures.
+    pub async fn has_revoked_node_credential(&self, node_id: NodeId) -> Result<bool, StoreError> {
+        let found: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT 1
+            FROM agent_node_credentials
+            WHERE node_id = ?1 AND status = ?2
+            LIMIT 1
+            "#,
+        )
+        .bind(node_id.to_string())
+        .bind(NodeCredentialStatus::Revoked.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Updates `last_used_at` for an authenticated credential record.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlx`] on database failures.
+    pub async fn touch_node_credential_last_used(
+        &self,
+        token_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let now_str = format_timestamp(now);
+        sqlx::query("UPDATE agent_node_credentials SET last_used_at = ?1 WHERE id = ?2")
+            .bind(&now_str)
+            .bind(token_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn decode_node_credential_summary(row: &SqliteRow) -> Result<NodeCredentialSummary, StoreError> {
+    let node_id_raw: String = row.try_get("node_id")?;
+    let node_id = parse_uuid(&node_id_raw, "agent_node_credentials.node_id")?;
+    let status_raw: String = row.try_get("status")?;
+    let status =
+        NodeCredentialStatus::from_str(&status_raw).map_err(|err| StoreError::CorruptedRecord {
+            message: err.to_string(),
+        })?;
+    let created_raw: String = row.try_get("created_at")?;
+    let rotated_raw: Option<String> = row.try_get("rotated_at")?;
+    let revoked_raw: Option<String> = row.try_get("revoked_at")?;
+    let last_used_raw: Option<String> = row.try_get("last_used_at")?;
+
+    Ok(NodeCredentialSummary {
+        id: row.try_get("id")?,
+        node_id,
+        status,
+        created_at: parse_timestamp(&created_raw)?,
+        rotated_at: parse_optional_timestamp(rotated_raw.as_deref())?,
+        revoked_at: parse_optional_timestamp(revoked_raw.as_deref())?,
+        last_used_at: parse_optional_timestamp(last_used_raw.as_deref())?,
+    })
+}
+
+fn decode_node_credential_record(row: &SqliteRow) -> Result<NodeCredentialRecord, StoreError> {
+    let summary = decode_node_credential_summary(row)?;
+    Ok(NodeCredentialRecord {
+        id: summary.id,
+        node_id: summary.node_id,
+        secret_hash: row.try_get("secret_hash")?,
+        status: summary.status,
+        created_at: summary.created_at,
+        rotated_at: summary.rotated_at,
+        revoked_at: summary.revoked_at,
+        last_used_at: summary.last_used_at,
+    })
+}
+
+fn parse_optional_timestamp(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, StoreError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => Ok(Some(parse_timestamp(value)?)),
+        None => Ok(None),
+    }
 }
 
 fn decode_session_record(row: &SqliteRow) -> Result<SessionRecord, StoreError> {
@@ -2819,9 +3198,11 @@ fn decode_audit_event(row: &SqliteRow) -> Result<AuditEvent, StoreError> {
     let role_raw: Option<String> = row.try_get("role")?;
     let role = match role_raw {
         Some(raw) if !raw.trim().is_empty() => {
-            Some(Role::from_str(&raw).map_err(|err| StoreError::CorruptedRecord {
-                message: err.to_string(),
-            })?)
+            Some(
+                Role::from_str(&raw).map_err(|err| StoreError::CorruptedRecord {
+                    message: err.to_string(),
+                })?,
+            )
         }
         _ => None,
     };

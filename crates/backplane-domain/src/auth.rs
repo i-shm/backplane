@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::error::DomainError;
+use crate::model::NodeId;
 
 /// Coarse-grained RBAC role assigned to an authenticated Backplane console/API principal.
 #[derive(
@@ -44,6 +45,8 @@ pub enum Permission {
     AuditRead,
     /// Revoke arbitrary admin sessions (`POST /auth/sessions/{id}/revoke`).
     ManageSessions,
+    /// Provision, list, rotate, and revoke per-node agent credentials (`/api/v1/nodes/{id}/credentials*`).
+    ManageNodeCredentials,
 }
 
 impl Permission {
@@ -58,6 +61,7 @@ impl Permission {
             Self::SupportAccess => "support_access",
             Self::AuditRead => "audit_read",
             Self::ManageSessions => "manage_sessions",
+            Self::ManageNodeCredentials => "manage_node_credentials",
         }
     }
 }
@@ -295,6 +299,113 @@ pub struct AuditLogResponse {
     pub total: u64,
 }
 
+/// Lifecycle state of a per-node agent credential stored in `agent_node_credentials`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeCredentialStatus {
+    /// Credential is active and accepted for `/api/v1/agents/*` HMAC-SHA256 authentication.
+    Active,
+    /// Credential has been revoked or rotated out and is permanently rejected.
+    Revoked,
+}
+
+impl NodeCredentialStatus {
+    /// Returns the canonical snake_case wire and storage representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+impl fmt::Display for NodeCredentialStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NodeCredentialStatus {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "active" => Ok(Self::Active),
+            "revoked" => Ok(Self::Revoked),
+            _ => Err(DomainError::InvalidNodeCredentialStatus {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Public metadata for a per-node agent credential (never exposes the plaintext token or hash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NodeCredentialSummary {
+    /// Unique credential token identifier.
+    pub id: String,
+    /// Node UUID bound to this credential.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Lifecycle status (`active` or `revoked`).
+    pub status: NodeCredentialStatus,
+    /// UTC timestamp when the credential was created.
+    pub created_at: DateTime<Utc>,
+    /// UTC timestamp when the credential was rotated, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_at: Option<DateTime<Utc>>,
+    /// UTC timestamp when the credential was revoked, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// UTC timestamp when this credential last authenticated a node agent request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// Response returned once by `POST /api/v1/nodes/{id}/credentials` and
+/// `POST /api/v1/nodes/{id}/credentials/rotate`.
+///
+/// The plaintext `token` is never persisted in SQLite, never logged, and never returned again.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NodeCredentialIssuedResponse {
+    /// Persisted credential metadata (without secret material).
+    pub credential: NodeCredentialSummary,
+    /// One-time plaintext per-node agent secret token.
+    pub token: String,
+}
+
+impl fmt::Debug for NodeCredentialIssuedResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeCredentialIssuedResponse")
+            .field("credential", &self.credential)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response returned by `GET /api/v1/nodes/{id}/credentials` listing metadata only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NodeCredentialsListResponse {
+    /// Target node UUID.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Credential metadata ordered newest-first (never contains plaintext secrets or hashes).
+    pub credentials: Vec<NodeCredentialSummary>,
+}
+
+/// Response returned by `DELETE /api/v1/nodes/{id}/credentials`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RevokeNodeCredentialsResponse {
+    /// Always `true` when revocation succeeded.
+    pub ok: bool,
+    /// Target node UUID.
+    #[schema(value_type = String, format = Uuid)]
+    pub node_id: NodeId,
+    /// Number of previously active credentials revoked by this operation.
+    pub revoked_count: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +420,7 @@ mod tests {
             Permission::SupportAccess,
             Permission::AuditRead,
             Permission::ManageSessions,
+            Permission::ManageNodeCredentials,
         ] {
             assert!(Role::Owner.can(perm), "owner must have {perm}");
         }
@@ -320,6 +432,7 @@ mod tests {
         assert!(!Role::Operator.can(Permission::SupportAccess));
         assert!(!Role::Operator.can(Permission::AuditRead));
         assert!(!Role::Operator.can(Permission::ManageSessions));
+        assert!(!Role::Operator.can(Permission::ManageNodeCredentials));
 
         assert!(Role::Support.can(Permission::Read));
         assert!(Role::Support.can(Permission::SupportAccess));
@@ -328,6 +441,7 @@ mod tests {
         assert!(!Role::Support.can(Permission::InstanceAdmin));
         assert!(!Role::Support.can(Permission::AuditRead));
         assert!(!Role::Support.can(Permission::ManageSessions));
+        assert!(!Role::Support.can(Permission::ManageNodeCredentials));
 
         assert!(Role::Viewer.can(Permission::Read));
         assert!(!Role::Viewer.can(Permission::InstanceLifecycle));
@@ -336,6 +450,7 @@ mod tests {
         assert!(!Role::Viewer.can(Permission::SupportAccess));
         assert!(!Role::Viewer.can(Permission::AuditRead));
         assert!(!Role::Viewer.can(Permission::ManageSessions));
+        assert!(!Role::Viewer.can(Permission::ManageNodeCredentials));
     }
 
     #[test]
@@ -384,5 +499,29 @@ mod tests {
         let sess_dbg = format!("{session:?}");
         assert!(!sess_dbg.contains("csrf-secret-value"));
         assert!(sess_dbg.contains("[REDACTED]"));
+
+        let issued = NodeCredentialIssuedResponse {
+            credential: NodeCredentialSummary {
+                id: "cred-1".to_owned(),
+                node_id: uuid::Uuid::nil(),
+                status: NodeCredentialStatus::Active,
+                created_at: Utc::now(),
+                rotated_at: None,
+                revoked_at: None,
+                last_used_at: None,
+            },
+            token: "bpa_super_secret_token".to_owned(),
+        };
+        let issued_dbg = format!("{issued:?}");
+        assert!(issued_dbg.contains("cred-1"));
+        assert!(!issued_dbg.contains("bpa_super_secret_token"));
+        assert!(issued_dbg.contains("[REDACTED]"));
+
+        for status in [NodeCredentialStatus::Active, NodeCredentialStatus::Revoked] {
+            let parsed: NodeCredentialStatus = status.as_str().parse().expect("parse cred status");
+            assert_eq!(parsed, status);
+            assert_eq!(status.to_string(), status.as_str());
+        }
+        assert!("expired".parse::<NodeCredentialStatus>().is_err());
     }
 }

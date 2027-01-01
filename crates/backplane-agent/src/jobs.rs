@@ -1720,6 +1720,7 @@ mod tests {
         AgentConfig {
             control_url: "http://127.0.0.1:8080".to_owned(),
             agent_token: "test-token".to_owned(),
+            agent_secret: None,
             node_id,
             node_name: "test-node".to_owned(),
             podman_socket: None,

@@ -1,16 +1,25 @@
-//! Node host metrics history route (`GET /api/v1/nodes/{id}/metrics`).
+//! Node host metrics history (`GET /api/v1/nodes/{id}/metrics`) and owner-only per-node agent
+//! credential lifecycle routes (`/api/v1/nodes/{id}/credentials*`).
 
 use std::collections::BTreeMap;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
-use backplane_domain::{ApiErrorBody, NodeGpuMetric, NodeMetricSample, NodeMetricsResponse};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use backplane_domain::{
+    ApiErrorBody, AuditOutcome, NodeCredentialIssuedResponse, NodeCredentialsListResponse,
+    NodeGpuMetric, NodeId, NodeMetricSample, NodeMetricsResponse, RevokeNodeCredentialsResponse,
+    derive_agent_secret_hash,
+};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::AuthContext;
+use crate::crypto::generate_agent_secret_token;
+use crate::db::AuditEventInput;
 use crate::error::ApiError;
 
 /// Query parameters for `GET /api/v1/nodes/{id}/metrics`.
@@ -131,6 +140,310 @@ pub async fn get_node_metrics(
         bucket_seconds,
         samples,
     }))
+}
+
+fn parse_node_id_param(id: &str) -> Result<NodeId, ApiError> {
+    Uuid::parse_str(id.trim()).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_node_id",
+            format!("node id '{id}' is not a valid UUID"),
+        )
+    })
+}
+
+/// Lists per-node agent credential metadata for `id` (`owner` role only).
+///
+/// Plaintext tokens and SHA-256 secret hashes are never returned by this endpoint.
+#[utoipa::path(
+    get,
+    path = "/api/v1/nodes/{id}/credentials",
+    tag = "nodes",
+    operation_id = "getNodeCredentials",
+    security(("sessionCookie" = []), ("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Node UUID")
+    ),
+    responses(
+        (status = 200, description = "Per-node agent credential metadata (secrets never exposed)", body = NodeCredentialsListResponse),
+        (status = 400, description = "Invalid node UUID", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
+        (status = 403, description = "Owner role required", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn get_node_credentials(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<NodeCredentialsListResponse>, ApiError> {
+    let node_id = parse_node_id_param(&id)?;
+    let credentials = state.store.list_node_credentials(node_id).await?;
+    Ok(Json(NodeCredentialsListResponse {
+        node_id,
+        credentials,
+    }))
+}
+
+/// Generates a new active per-node agent credential for `id` (`owner` role only) and returns the
+/// plaintext token **once**.
+///
+/// Only the SHA-256 hash is persisted in SQLite (`agent_node_credentials`); the plaintext secret
+/// is never stored, logged, or returned again. Fails with `409 Conflict` if `id` already has an
+/// active credential (use `POST /api/v1/nodes/{id}/credentials/rotate` instead).
+#[utoipa::path(
+    post,
+    path = "/api/v1/nodes/{id}/credentials",
+    tag = "nodes",
+    operation_id = "postNodeCredentials",
+    security(("sessionCookie" = []), ("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Node UUID")
+    ),
+    responses(
+        (status = 201, description = "Per-node agent credential created; plaintext token returned once", body = NodeCredentialIssuedResponse),
+        (status = 400, description = "Invalid node UUID", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
+        (status = 403, description = "Owner role required, invalid CSRF token, or mismatched Origin", body = ApiErrorBody),
+        (status = 409, description = "Node already has an active credential", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn post_node_credentials(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<NodeCredentialIssuedResponse>), ApiError> {
+    let node_id = parse_node_id_param(&id)?;
+    let now = Utc::now();
+    let token_id = Uuid::new_v4().to_string();
+    let raw_token = generate_agent_secret_token();
+    let secret_hash = derive_agent_secret_hash(&raw_token);
+
+    match state
+        .store
+        .create_node_credential(node_id, &token_id, &secret_hash, now)
+        .await
+    {
+        Ok(credential) => {
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor: auth.user,
+                    role: Some(auth.role),
+                    action: "agent.credential.create".to_owned(),
+                    target: Some(node_id.to_string()),
+                    outcome: AuditOutcome::Success,
+                    ip: Some(auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "node_id": node_id,
+                        "token_id": credential.id,
+                    })),
+                })
+                .await;
+
+            tracing::info!(
+                node_id = %node_id,
+                token_id = %credential.id,
+                "provisioned per-node agent credential"
+            );
+
+            Ok((
+                StatusCode::CREATED,
+                Json(NodeCredentialIssuedResponse {
+                    credential,
+                    token: raw_token,
+                }),
+            ))
+        }
+        Err(err) => {
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor: auth.user,
+                    role: Some(auth.role),
+                    action: "agent.credential.create".to_owned(),
+                    target: Some(node_id.to_string()),
+                    outcome: AuditOutcome::Failure,
+                    ip: Some(auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "node_id": node_id,
+                        "error": err.to_string(),
+                    })),
+                })
+                .await;
+            Err(ApiError::from(err))
+        }
+    }
+}
+
+/// Rotates the active per-node agent credential for `id` (`owner` role only), atomically revoking
+/// prior active credentials and returning the new plaintext token **once**.
+#[utoipa::path(
+    post,
+    path = "/api/v1/nodes/{id}/credentials/rotate",
+    tag = "nodes",
+    operation_id = "postRotateNodeCredentials",
+    security(("sessionCookie" = []), ("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Node UUID")
+    ),
+    responses(
+        (status = 200, description = "Per-node agent credential rotated; new plaintext token returned once", body = NodeCredentialIssuedResponse),
+        (status = 400, description = "Invalid node UUID", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
+        (status = 403, description = "Owner role required, invalid CSRF token, or mismatched Origin", body = ApiErrorBody),
+        (status = 404, description = "No active credential found for node", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn post_rotate_node_credentials(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<NodeCredentialIssuedResponse>), ApiError> {
+    let node_id = parse_node_id_param(&id)?;
+    let now = Utc::now();
+    let new_token_id = Uuid::new_v4().to_string();
+    let raw_token = generate_agent_secret_token();
+    let new_secret_hash = derive_agent_secret_hash(&raw_token);
+
+    match state
+        .store
+        .rotate_node_credential(node_id, &new_token_id, &new_secret_hash, now)
+        .await
+    {
+        Ok((credential, revoked_count)) => {
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor: auth.user,
+                    role: Some(auth.role),
+                    action: "agent.credential.rotate".to_owned(),
+                    target: Some(node_id.to_string()),
+                    outcome: AuditOutcome::Success,
+                    ip: Some(auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "node_id": node_id,
+                        "token_id": credential.id,
+                        "revoked_count": revoked_count,
+                    })),
+                })
+                .await;
+
+            tracing::info!(
+                node_id = %node_id,
+                token_id = %credential.id,
+                revoked_count = revoked_count,
+                "rotated per-node agent credential"
+            );
+
+            Ok((
+                StatusCode::OK,
+                Json(NodeCredentialIssuedResponse {
+                    credential,
+                    token: raw_token,
+                }),
+            ))
+        }
+        Err(err) => {
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor: auth.user,
+                    role: Some(auth.role),
+                    action: "agent.credential.rotate".to_owned(),
+                    target: Some(node_id.to_string()),
+                    outcome: AuditOutcome::Failure,
+                    ip: Some(auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "node_id": node_id,
+                        "error": err.to_string(),
+                    })),
+                })
+                .await;
+            Err(ApiError::from(err))
+        }
+    }
+}
+
+/// Revokes all active per-node agent credentials for `id` (`owner` role only).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/nodes/{id}/credentials",
+    tag = "nodes",
+    operation_id = "deleteNodeCredentials",
+    security(("sessionCookie" = []), ("basicAuth" = [])),
+    params(
+        ("id" = String, Path, description = "Node UUID")
+    ),
+    responses(
+        (status = 200, description = "Node agent credentials revoked", body = RevokeNodeCredentialsResponse),
+        (status = 400, description = "Invalid node UUID", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
+        (status = 403, description = "Owner role required, invalid CSRF token, or mismatched Origin", body = ApiErrorBody),
+        (status = 404, description = "No credentials found for node", body = ApiErrorBody),
+        (status = 500, description = "Internal server error", body = ApiErrorBody)
+    )
+)]
+pub async fn delete_node_credentials(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<RevokeNodeCredentialsResponse>), ApiError> {
+    let node_id = parse_node_id_param(&id)?;
+    let now = Utc::now();
+
+    match state.store.revoke_node_credentials(node_id, now).await {
+        Ok(revoked_count) => {
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor: auth.user,
+                    role: Some(auth.role),
+                    action: "agent.credential.revoke".to_owned(),
+                    target: Some(node_id.to_string()),
+                    outcome: AuditOutcome::Success,
+                    ip: Some(auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "node_id": node_id,
+                        "revoked_count": revoked_count,
+                    })),
+                })
+                .await;
+
+            tracing::info!(
+                node_id = %node_id,
+                revoked_count = revoked_count,
+                "revoked per-node agent credentials"
+            );
+
+            Ok((
+                StatusCode::OK,
+                Json(RevokeNodeCredentialsResponse {
+                    ok: true,
+                    node_id,
+                    revoked_count,
+                }),
+            ))
+        }
+        Err(err) => {
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor: auth.user,
+                    role: Some(auth.role),
+                    action: "agent.credential.revoke".to_owned(),
+                    target: Some(node_id.to_string()),
+                    outcome: AuditOutcome::Failure,
+                    ip: Some(auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "node_id": node_id,
+                        "error": err.to_string(),
+                    })),
+                })
+                .await;
+            Err(ApiError::from(err))
+        }
+    }
 }
 
 #[derive(Default)]

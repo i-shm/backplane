@@ -3,12 +3,16 @@
 import { type DefaultError, type InfiniteData, infiniteQueryOptions, type MutationOptions, queryOptions } from '@tanstack/svelte-query';
 
 import { client } from '../client.gen';
-import { getAuditLog, getAuthSession, getFleet, getHealthz, getJob, getJobArtifact, getNodeMetrics, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postAuthLogin, postAuthLogout, postAuthRevokeSession, postInstance, postInstanceAction, postInstanceRemove, postInstanceResourcesApply, postInstanceUpdate } from '../sdk.gen';
-import type { GetAuditLogData, GetAuditLogError, GetAuditLogResponse, GetAuthSessionData, GetAuthSessionError, GetAuthSessionResponse, GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetNodeMetricsData, GetNodeMetricsError, GetNodeMetricsResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostAuthLoginData, PostAuthLoginError, PostAuthLoginResponse, PostAuthLogoutData, PostAuthLogoutError, PostAuthLogoutResponse, PostAuthRevokeSessionData, PostAuthRevokeSessionError, PostAuthRevokeSessionResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResourcesApplyData, PostInstanceResourcesApplyError, PostInstanceResourcesApplyResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse } from '../types.gen';
+import { deleteNodeCredentials, getAuditLog, getAuthSession, getFleet, getHealthz, getJob, getJobArtifact, getNodeCredentials, getNodeMetrics, getOpenApi, type Options, patchInstanceResources, postAgentHeartbeat, postAgentJobResult, postAuthLogin, postAuthLogout, postAuthRevokeSession, postInstance, postInstanceAction, postInstanceRemove, postInstanceResourcesApply, postInstanceUpdate, postNodeCredentials, postRotateNodeCredentials } from '../sdk.gen';
+import type { DeleteNodeCredentialsData, DeleteNodeCredentialsError, DeleteNodeCredentialsResponse, GetAuditLogData, GetAuditLogError, GetAuditLogResponse, GetAuthSessionData, GetAuthSessionError, GetAuthSessionResponse, GetFleetData, GetFleetError, GetFleetResponse, GetHealthzData, GetHealthzResponse, GetJobArtifactData, GetJobArtifactError, GetJobArtifactResponse, GetJobData, GetJobError, GetJobResponse, GetNodeCredentialsData, GetNodeCredentialsError, GetNodeCredentialsResponse, GetNodeMetricsData, GetNodeMetricsError, GetNodeMetricsResponse, GetOpenApiData, GetOpenApiError, PatchInstanceResourcesData, PatchInstanceResourcesError, PatchInstanceResourcesResponse, PostAgentHeartbeatData, PostAgentHeartbeatError, PostAgentHeartbeatResponse, PostAgentJobResultData, PostAgentJobResultError, PostAgentJobResultResponse, PostAuthLoginData, PostAuthLoginError, PostAuthLoginResponse, PostAuthLogoutData, PostAuthLogoutError, PostAuthLogoutResponse, PostAuthRevokeSessionData, PostAuthRevokeSessionError, PostAuthRevokeSessionResponse, PostInstanceActionData, PostInstanceActionError, PostInstanceActionResponse, PostInstanceData, PostInstanceError, PostInstanceRemoveData, PostInstanceRemoveError, PostInstanceRemoveResponse, PostInstanceResourcesApplyData, PostInstanceResourcesApplyError, PostInstanceResourcesApplyResponse, PostInstanceResponse, PostInstanceUpdateData, PostInstanceUpdateError, PostInstanceUpdateResponse, PostNodeCredentialsData, PostNodeCredentialsError, PostNodeCredentialsResponse, PostRotateNodeCredentialsData, PostRotateNodeCredentialsError, PostRotateNodeCredentialsResponse } from '../types.gen';
 
 /**
  * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
  * claims at most one pending lifecycle job for the reporting node.
+ *
+ * When authenticated via per-node HMAC credentials, `heartbeat.node_id` must match the
+ * authenticated credential's bound node UUID; mismatched payloads are rejected with `409 Conflict`
+ * and audited.
  */
 export const postAgentHeartbeatMutation = (options?: Partial<Options<PostAgentHeartbeatData>>): MutationOptions<PostAgentHeartbeatResponse, PostAgentHeartbeatError, Options<PostAgentHeartbeatData>> => {
     const mutationOptions: MutationOptions<PostAgentHeartbeatResponse, PostAgentHeartbeatError, Options<PostAgentHeartbeatData>> = {
@@ -26,6 +30,10 @@ export const postAgentHeartbeatMutation = (options?: Partial<Options<PostAgentHe
 
 /**
  * Records the terminal execution result of a `running` job reported by a node agent.
+ *
+ * When authenticated via per-node HMAC credentials, both `request.node_id` and the target job's
+ * owning node must match the authenticated node UUID; cross-node submissions are rejected with
+ * `409 Conflict` and audited.
  */
 export const postAgentJobResultMutation = (options?: Partial<Options<PostAgentJobResultData>>): MutationOptions<PostAgentJobResultResponse, PostAgentJobResultError, Options<PostAgentJobResultData>> => {
     const mutationOptions: MutationOptions<PostAgentJobResultResponse, PostAgentJobResultError, Options<PostAgentJobResultData>> = {
@@ -375,6 +383,83 @@ export const getJobArtifactOptions = (options: Options<GetJobArtifactData>) => q
     },
     queryKey: getJobArtifactQueryKey(options)
 });
+
+/**
+ * Revokes all active per-node agent credentials for `id` (`owner` role only).
+ */
+export const deleteNodeCredentialsMutation = (options?: Partial<Options<DeleteNodeCredentialsData>>): MutationOptions<DeleteNodeCredentialsResponse, DeleteNodeCredentialsError, Options<DeleteNodeCredentialsData>> => {
+    const mutationOptions: MutationOptions<DeleteNodeCredentialsResponse, DeleteNodeCredentialsError, Options<DeleteNodeCredentialsData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await deleteNodeCredentials({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+export const getNodeCredentialsQueryKey = (options: Options<GetNodeCredentialsData>) => createQueryKey('getNodeCredentials', options);
+
+/**
+ * Lists per-node agent credential metadata for `id` (`owner` role only).
+ *
+ * Plaintext tokens and SHA-256 secret hashes are never returned by this endpoint.
+ */
+export const getNodeCredentialsOptions = (options: Options<GetNodeCredentialsData>) => queryOptions<GetNodeCredentialsResponse, GetNodeCredentialsError, GetNodeCredentialsResponse, ReturnType<typeof getNodeCredentialsQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await getNodeCredentials({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: getNodeCredentialsQueryKey(options)
+});
+
+/**
+ * Generates a new active per-node agent credential for `id` (`owner` role only) and returns the
+ * plaintext token **once**.
+ *
+ * Only the SHA-256 hash is persisted in SQLite (`agent_node_credentials`); the plaintext secret
+ * is never stored, logged, or returned again. Fails with `409 Conflict` if `id` already has an
+ * active credential (use `POST /api/v1/nodes/{id}/credentials/rotate` instead).
+ */
+export const postNodeCredentialsMutation = (options?: Partial<Options<PostNodeCredentialsData>>): MutationOptions<PostNodeCredentialsResponse, PostNodeCredentialsError, Options<PostNodeCredentialsData>> => {
+    const mutationOptions: MutationOptions<PostNodeCredentialsResponse, PostNodeCredentialsError, Options<PostNodeCredentialsData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postNodeCredentials({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Rotates the active per-node agent credential for `id` (`owner` role only), atomically revoking
+ * prior active credentials and returning the new plaintext token **once**.
+ */
+export const postRotateNodeCredentialsMutation = (options?: Partial<Options<PostRotateNodeCredentialsData>>): MutationOptions<PostRotateNodeCredentialsResponse, PostRotateNodeCredentialsError, Options<PostRotateNodeCredentialsData>> => {
+    const mutationOptions: MutationOptions<PostRotateNodeCredentialsResponse, PostRotateNodeCredentialsError, Options<PostRotateNodeCredentialsData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await postRotateNodeCredentials({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
 
 export const getNodeMetricsQueryKey = (options: Options<GetNodeMetricsData>) => createQueryKey('getNodeMetrics', options);
 
