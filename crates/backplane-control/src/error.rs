@@ -103,6 +103,12 @@ pub enum StoreError {
         /// Current non-running status.
         status: JobStatus,
     },
+    /// Referenced session does not exist.
+    #[error("session '{session_id}' was not found")]
+    SessionNotFound {
+        /// Target session identifier.
+        session_id: String,
+    },
     /// Stored database row failed domain decoding.
     #[error("corrupted database record: {message}")]
     CorruptedRecord {
@@ -161,6 +167,18 @@ impl ApiError {
     #[must_use]
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    /// Creates a `403 Forbidden` API error.
+    #[must_use]
+    pub fn forbidden(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code, message)
+    }
+
+    /// Creates a `429 Too Many Requests` API error.
+    #[must_use]
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
     }
 
     /// Creates a `404 Not Found` API error.
@@ -244,6 +262,9 @@ impl From<StoreError> for ApiError {
                 "job_not_running",
                 format!("job '{job_id}' is in state '{status}' and cannot accept a result"),
             ),
+            StoreError::SessionNotFound { session_id } => {
+                Self::not_found(format!("session '{session_id}' was not found"))
+            }
             other => Self::internal(other),
         }
     }

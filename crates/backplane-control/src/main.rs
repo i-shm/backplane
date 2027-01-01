@@ -25,7 +25,10 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), ControlError> {
     let config = ControlConfig::from_env()?;
     let store = Store::connect(&config.database_url).await?;
-    let state = AppState::new(store, config.auth).with_archive_root(config.archive_root);
+    let state = AppState::new(store, config.auth)
+        .with_users(config.users)
+        .with_basic_auth_enabled(config.allow_basic_auth)
+        .with_archive_root(config.archive_root);
     let router = build_router(state);
 
     let listener = TcpListener::bind(config.bind_addr).await?;

@@ -1,11 +1,16 @@
 //! OS-independent domain types, state mappings, and API contracts for Backplane.
 
+pub mod auth;
 pub mod error;
 pub mod lifecycle;
 pub mod model;
 pub mod platform;
 pub mod state;
 
+pub use auth::{
+    AuditEvent, AuditLogResponse, AuditOutcome, AuthMethod, LoginRequest, Permission, Role,
+    SessionInfo,
+};
 /// Re-exported [`chrono`] crate for timestamp types exposed by domain models.
 pub use chrono;
 pub use error::{ApiErrorBody, ApiErrorDetail, DomainError};

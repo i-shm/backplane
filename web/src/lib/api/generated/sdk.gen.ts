@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetNodeMetricsData, GetNodeMetricsErrors, GetNodeMetricsResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
+import type { GetAuditLogData, GetAuditLogErrors, GetAuditLogResponses, GetAuthSessionData, GetAuthSessionErrors, GetAuthSessionResponses, GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetNodeMetricsData, GetNodeMetricsErrors, GetNodeMetricsResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostAuthLoginData, PostAuthLoginErrors, PostAuthLoginResponses, PostAuthLogoutData, PostAuthLogoutErrors, PostAuthLogoutResponses, PostAuthRevokeSessionData, PostAuthRevokeSessionErrors, PostAuthRevokeSessionResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -46,10 +46,27 @@ export const postAgentJobResult = <ThrowOnError extends boolean = false>(options
 });
 
 /**
+ * Returns paginated security and mutation audit events ordered newest-first (`owner` role only).
+ */
+export const getAuditLog = <ThrowOnError extends boolean = false>(options?: Options<GetAuditLogData, ThrowOnError>): RequestResult<GetAuditLogResponses, GetAuditLogErrors, ThrowOnError> => (options?.client ?? client).get<GetAuditLogResponses, GetAuditLogErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/api/v1/audit',
+    ...options
+});
+
+/**
  * Returns the current read-only fleet snapshot including nodes, platform capabilities, and instances.
  */
 export const getFleet = <ThrowOnError extends boolean = false>(options?: Options<GetFleetData, ThrowOnError>): RequestResult<GetFleetResponses, GetFleetErrors, ThrowOnError> => (options?.client ?? client).get<GetFleetResponses, GetFleetErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/fleet',
     ...options
 });
@@ -69,7 +86,11 @@ export const getFleet = <ThrowOnError extends boolean = false>(options?: Options
  * the existing instance and job without creating duplicates.
  */
 export const postInstance = <ThrowOnError extends boolean = false>(options: Options<PostInstanceData, ThrowOnError>): RequestResult<PostInstanceResponses, PostInstanceErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceResponses, PostInstanceErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances',
     ...options,
     headers: {
@@ -87,7 +108,11 @@ export const postInstance = <ThrowOnError extends boolean = false>(options: Opti
  * generated per request while still enforcing at most one active job per instance.
  */
 export const postInstanceAction = <ThrowOnError extends boolean = false>(options: Options<PostInstanceActionData, ThrowOnError>): RequestResult<PostInstanceActionResponses, PostInstanceActionErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceActionResponses, PostInstanceActionErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/actions',
     ...options,
     headers: {
@@ -114,7 +139,11 @@ export const postInstanceAction = <ThrowOnError extends boolean = false>(options
  * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
  */
 export const postInstanceRemove = <ThrowOnError extends boolean = false>(options: Options<PostInstanceRemoveData, ThrowOnError>): RequestResult<PostInstanceRemoveResponses, PostInstanceRemoveErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceRemoveResponses, PostInstanceRemoveErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/remove',
     ...options,
     headers: {
@@ -139,7 +168,11 @@ export const postInstanceRemove = <ThrowOnError extends boolean = false>(options
  * (`409 Conflict`).
  */
 export const patchInstanceResources = <ThrowOnError extends boolean = false>(options: Options<PatchInstanceResourcesData, ThrowOnError>): RequestResult<PatchInstanceResourcesResponses, PatchInstanceResourcesErrors, ThrowOnError> => (options.client ?? client).patch<PatchInstanceResourcesResponses, PatchInstanceResourcesErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/resources',
     ...options,
     headers: {
@@ -161,7 +194,11 @@ export const patchInstanceResources = <ThrowOnError extends boolean = false>(opt
  * (`409 Conflict`).
  */
 export const postInstanceResourcesApply = <ThrowOnError extends boolean = false>(options: Options<PostInstanceResourcesApplyData, ThrowOnError>): RequestResult<PostInstanceResourcesApplyResponses, PostInstanceResourcesApplyErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceResourcesApplyResponses, PostInstanceResourcesApplyErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/resources/apply',
     ...options,
     headers: {
@@ -183,7 +220,11 @@ export const postInstanceResourcesApply = <ThrowOnError extends boolean = false>
  * Unmanaged discovered containers are rejected with `409 Conflict` (`instance_unmanaged`).
  */
 export const postInstanceUpdate = <ThrowOnError extends boolean = false>(options: Options<PostInstanceUpdateData, ThrowOnError>): RequestResult<PostInstanceUpdateResponses, PostInstanceUpdateErrors, ThrowOnError> => (options.client ?? client).post<PostInstanceUpdateResponses, PostInstanceUpdateErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/instances/{id}/update',
     ...options,
     headers: {
@@ -196,7 +237,11 @@ export const postInstanceUpdate = <ThrowOnError extends boolean = false>(options
  * Returns the current status, attempts, error, and result payload of a lifecycle job.
  */
 export const getJob = <ThrowOnError extends boolean = false>(options: Options<GetJobData, ThrowOnError>): RequestResult<GetJobResponses, GetJobErrors, ThrowOnError> => (options.client ?? client).get<GetJobResponses, GetJobErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/jobs/{id}',
     ...options
 });
@@ -214,7 +259,11 @@ export const getJob = <ThrowOnError extends boolean = false>(options: Options<Ge
  * directory, which may contain secrets or credentials.
  */
 export const getJobArtifact = <ThrowOnError extends boolean = false>(options: Options<GetJobArtifactData, ThrowOnError>): RequestResult<GetJobArtifactResponses, GetJobArtifactErrors, ThrowOnError> => (options.client ?? client).get<GetJobArtifactResponses, GetJobArtifactErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/jobs/{id}/artifact',
     ...options
 });
@@ -223,7 +272,11 @@ export const getJobArtifact = <ThrowOnError extends boolean = false>(options: Op
  * Returns downsampled host utilization metrics for a node over the requested time window.
  */
 export const getNodeMetrics = <ThrowOnError extends boolean = false>(options: Options<GetNodeMetricsData, ThrowOnError>): RequestResult<GetNodeMetricsResponses, GetNodeMetricsErrors, ThrowOnError> => (options.client ?? client).get<GetNodeMetricsResponses, GetNodeMetricsErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/nodes/{id}/metrics',
     ...options
 });
@@ -232,8 +285,67 @@ export const getNodeMetrics = <ThrowOnError extends boolean = false>(options: Op
  * Returns the generated OpenAPI 3.1 JSON specification for the control-plane API.
  */
 export const getOpenApi = <ThrowOnError extends boolean = false>(options?: Options<GetOpenApiData, ThrowOnError>): RequestResult<GetOpenApiResponses, GetOpenApiErrors, ThrowOnError> => (options?.client ?? client).get<GetOpenApiResponses, GetOpenApiErrors, ThrowOnError>({
-    security: [{ scheme: 'basic', type: 'http' }],
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/openapi.json',
+    ...options
+});
+
+/**
+ * Authenticates a console/API user with username and password, rotating any existing session
+ * cookie, setting a fresh `HttpOnly` `backplane_session` cookie, and returning session metadata
+ * plus the session-bound CSRF token.
+ */
+export const postAuthLogin = <ThrowOnError extends boolean = false>(options: Options<PostAuthLoginData, ThrowOnError>): RequestResult<PostAuthLoginResponses, PostAuthLoginErrors, ThrowOnError> => (options.client ?? client).post<PostAuthLoginResponses, PostAuthLoginErrors, ThrowOnError>({
+    url: '/auth/login',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Logs out the current authenticated session, revoking the backing `admin_sessions` record (when
+ * cookie-authenticated) and clearing the `backplane_session` cookie.
+ */
+export const postAuthLogout = <ThrowOnError extends boolean = false>(options?: Options<PostAuthLogoutData, ThrowOnError>): RequestResult<PostAuthLogoutResponses, PostAuthLogoutErrors, ThrowOnError> => (options?.client ?? client).post<PostAuthLogoutResponses, PostAuthLogoutErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/auth/logout',
+    ...options
+});
+
+/**
+ * Returns details of the currently authenticated session, including the session-bound CSRF token
+ * when authenticated by the `backplane_session` cookie.
+ */
+export const getAuthSession = <ThrowOnError extends boolean = false>(options?: Options<GetAuthSessionData, ThrowOnError>): RequestResult<GetAuthSessionResponses, GetAuthSessionErrors, ThrowOnError> => (options?.client ?? client).get<GetAuthSessionResponses, GetAuthSessionErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/auth/session',
+    ...options
+});
+
+/**
+ * Revokes a specific admin session by ID (`owner` role only).
+ */
+export const postAuthRevokeSession = <ThrowOnError extends boolean = false>(options: Options<PostAuthRevokeSessionData, ThrowOnError>): RequestResult<PostAuthRevokeSessionResponses, PostAuthRevokeSessionErrors, ThrowOnError> => (options.client ?? client).post<PostAuthRevokeSessionResponses, PostAuthRevokeSessionErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/auth/sessions/{id}/revoke',
     ...options
 });
 

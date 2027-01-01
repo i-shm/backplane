@@ -14,10 +14,10 @@ use crate::error::ApiError;
     path = "/api/v1/fleet",
     tag = "fleet",
     operation_id = "getFleet",
-    security(("basicAuth" = [])),
+    security(("sessionCookie" = []), ("basicAuth" = [])),
     responses(
         (status = 200, description = "Current fleet snapshot", body = FleetSnapshot),
-        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
         (status = 500, description = "Internal server error", body = ApiErrorBody)
     )
 )]

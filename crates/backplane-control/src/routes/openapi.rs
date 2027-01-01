@@ -12,10 +12,10 @@ use crate::error::ApiError;
     path = "/api/v1/openapi.json",
     tag = "openapi",
     operation_id = "getOpenApi",
-    security(("basicAuth" = [])),
+    security(("sessionCookie" = []), ("basicAuth" = [])),
     responses(
         (status = 200, description = "OpenAPI 3.1 JSON specification"),
-        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody)
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody)
     )
 )]
 pub async fn get_openapi() -> Result<impl IntoResponse, ApiError> {

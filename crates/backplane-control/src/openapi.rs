@@ -1,6 +1,6 @@
 //! OpenAPI 3.1 document assembly for `backplane-control`.
 
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -13,10 +13,12 @@ use crate::AppState;
     info(
         title = "Backplane Control Plane API",
         version = "0.3.0",
-        description = "Fleet inventory, runtime metadata, managed instance profiles, lifecycle actions, image updates, resource limits, durable jobs, and node agent heartbeat API."
+        description = "Fleet inventory, runtime metadata, managed instance profiles, lifecycle actions, image updates, resource limits, durable jobs, admin session authentication, RBAC, audit logging, and node agent heartbeat API."
     ),
     tags(
         (name = "health", description = "Liveness probe"),
+        (name = "auth", description = "Admin session authentication, CSRF token retrieval, and session revocation"),
+        (name = "audit", description = "Owner-only security and mutation audit log"),
         (name = "fleet", description = "Fleet inventory"),
         (name = "nodes", description = "Node hardware inventory and host metrics history"),
         (name = "instances", description = "Managed instance creation and lifecycle actions"),
@@ -33,12 +35,19 @@ impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         let components = openapi.components.get_or_insert_with(Default::default);
         components.add_security_scheme(
+            "sessionCookie",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
+                "backplane_session",
+                "HttpOnly admin session cookie obtained from POST /auth/login (pair with X-CSRF-Token on state-changing requests)",
+            ))),
+        );
+        components.add_security_scheme(
             "basicAuth",
             SecurityScheme::Http(
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Basic)
                     .description(Some(
-                        "HTTP Basic authentication for console and admin API routes",
+                        "Legacy HTTP Basic authentication for automation and emergency owner access",
                     ))
                     .build(),
             ),
@@ -62,6 +71,11 @@ impl Modify for SecurityAddon {
 pub fn build_openapi() -> utoipa::openapi::OpenApi {
     let (_, mut openapi) = OpenApiRouter::<AppState>::with_openapi(ApiDoc::openapi())
         .routes(routes!(crate::routes::health::healthz))
+        .routes(routes!(crate::routes::auth::post_login))
+        .routes(routes!(crate::routes::auth::get_session))
+        .routes(routes!(crate::routes::auth::post_logout))
+        .routes(routes!(crate::routes::auth::post_revoke_session))
+        .routes(routes!(crate::routes::audit::get_audit))
         .routes(routes!(crate::routes::heartbeat::post_heartbeat))
         .routes(routes!(crate::routes::jobs::post_job_result))
         .routes(routes!(crate::routes::fleet::get_fleet))
@@ -108,6 +122,11 @@ mod tests {
             serde_json::from_str(&first).expect("valid OpenAPI JSON document");
         let paths = parsed["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/healthz"));
+        assert!(paths.contains_key("/auth/login"));
+        assert!(paths.contains_key("/auth/session"));
+        assert!(paths.contains_key("/auth/logout"));
+        assert!(paths.contains_key("/auth/sessions/{id}/revoke"));
+        assert!(paths.contains_key("/api/v1/audit"));
         assert!(paths.contains_key("/api/v1/fleet"));
         assert!(paths.contains_key("/api/v1/nodes/{id}/metrics"));
         assert!(paths.contains_key("/api/v1/instances"));
@@ -126,6 +145,13 @@ mod tests {
             .as_object()
             .expect("schemas object");
         for schema_name in [
+            "LoginRequest",
+            "SessionInfo",
+            "Role",
+            "AuthMethod",
+            "AuditEvent",
+            "AuditOutcome",
+            "AuditLogResponse",
             "CreateInstanceRequest",
             "CreateInstanceResponse",
             "InstanceActionRequest",
@@ -163,6 +189,7 @@ mod tests {
         let schemes = parsed["components"]["securitySchemes"]
             .as_object()
             .expect("securitySchemes object");
+        assert!(schemes.contains_key("sessionCookie"));
         assert!(schemes.contains_key("basicAuth"));
         assert!(schemes.contains_key("bearerAuth"));
     }

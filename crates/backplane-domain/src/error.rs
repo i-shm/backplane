@@ -55,6 +55,18 @@ pub enum DomainError {
         /// The unrecognized input string.
         value: String,
     },
+    /// An unknown RBAC role string was encountered.
+    #[error("invalid role: {value}")]
+    InvalidRole {
+        /// The unrecognized input string.
+        value: String,
+    },
+    /// An unknown audit outcome string was encountered.
+    #[error("invalid audit outcome: {value}")]
+    InvalidAuditOutcome {
+        /// The unrecognized input string.
+        value: String,
+    },
     /// An instance specification failed domain validation.
     #[error("invalid instance spec field '{field}': {reason}")]
     InvalidInstanceSpec {

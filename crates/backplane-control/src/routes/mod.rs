@@ -1,5 +1,7 @@
 //! HTTP route handlers for `backplane-control`.
 
+pub mod audit;
+pub mod auth;
 pub mod fleet;
 pub mod health;
 pub mod heartbeat;

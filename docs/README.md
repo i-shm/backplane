@@ -9,7 +9,8 @@ Backplane documentation is split by purpose. Start with the root [README](../REA
 3. [Platform abstraction and OS tiers (ADR 0002)](adr/0002-platform-abstraction.md) — the `backplane-platform` contract, Tier 1/Tier 2 support matrix, capability negotiations, and per-OS adapters.
 4. [Phase 2 lifecycle plan](superpowers/plans/2026-12-29-backplane-phase-2-lifecycle.md) — managed instance lifecycle, jobs, and agent result flow.
 5. [Phase 1 implementation plan](superpowers/plans/2026-12-29-backplane-phase-1-foundation.md) — task-by-task implementation scope and acceptance criteria for the read-only foundation.
-6. [Deployment guide](deployment.md) — production/systemd deployment layout, environment variables, verification, CSP notes, and rollback.
+6. [Security architecture (Phase 1a)](security.md) — admin sessions, cookies, CSRF/Origin protection, RBAC roles, login rate limiting, security headers, and audit logging.
+7. [Deployment guide](deployment.md) — production/systemd deployment layout, environment variables, verification, CSP notes, and rollback.
 
 ## Reference and registers
 
