@@ -1,8 +1,12 @@
 //! Environment-driven configuration for `backplane-control` with fail-closed auth validation.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+
+use backplane_domain::Role;
+use serde::Deserialize;
 
 use crate::error::ConfigError;
 
@@ -34,6 +38,27 @@ impl fmt::Debug for AuthConfig {
     }
 }
 
+/// Additional statically configured user credential loaded from `BACKPLANE_USERS` JSON.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct ConfiguredUser {
+    /// Unique account username.
+    pub username: String,
+    /// Account password (redacted in [`fmt::Debug`]).
+    pub password: String,
+    /// Assigned RBAC role (`owner`, `operator`, `support`, or `viewer`).
+    pub role: Role,
+}
+
+impl fmt::Debug for ConfiguredUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfiguredUser")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("role", &self.role)
+            .finish()
+    }
+}
+
 /// Complete runtime configuration for `backplane-control`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ControlConfig {
@@ -43,6 +68,10 @@ pub struct ControlConfig {
     pub database_url: String,
     /// Required pilot authentication configuration.
     pub auth: AuthConfig,
+    /// Additional role-scoped users loaded from `BACKPLANE_USERS` (optional).
+    pub users: Vec<ConfiguredUser>,
+    /// Whether legacy HTTP Basic authentication fallback is enabled (default `true`).
+    pub allow_basic_auth: bool,
     /// Root directory containing export/archive ZIP artifacts served by `GET /api/v1/jobs/{id}/artifact`.
     ///
     /// In the single-node pilot, `backplane-control` and `backplane-agent` share this directory via
@@ -56,6 +85,8 @@ impl fmt::Debug for ControlConfig {
             .field("bind_addr", &self.bind_addr)
             .field("database_url", &self.database_url)
             .field("auth", &self.auth)
+            .field("users", &self.users)
+            .field("allow_basic_auth", &self.allow_basic_auth)
             .field("archive_root", &self.archive_root)
             .finish()
     }
@@ -96,6 +127,13 @@ impl ControlConfig {
         let admin_password = require_non_empty(&lookup, "BACKPLANE_ADMIN_PASSWORD")?;
         let agent_token = require_non_empty(&lookup, "BACKPLANE_AGENT_TOKEN")?;
 
+        let users = parse_configured_users(lookup("BACKPLANE_USERS").as_deref(), &admin_user)?;
+        let allow_basic_auth = parse_optional_bool(
+            lookup("BACKPLANE_ALLOW_BASIC_AUTH").as_deref(),
+            "BACKPLANE_ALLOW_BASIC_AUTH",
+            true,
+        )?;
+
         let archive_root = resolve_archive_root(
             lookup("BACKPLANE_ARCHIVE_ROOT").as_deref(),
             lookup("BACKPLANE_DATA_ROOT").as_deref(),
@@ -109,8 +147,72 @@ impl ControlConfig {
                 admin_password,
                 agent_token,
             },
+            users,
+            allow_basic_auth,
             archive_root,
         })
+    }
+}
+
+fn parse_configured_users(
+    raw: Option<&str>,
+    bootstrap_admin_user: &str,
+) -> Result<Vec<ConfiguredUser>, ConfigError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+
+    let parsed: Vec<ConfiguredUser> =
+        serde_json::from_str(trimmed).map_err(|err| ConfigError::InvalidEnv {
+            name: "BACKPLANE_USERS",
+            reason: format!("expected JSON array of {{username, password, role}}: {err}"),
+        })?;
+
+    let mut seen = HashSet::with_capacity(parsed.len() + 1);
+    seen.insert(bootstrap_admin_user.trim().to_owned());
+
+    let mut validated = Vec::with_capacity(parsed.len());
+    for mut user in parsed {
+        user.username = user.username.trim().to_owned();
+        if user.username.is_empty() {
+            return Err(ConfigError::InvalidEnv {
+                name: "BACKPLANE_USERS",
+                reason: "configured user username must not be empty".to_owned(),
+            });
+        }
+        if user.password.trim().is_empty() {
+            return Err(ConfigError::InvalidEnv {
+                name: "BACKPLANE_USERS",
+                reason: format!("configured user '{}' password must not be empty", user.username),
+            });
+        }
+        if !seen.insert(user.username.clone()) {
+            return Err(ConfigError::InvalidEnv {
+                name: "BACKPLANE_USERS",
+                reason: format!("duplicate username '{}' in BACKPLANE_USERS", user.username),
+            });
+        }
+        validated.push(user);
+    }
+
+    Ok(validated)
+}
+
+fn parse_optional_bool(
+    raw: Option<&str>,
+    name: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(ConfigError::InvalidEnv {
+            name,
+            reason: format!("invalid boolean '{other}'; expected true/false or 1/0"),
+        }),
     }
 }
 
@@ -273,5 +375,50 @@ mod tests {
         let err =
             ControlConfig::from_lookup(lookup_from(&env)).expect_err("must reject invalid bind");
         assert!(matches!(err, ConfigError::InvalidEnv { .. }));
+    }
+
+    #[test]
+    fn parses_configured_users_and_allow_basic_auth_flag() {
+        let env = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_AGENT_TOKEN", "tok"),
+            ("BACKPLANE_ALLOW_BASIC_AUTH", "false"),
+            (
+                "BACKPLANE_USERS",
+                r#"[{"username":"alice","password":"alice-secret","role":"operator"},{"username":"bob","password":"bob-secret","role":"viewer"}]"#,
+            ),
+        ]);
+
+        let cfg = ControlConfig::from_lookup(lookup_from(&env)).expect("valid extended config");
+        assert!(!cfg.allow_basic_auth);
+        assert_eq!(cfg.users.len(), 2);
+        assert_eq!(cfg.users[0].username, "alice");
+        assert_eq!(cfg.users[0].role, Role::Operator);
+        assert_eq!(cfg.users[1].username, "bob");
+        assert_eq!(cfg.users[1].role, Role::Viewer);
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("alice-secret"));
+        assert!(!dbg.contains("bob-secret"));
+
+        let bad_users = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_AGENT_TOKEN", "tok"),
+            (
+                "BACKPLANE_USERS",
+                r#"[{"username":"ops","password":"dup","role":"viewer"}]"#,
+            ),
+        ]);
+        assert!(ControlConfig::from_lookup(lookup_from(&bad_users)).is_err());
+
+        let bad_bool = HashMap::from([
+            ("BACKPLANE_ADMIN_USER", "ops"),
+            ("BACKPLANE_ADMIN_PASSWORD", "pass"),
+            ("BACKPLANE_AGENT_TOKEN", "tok"),
+            ("BACKPLANE_ALLOW_BASIC_AUTH", "maybe"),
+        ]);
+        assert!(ControlConfig::from_lookup(lookup_from(&bad_bool)).is_err());
     }
 }

@@ -24,13 +24,13 @@ use crate::error::ApiError;
     path = "/api/v1/jobs/{id}",
     tag = "jobs",
     operation_id = "getJob",
-    security(("basicAuth" = [])),
+    security(("sessionCookie" = []), ("basicAuth" = [])),
     params(
         ("id" = String, Path, description = "Lifecycle job identifier")
     ),
     responses(
         (status = 200, description = "Job status and execution metadata", body = JobSummary),
-        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
         (status = 404, description = "Job not found", body = ApiErrorBody),
         (status = 500, description = "Internal server error", body = ApiErrorBody)
     )
@@ -62,14 +62,15 @@ pub async fn get_job(
     path = "/api/v1/jobs/{id}/artifact",
     tag = "jobs",
     operation_id = "getJobArtifact",
-    security(("basicAuth" = [])),
+    security(("sessionCookie" = []), ("basicAuth" = [])),
     params(
         ("id" = String, Path, description = "Lifecycle job identifier")
     ),
     responses(
         (status = 200, description = "ZIP archive artifact bytes", body = Vec<u8>, content_type = "application/zip"),
         (status = 400, description = "Job kind does not produce an artifact or artifact path is invalid", body = ApiErrorBody),
-        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
+        (status = 403, description = "Insufficient permissions", body = ApiErrorBody),
         (status = 404, description = "Job or artifact file not found", body = ApiErrorBody),
         (status = 409, description = "Job has not succeeded yet", body = ApiErrorBody),
         (status = 500, description = "Internal server error", body = ApiErrorBody)

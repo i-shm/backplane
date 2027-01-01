@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Backplane Control Plane API",
-    "description": "Fleet inventory, runtime metadata, managed instance profiles, lifecycle actions, image updates, resource limits, durable jobs, and node agent heartbeat API.",
+    "description": "Fleet inventory, runtime metadata, managed instance profiles, lifecycle actions, image updates, resource limits, durable jobs, admin session authentication, RBAC, audit logging, and node agent heartbeat API.",
     "license": {
       "name": ""
     },
@@ -182,26 +182,106 @@
         ]
       }
     },
-    "/api/v1/fleet": {
+    "/api/v1/audit": {
       "get": {
         "tags": [
-          "fleet"
+          "audit"
         ],
-        "summary": "Returns the current read-only fleet snapshot including nodes, platform capabilities, and instances.",
-        "operationId": "getFleet",
+        "summary": "Returns paginated security and mutation audit events ordered newest-first (`owner` role only).",
+        "operationId": "getAuditLog",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of events to return (1..=500, default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Pagination offset (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Optional RFC3339 lower-bound timestamp filter (at >= since)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "Optional exact actor username filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "description": "Optional exact action name filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Optional outcome filter (success, failure, denied, locked_out)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Current fleet snapshot",
+            "description": "Paginated audit events",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FleetSnapshot"
+                  "$ref": "#/components/schemas/AuditLogResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
                 }
               }
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -222,6 +302,58 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/fleet": {
+      "get": {
+        "tags": [
+          "fleet"
+        ],
+        "summary": "Returns the current read-only fleet snapshot including nodes, platform capabilities, and instances.",
+        "operationId": "getFleet",
+        "responses": {
+          "200": {
+            "description": "Current fleet snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetSnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -282,7 +414,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -323,6 +465,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -392,7 +537,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -433,6 +588,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -502,7 +660,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -543,6 +711,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -600,7 +771,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -641,6 +822,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -710,7 +894,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -751,6 +945,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -820,7 +1017,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -862,6 +1069,9 @@
         },
         "security": [
           {
+            "sessionCookie": []
+          },
+          {
             "basicAuth": []
           }
         ]
@@ -897,7 +1107,7 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -928,6 +1138,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -980,7 +1193,17 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -1021,6 +1244,9 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -1076,7 +1302,7 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -1108,6 +1334,9 @@
         },
         "security": [
           {
+            "sessionCookie": []
+          },
+          {
             "basicAuth": []
           }
         ]
@@ -1125,7 +1354,7 @@
             "description": "OpenAPI 3.1 JSON specification"
           },
           "401": {
-            "description": "Missing or invalid Basic credentials",
+            "description": "Missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -1136,6 +1365,238 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Authenticates a console/API user with username and password, rotating any existing session\ncookie, setting a fresh `HttpOnly` `backplane_session` cookie, and returning session metadata\nplus the session-bound CSRF token.",
+        "operationId": "postAuthLogin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated session created; Set-Cookie sets backplane_session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid login payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed login attempts; check Retry-After header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Logs out the current authenticated session, revoking the backing `admin_sessions` record (when\ncookie-authenticated) and clearing the `backplane_session` cookie.",
+        "operationId": "postAuthLogout",
+        "responses": {
+          "200": {
+            "description": "Session revoked and cookie cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated or expired session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing/invalid CSRF token or mismatched Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/auth/session": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Returns details of the currently authenticated session, including the session-bound CSRF token\nwhen authenticated by the `backplane_session` cookie.",
+        "operationId": "getAuthSession",
+        "responses": {
+          "200": {
+            "description": "Current authenticated session metadata and CSRF token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated or expired session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/auth/sessions/{id}/revoke": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revokes a specific admin session by ID (`owner` role only).",
+        "operationId": "postAuthRevokeSession",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier to revoke",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Target session revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated or expired session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions, invalid CSRF token, or mismatched Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
           {
             "basicAuth": []
           }
@@ -1300,6 +1761,124 @@
             "description": "Enqueued (or idempotently replayed) `update_resources` job."
           }
         }
+      },
+      "AuditEvent": {
+        "type": "object",
+        "description": "Persistent security and mutation audit record returned by `GET /api/v1/audit`.",
+        "required": [
+          "id",
+          "at",
+          "actor",
+          "action",
+          "outcome"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Structured action name (for example `auth.login`, `instance.create`, `rbac.denied`)."
+          },
+          "actor": {
+            "type": "string",
+            "description": "Username or principal that initiated the action."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the event was recorded."
+          },
+          "details": {
+            "description": "Structured, non-secret diagnostic details associated with the event."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic audit event sequence identifier."
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client IP address observed by the control plane, if available."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditOutcome",
+            "description": "Outcome classification (`success`, `failure`, `denied`, `locked_out`)."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Role",
+                "description": "Effective RBAC role of the actor when known."
+              }
+            ]
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target identifier (such as an instance ID, session ID, or HTTP route)."
+          }
+        }
+      },
+      "AuditLogResponse": {
+        "type": "object",
+        "description": "Paginated audit log query response returned by `GET /api/v1/audit`.",
+        "required": [
+          "events",
+          "limit",
+          "offset",
+          "total"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEvent"
+            },
+            "description": "Matching audit events ordered newest-first."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Applied maximum page size.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Applied pagination offset.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total matching audit events across all pages.",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditOutcome": {
+        "type": "string",
+        "description": "Outcome classification recorded on an [`AuditEvent`].",
+        "enum": [
+          "success",
+          "failure",
+          "denied",
+          "locked_out"
+        ]
+      },
+      "AuthMethod": {
+        "type": "string",
+        "description": "Mechanism used to authenticate the current request.",
+        "enum": [
+          "session",
+          "basic"
+        ]
       },
       "CreateInstanceRequest": {
         "type": "object",
@@ -1973,6 +2552,24 @@
           "status": {
             "$ref": "#/components/schemas/JobStatus",
             "description": "Current durable job status."
+          }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "description": "Request body for `POST /auth/login`.",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "Account password (never logged or echoed)."
+          },
+          "username": {
+            "type": "string",
+            "description": "Account username."
           }
         }
       },
@@ -2699,6 +3296,16 @@
           }
         }
       },
+      "Role": {
+        "type": "string",
+        "description": "Coarse-grained RBAC role assigned to an authenticated Backplane console/API principal.",
+        "enum": [
+          "owner",
+          "operator",
+          "support",
+          "viewer"
+        ]
+      },
       "RuntimeKind": {
         "type": "string",
         "description": "Container runtime kind used by a node agent.",
@@ -2708,6 +3315,67 @@
           "podman_wsl2",
           "podman_remote"
         ]
+      },
+      "SessionInfo": {
+        "type": "object",
+        "description": "Authenticated session details returned by `POST /auth/login` and `GET /auth/session`.",
+        "required": [
+          "user",
+          "role",
+          "auth_method"
+        ],
+        "properties": {
+          "auth_method": {
+            "$ref": "#/components/schemas/AuthMethod",
+            "description": "Authentication method (`session` or `basic`)."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Session creation timestamp (present for cookie sessions)."
+          },
+          "csrf_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Session-bound CSRF token required in `X-CSRF-Token` for cookie-authenticated writes."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Absolute session expiration timestamp (present for cookie sessions)."
+          },
+          "idle_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Sliding idle expiration timestamp based on last activity (present for cookie sessions)."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "Effective RBAC role."
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque session identifier (present for cookie sessions; omitted for Basic auth)."
+          },
+          "user": {
+            "type": "string",
+            "description": "Authenticated username."
+          }
+        }
       },
       "SupportTier": {
         "type": "string",
@@ -2846,12 +3514,18 @@
       "basicAuth": {
         "type": "http",
         "scheme": "basic",
-        "description": "HTTP Basic authentication for console and admin API routes"
+        "description": "Legacy HTTP Basic authentication for automation and emergency owner access"
       },
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
         "description": "HTTP Bearer token authentication for node agent heartbeats and job results"
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "backplane_session",
+        "description": "HttpOnly admin session cookie obtained from POST /auth/login (pair with X-CSRF-Token on state-changing requests)"
       }
     }
   },
@@ -2859,6 +3533,14 @@
     {
       "name": "health",
       "description": "Liveness probe"
+    },
+    {
+      "name": "auth",
+      "description": "Admin session authentication, CSRF token retrieval, and session revocation"
+    },
+    {
+      "name": "audit",
+      "description": "Owner-only security and mutation audit log"
     },
     {
       "name": "fleet",

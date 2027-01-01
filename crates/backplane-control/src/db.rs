@@ -1,19 +1,21 @@
 //! SQLite persistence layer with embedded migrations, fleet queries, and durable lifecycle jobs.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
 use backplane_domain::{
-    AgentHeartbeat, AgentJob, CreateInstanceJobPayload, CreateInstanceRequest,
-    CreateInstanceResponse, DEFAULT_WEBAPP_USERNAME, DesktopStatus, FleetSnapshot, FleetSummary,
-    HERMES_GATEWAY_PORT, HealthStatus, InstanceAction, InstanceActionJobPayload, InstanceId,
-    InstanceProfile, InstanceSpec, InstanceState, InstanceSummary, JobKind, JobResultRequest,
-    JobResultStatus, JobStatus, JobSummary, NodeGpuMetric, NodeHardware, NodeId, NodeMetricSample,
-    NodeStatus, NodeSummary, PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode,
-    ReportedInstance, UpdateInstanceJobPayload, UpdateInstanceRequest,
-    UpdateInstanceResourcesRequest, UpdateInstanceResourcesResponse, UpdateResourcesJobPayload,
-    WebappCredentials, WebappProvisioning, validate_image_reference, validate_webapp_username,
+    AgentHeartbeat, AgentJob, AuditEvent, AuditLogResponse, AuditOutcome, CreateInstanceJobPayload,
+    CreateInstanceRequest, CreateInstanceResponse, DEFAULT_WEBAPP_USERNAME, DesktopStatus,
+    FleetSnapshot, FleetSummary, HERMES_GATEWAY_PORT, HealthStatus, InstanceAction,
+    InstanceActionJobPayload, InstanceId, InstanceProfile, InstanceSpec, InstanceState,
+    InstanceSummary, JobKind, JobResultRequest, JobResultStatus, JobStatus, JobSummary,
+    NodeGpuMetric, NodeHardware, NodeId, NodeMetricSample, NodeStatus, NodeSummary,
+    PlatformCapabilities, PortMapping, RemoveInstanceRequest, RemoveMode, ReportedInstance, Role,
+    UpdateInstanceJobPayload, UpdateInstanceRequest, UpdateInstanceResourcesRequest,
+    UpdateInstanceResourcesResponse, UpdateResourcesJobPayload, WebappCredentials,
+    WebappProvisioning, validate_image_reference, validate_webapp_username,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
@@ -28,6 +30,126 @@ pub const DEFAULT_STALE_AFTER_SECS: i64 = 30;
 const DESIRED_STATE_RUNNING: &str = "running";
 const DESIRED_STATE_STOPPED: &str = "stopped";
 const DESIRED_STATE_DELETED: &str = "deleted";
+
+/// Persisted admin session row stored in `admin_sessions` (stores only the SHA-256 hash of the
+/// session token, never plaintext).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    /// Opaque session identifier.
+    pub id: String,
+    /// Hex-encoded SHA-256 hash of the raw session cookie token.
+    pub token_hash: String,
+    /// Authenticated username.
+    pub user: String,
+    /// Effective RBAC role.
+    pub role: Role,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// UTC absolute expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+    /// Optional UTC revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// UTC timestamp of most recent authenticated activity.
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Input parameters for inserting a newly minted admin session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSessionInput {
+    /// Opaque session identifier.
+    pub id: String,
+    /// Hex-encoded SHA-256 hash of the raw session cookie token.
+    pub token_hash: String,
+    /// Authenticated username.
+    pub user: String,
+    /// Effective RBAC role.
+    pub role: Role,
+    /// UTC creation timestamp (also used as initial `last_seen_at`).
+    pub created_at: DateTime<Utc>,
+    /// UTC absolute expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Persisted DB user row stored in `admin_users`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdminUserRecord {
+    /// Unique login username.
+    pub username: String,
+    /// Encoded PBKDF2-HMAC-SHA256 password hash.
+    pub password_hash: String,
+    /// Assigned RBAC role.
+    pub role: Role,
+    /// Whether this account is disabled.
+    pub disabled: bool,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// UTC last-updated timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for AdminUserRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminUserRecord")
+            .field("username", &self.username)
+            .field("password_hash", &"[REDACTED]")
+            .field("role", &self.role)
+            .field("disabled", &self.disabled)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Input payload for appending a record to `audit_events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEventInput {
+    /// UTC timestamp of the event.
+    pub at: DateTime<Utc>,
+    /// Username or principal performing the action.
+    pub actor: String,
+    /// Effective RBAC role when known.
+    pub role: Option<Role>,
+    /// Structured action name (for example `auth.login`, `instance.create`, `rbac.denied`).
+    pub action: String,
+    /// Optional target identifier (instance ID, session ID, or request path).
+    pub target: Option<String>,
+    /// Outcome classification.
+    pub outcome: AuditOutcome,
+    /// Optional client IP address.
+    pub ip: Option<String>,
+    /// Optional non-secret structured details payload.
+    pub details: Option<serde_json::Value>,
+}
+
+/// Query filter for listing persisted audit events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFilter {
+    /// Maximum number of records to return.
+    pub limit: u32,
+    /// Zero-based pagination offset.
+    pub offset: u64,
+    /// Optional lower bound (`at >= since`).
+    pub since: Option<DateTime<Utc>>,
+    /// Optional exact actor filter.
+    pub actor: Option<String>,
+    /// Optional exact action filter.
+    pub action: Option<String>,
+    /// Optional exact outcome filter.
+    pub outcome: Option<AuditOutcome>,
+}
+
+impl Default for AuditFilter {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            offset: 0,
+            since: None,
+            actor: None,
+            action: None,
+            outcome: None,
+        }
+    }
+}
 
 /// SQLite-backed store for nodes, instances, declarative revisions, and durable lifecycle jobs.
 #[derive(Debug, Clone)]
@@ -2238,6 +2360,493 @@ impl Store {
         }
         Ok(samples)
     }
+
+    /// Persists a newly created admin session storing only the SHA-256 hash of the session token.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlx`] on database failures.
+    pub async fn create_session(
+        &self,
+        input: &NewSessionInput,
+    ) -> Result<SessionRecord, StoreError> {
+        let created_str = format_timestamp(input.created_at);
+        let expires_str = format_timestamp(input.expires_at);
+
+        sqlx::query(
+            r#"
+            INSERT INTO admin_sessions (
+                id, token_hash, user, role, created_at, expires_at, revoked_at, last_seen_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
+            "#,
+        )
+        .bind(&input.id)
+        .bind(&input.token_hash)
+        .bind(&input.user)
+        .bind(input.role.as_str())
+        .bind(&created_str)
+        .bind(&expires_str)
+        .bind(&created_str)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(SessionRecord {
+            id: input.id.clone(),
+            token_hash: input.token_hash.clone(),
+            user: input.user.clone(),
+            role: input.role,
+            created_at: input.created_at,
+            expires_at: input.expires_at,
+            revoked_at: None,
+            last_seen_at: input.created_at,
+        })
+    }
+
+    /// Looks up a session by its SHA-256 token hash, enforces non-revocation, absolute TTL, and
+    /// idle TTL, and updates `last_seen_at = now` on success.
+    ///
+    /// Returns `Ok(None)` when no session matches or the session is revoked, expired, or idle-expired.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn validate_and_touch_session(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        idle_ttl: chrono::Duration,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, token_hash, user, role, created_at, expires_at, revoked_at, last_seen_at
+            FROM admin_sessions
+            WHERE token_hash = ?1
+            "#,
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let mut session = decode_session_record(&row)?;
+        if session.revoked_at.is_some() {
+            return Ok(None);
+        }
+        if now >= session.expires_at {
+            return Ok(None);
+        }
+        if now.signed_duration_since(session.last_seen_at) >= idle_ttl {
+            return Ok(None);
+        }
+
+        let now_str = format_timestamp(now);
+        let updated = sqlx::query(
+            r#"
+            UPDATE admin_sessions
+            SET last_seen_at = ?1
+            WHERE id = ?2 AND revoked_at IS NULL
+            "#,
+        )
+        .bind(&now_str)
+        .bind(&session.id)
+        .execute(&self.pool)
+        .await?;
+
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+
+        session.last_seen_at = now;
+        Ok(Some(session))
+    }
+
+    /// Fetches a session record by its identifier, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn get_session_by_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, token_hash, user, role, created_at, expires_at, revoked_at, last_seen_at
+            FROM admin_sessions
+            WHERE id = ?1
+            "#,
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(decode_session_record(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Updates a session's `last_seen_at` timestamp explicitly (primarily for deterministic idle
+    /// expiration testing).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::SessionNotFound`] if the session does not exist, or database errors.
+    pub async fn set_session_last_seen(
+        &self,
+        session_id: &str,
+        last_seen_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let ts = format_timestamp(last_seen_at);
+        let res = sqlx::query("UPDATE admin_sessions SET last_seen_at = ?1 WHERE id = ?2")
+            .bind(&ts)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::SessionNotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Updates a session's `expires_at` timestamp explicitly (primarily for deterministic absolute
+    /// expiration testing).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::SessionNotFound`] if the session does not exist, or database errors.
+    pub async fn set_session_expires_at(
+        &self,
+        session_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let ts = format_timestamp(expires_at);
+        let res = sqlx::query("UPDATE admin_sessions SET expires_at = ?1 WHERE id = ?2")
+            .bind(&ts)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::SessionNotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Revokes an admin session by its identifier, returning `true` if newly revoked or `false` if
+    /// already revoked.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::SessionNotFound`] when no session matches `session_id`, or database
+    /// errors.
+    pub async fn revoke_session_by_id(
+        &self,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let existing = sqlx::query("SELECT revoked_at FROM admin_sessions WHERE id = ?1")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
+
+        let Some(row) = existing else {
+            return Err(StoreError::SessionNotFound {
+                session_id: session_id.to_owned(),
+            });
+        };
+
+        let revoked_at: Option<String> = row.try_get("revoked_at")?;
+        if revoked_at.is_some() {
+            return Ok(false);
+        }
+
+        let now_str = format_timestamp(now);
+        let res = sqlx::query(
+            "UPDATE admin_sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now_str)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Revokes an admin session by its SHA-256 token hash (used during login token rotation).
+    ///
+    /// Returns `true` if an active session was revoked.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlx`] on database failures.
+    pub async fn revoke_session_by_hash(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let now_str = format_timestamp(now);
+        let res = sqlx::query(
+            "UPDATE admin_sessions SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now_str)
+        .bind(token_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Inserts or updates a local DB user in `admin_users`.
+    ///
+    /// `password_hash` must already be hashed (for example via [`crate::crypto::hash_password`]);
+    /// plaintext passwords must never be passed here.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlx`] on database failures.
+    pub async fn upsert_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: Role,
+        disabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let now_str = format_timestamp(now);
+        let disabled_i64 = i64::from(disabled);
+
+        sqlx::query(
+            r#"
+            INSERT INTO admin_users (username, password_hash, role, disabled, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(username) DO UPDATE SET
+                password_hash = excluded.password_hash,
+                role = excluded.role,
+                disabled = excluded.disabled,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(username.trim())
+        .bind(password_hash)
+        .bind(role.as_str())
+        .bind(disabled_i64)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Fetches an enabled (`disabled = 0`) user from `admin_users`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn get_active_user(
+        &self,
+        username: &str,
+    ) -> Result<Option<AdminUserRecord>, StoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT username, password_hash, role, disabled, created_at, updated_at
+            FROM admin_users
+            WHERE username = ?1 AND disabled = 0
+            "#,
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let role_raw: String = row.try_get("role")?;
+        let role = Role::from_str(&role_raw).map_err(|err| StoreError::CorruptedRecord {
+            message: err.to_string(),
+        })?;
+        let disabled_i64: i64 = row.try_get("disabled")?;
+        let created_raw: String = row.try_get("created_at")?;
+        let updated_raw: String = row.try_get("updated_at")?;
+
+        Ok(Some(AdminUserRecord {
+            username: row.try_get("username")?,
+            password_hash: row.try_get("password_hash")?,
+            role,
+            disabled: disabled_i64 != 0,
+            created_at: parse_timestamp(&created_raw)?,
+            updated_at: parse_timestamp(&updated_raw)?,
+        }))
+    }
+
+    /// Appends an immutable security or mutation audit record into `audit_events`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on JSON serialization or database failures.
+    pub async fn insert_audit_event(
+        &self,
+        event: &AuditEventInput,
+    ) -> Result<AuditEvent, StoreError> {
+        let at_str = format_timestamp(event.at);
+        let role_str = event.role.map(Role::as_str);
+        let details_json = match &event.details {
+            Some(value) => Some(serde_json::to_string(value)?),
+            None => None,
+        };
+
+        let res = sqlx::query(
+            r#"
+            INSERT INTO audit_events (at, actor, role, action, target, outcome, ip, details_json)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+        )
+        .bind(&at_str)
+        .bind(&event.actor)
+        .bind(role_str)
+        .bind(&event.action)
+        .bind(&event.target)
+        .bind(event.outcome.as_str())
+        .bind(&event.ip)
+        .bind(&details_json)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(AuditEvent {
+            id: res.last_insert_rowid(),
+            at: event.at,
+            actor: event.actor.clone(),
+            role: event.role,
+            action: event.action.clone(),
+            target: event.target.clone(),
+            outcome: event.outcome,
+            ip: event.ip.clone(),
+            details: event.details.clone(),
+        })
+    }
+
+    /// Queries audit events matching `filter`, ordered newest-first (`at DESC, id DESC`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failures.
+    pub async fn list_audit_events(
+        &self,
+        filter: &AuditFilter,
+    ) -> Result<AuditLogResponse, StoreError> {
+        let since_str = filter.since.map(format_timestamp);
+        let outcome_str = filter.outcome.map(AuditOutcome::as_str);
+        let limit_i64 = i64::from(filter.limit);
+        let offset_i64 = i64::try_from(filter.offset).unwrap_or(i64::MAX);
+
+        let total_i64: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM audit_events
+            WHERE (?1 IS NULL OR at >= ?1)
+              AND (?2 IS NULL OR actor = ?2)
+              AND (?3 IS NULL OR action = ?3)
+              AND (?4 IS NULL OR outcome = ?4)
+            "#,
+        )
+        .bind(&since_str)
+        .bind(&filter.actor)
+        .bind(&filter.action)
+        .bind(outcome_str)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, at, actor, role, action, target, outcome, ip, details_json
+            FROM audit_events
+            WHERE (?1 IS NULL OR at >= ?1)
+              AND (?2 IS NULL OR actor = ?2)
+              AND (?3 IS NULL OR action = ?3)
+              AND (?4 IS NULL OR outcome = ?4)
+            ORDER BY at DESC, id DESC
+            LIMIT ?5 OFFSET ?6
+            "#,
+        )
+        .bind(&since_str)
+        .bind(&filter.actor)
+        .bind(&filter.action)
+        .bind(outcome_str)
+        .bind(limit_i64)
+        .bind(offset_i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            events.push(decode_audit_event(&row)?);
+        }
+
+        Ok(AuditLogResponse {
+            events,
+            limit: filter.limit,
+            offset: filter.offset,
+            total: u64::try_from(total_i64).unwrap_or(0),
+        })
+    }
+}
+
+fn decode_session_record(row: &SqliteRow) -> Result<SessionRecord, StoreError> {
+    let role_raw: String = row.try_get("role")?;
+    let role = Role::from_str(&role_raw).map_err(|err| StoreError::CorruptedRecord {
+        message: err.to_string(),
+    })?;
+    let created_raw: String = row.try_get("created_at")?;
+    let expires_raw: String = row.try_get("expires_at")?;
+    let revoked_raw: Option<String> = row.try_get("revoked_at")?;
+    let last_seen_raw: String = row.try_get("last_seen_at")?;
+
+    let revoked_at = match revoked_raw {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_timestamp(&raw)?),
+        _ => None,
+    };
+
+    Ok(SessionRecord {
+        id: row.try_get("id")?,
+        token_hash: row.try_get("token_hash")?,
+        user: row.try_get("user")?,
+        role,
+        created_at: parse_timestamp(&created_raw)?,
+        expires_at: parse_timestamp(&expires_raw)?,
+        revoked_at,
+        last_seen_at: parse_timestamp(&last_seen_raw)?,
+    })
+}
+
+fn decode_audit_event(row: &SqliteRow) -> Result<AuditEvent, StoreError> {
+    let at_raw: String = row.try_get("at")?;
+    let role_raw: Option<String> = row.try_get("role")?;
+    let role = match role_raw {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(Role::from_str(&raw).map_err(|err| StoreError::CorruptedRecord {
+                message: err.to_string(),
+            })?)
+        }
+        _ => None,
+    };
+    let outcome_raw: String = row.try_get("outcome")?;
+    let outcome =
+        AuditOutcome::from_str(&outcome_raw).map_err(|err| StoreError::CorruptedRecord {
+            message: err.to_string(),
+        })?;
+    let details_raw: Option<String> = row.try_get("details_json")?;
+    let details = match details_raw {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw)?),
+        _ => None,
+    };
+
+    Ok(AuditEvent {
+        id: row.try_get("id")?,
+        at: parse_timestamp(&at_raw)?,
+        actor: row.try_get("actor")?,
+        role,
+        action: row.try_get("action")?,
+        target: row.try_get("target")?,
+        outcome,
+        ip: row.try_get("ip")?,
+        details,
+    })
 }
 
 fn decode_node_metric_sample(row: &SqliteRow) -> Result<NodeMetricSample, StoreError> {

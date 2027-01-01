@@ -84,7 +84,7 @@ impl MetricsRange {
     path = "/api/v1/nodes/{id}/metrics",
     tag = "nodes",
     operation_id = "getNodeMetrics",
-    security(("basicAuth" = [])),
+    security(("sessionCookie" = []), ("basicAuth" = [])),
     params(
         ("id" = String, Path, description = "Node UUID"),
         ("range" = Option<String>, Query, description = "Time range (`1h`, `6h`, `24h`, or `7d`; defaults to `24h`)")
@@ -92,7 +92,7 @@ impl MetricsRange {
     responses(
         (status = 200, description = "Downsampled host metrics history for the node", body = NodeMetricsResponse),
         (status = 400, description = "Invalid node UUID or unsupported range parameter", body = ApiErrorBody),
-        (status = 401, description = "Missing or invalid Basic credentials", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials", body = ApiErrorBody),
         (status = 404, description = "Node not found", body = ApiErrorBody),
         (status = 500, description = "Internal server error", body = ApiErrorBody)
     )

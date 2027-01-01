@@ -162,20 +162,25 @@ The production control-plane binary serves the embedded console without an exter
 | Method and path | Auth | Purpose |
 | --- | --- | --- |
 | `GET /healthz` | Public | Liveness probe (`{"ok":true}`) |
+| `POST /auth/login` | Public (rate-limited) | Authenticate username/password, rotate session, set `HttpOnly` `backplane_session` cookie, and return `SessionInfo` + `csrf_token` |
+| `GET /auth/session` | Session cookie or Basic | Return current authenticated principal, role, and session-bound `csrf_token` |
+| `POST /auth/logout` | Session cookie (+ CSRF) or Basic | Revoke current session and clear `backplane_session` cookie |
+| `POST /auth/sessions/{id}/revoke` | Owner (`session` + CSRF or Basic) | Revoke a specific session ID immediately |
+| `GET /api/v1/audit` | Owner (`session` or Basic) | Query paginated security and mutation audit events (`limit`, `offset`, `since`, `actor`, `action`, `outcome`) |
 | `POST /api/v1/agents/heartbeat` | Bearer `BACKPLANE_AGENT_TOKEN` | Accept a node heartbeat, upsert inventory, and return `HeartbeatAck` with up to 1 claimed job (`202 Accepted`) |
 | `POST /api/v1/agents/jobs/{job_id}/result` | Bearer `BACKPLANE_AGENT_TOKEN` | Record terminal `succeeded`/`failed` result for a running job (`200 OK`) |
-| `GET /api/v1/fleet` | HTTP Basic admin credentials | Return the `FleetSnapshot` including managed metadata (`managed`, `profile`, `version`, `image_digest`, `image_created_at`, `desktop_status`, `desired_state`, `revision`, `last_job_id`) |
-| `POST /api/v1/instances` | HTTP Basic admin credentials | Create a Backplane-managed instance spec (defaults to `desktop` profile when omitted; optional `public_url`, `webapp_username`, `provision_webapp`, limits), revision 1, and `create_instance` job (`201 Created`, optional `Idempotency-Key`); returns one-time `webapp` credentials on initial creation only |
-| `POST /api/v1/instances/{id}/actions` | HTTP Basic admin credentials | Enqueue `start`, `stop`, `restart`, or `delete` on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
-| `POST /api/v1/instances/{id}/remove` | HTTP Basic admin credentials | Enqueue `delete`, `archive`, or `export` (with optional `delete_data` for `delete`/`archive`) on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
-| `POST /api/v1/instances/{id}/update` | HTTP Basic admin credentials | Enqueue an `update_instance` job to deploy a target image with backup/readiness/rollback (`202 Accepted`, optional `Idempotency-Key`); spec and revision update only on success |
-| `PATCH /api/v1/instances/{id}/resources` | HTTP Basic admin credentials | Spec-only update: validate and persist updated `memory_bytes`, `cpus`, `shm_bytes`, `pids_limit`, and advisory `disk_bytes` to a new spec revision (`200 OK`, applies on next recreate/update) |
-| `POST /api/v1/instances/{id}/resources/apply` | HTTP Basic admin credentials | Live apply: enqueue an `update_resources` job (`202 Accepted`, optional `Idempotency-Key`) to update memory/CPU/PID limits via Podman update API; spec revision increments only on success; live `shm_bytes` changes fail explicitly requiring recreate |
-| `GET /api/v1/jobs/{id}` | HTTP Basic admin credentials | Inspect durable lifecycle job status, attempts, error, and result (`200 OK`) |
-| `GET /api/v1/jobs/{id}/artifact` | HTTP Basic admin credentials | Download the ZIP archive (`application/zip`) produced by a succeeded `export_instance` or `archive_instance` job (prefers in-container Python zipfile to include subuid `.env`; host fallback reports `partial`/`skipped_unreadable`) |
-| `GET /api/v1/openapi.json` | HTTP Basic admin credentials | Return the OpenAPI 3.1 document |
-| `GET /` and extensionless app routes | HTTP Basic admin credentials | Serve embedded SPA; missing files with extensions return 404 |
-| Unknown `/api/*` | HTTP Basic admin credentials | JSON 404 (never SPA HTML) |
+| `GET /api/v1/fleet` | Any authenticated role (`session` or Basic) | Return the `FleetSnapshot` including managed metadata (`managed`, `profile`, `version`, `image_digest`, `image_created_at`, `desktop_status`, `desired_state`, `revision`, `last_job_id`) |
+| `POST /api/v1/instances` | Owner (`session` + CSRF or Basic) | Create a Backplane-managed instance spec (defaults to `desktop` profile when omitted; optional `public_url`, `webapp_username`, `provision_webapp`, limits), revision 1, and `create_instance` job (`201 Created`, optional `Idempotency-Key`); returns one-time `webapp` credentials on initial creation only |
+| `POST /api/v1/instances/{id}/actions` | Owner or Operator (`session` + CSRF or Basic) | Enqueue `start`, `stop`, `restart`, or `delete` on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
+| `POST /api/v1/instances/{id}/remove` | Owner or Operator (`session` + CSRF or Basic) | Enqueue `delete`, `archive`, or `export` (with optional `delete_data` for `delete`/`archive`) on a managed instance (`202 Accepted`, optional `Idempotency-Key`) |
+| `POST /api/v1/instances/{id}/update` | Owner (`session` + CSRF or Basic) | Enqueue an `update_instance` job to deploy a target image with backup/readiness/rollback (`202 Accepted`, optional `Idempotency-Key`); spec and revision update only on success |
+| `PATCH /api/v1/instances/{id}/resources` | Owner (`session` + CSRF or Basic) | Spec-only update: validate and persist updated `memory_bytes`, `cpus`, `shm_bytes`, `pids_limit`, and advisory `disk_bytes` to a new spec revision (`200 OK`, applies on next recreate/update) |
+| `POST /api/v1/instances/{id}/resources/apply` | Owner (`session` + CSRF or Basic) | Live apply: enqueue an `update_resources` job (`202 Accepted`, optional `Idempotency-Key`) to update memory/CPU/PID limits via Podman update API; spec revision increments only on success; live `shm_bytes` changes fail explicitly requiring recreate |
+| `GET /api/v1/jobs/{id}` | Any authenticated role (`session` or Basic) | Inspect durable lifecycle job status, attempts, error, and result (`200 OK`) |
+| `GET /api/v1/jobs/{id}/artifact` | Owner or Operator (`session` or Basic) | Download the ZIP archive (`application/zip`) produced by a succeeded `export_instance` or `archive_instance` job (prefers in-container Python zipfile to include subuid `.env`; host fallback reports `partial`/`skipped_unreadable`) |
+| `GET /api/v1/openapi.json` | Any authenticated role (`session` or Basic) | Return the OpenAPI 3.1 document |
+| `GET /` and extensionless app routes | Any authenticated role (`session` or Basic) | Serve embedded SPA; missing files with extensions return 404 |
+| Unknown `/api/*` | Any authenticated role (`session` or Basic) | JSON 404 (never SPA HTML) |
 
 ## Verification
 
@@ -243,6 +248,7 @@ deploy/                    systemd unit templates, env examples, and cloudflared
 - [Security hardening plan](docs/security-hardening.md)
 - [Security acceptance checklist](docs/security-acceptance.md)
 - [Cloudflare Tunnel & Access guide](deploy/cloudflared/README.md)
+- [Security architecture (sessions, RBAC, CSRF, audit)](docs/security.md)
 - [UI component usage matrix](docs/ui/component-usage.md)
 - [Installed shadcn-svelte inventory](docs/ui/installed-components.json)
 - [Agent constraints](AGENTS.md)
@@ -251,10 +257,10 @@ deploy/                    systemd unit templates, env examples, and cloudflared
 
 ## Security notes
 
-- Phase 1 auth is pilot-only: HTTP Basic for the console/admin API and a Bearer token for the agent. Phase 3 replaces this with OIDC/RBAC and per-node credentials.
+- **Session auth & RBAC (Phase 1a):** Console/API clients authenticate via `POST /auth/login` (`HttpOnly`, `SameSite=Strict`, `Secure` on HTTPS/`X-Forwarded-Proto: https` cookie `backplane_session`; 12h absolute / 30m idle TTL; SHA-256 token hash only in SQLite; rotated on login) with session-bound `X-CSRF-Token` and `Origin` validation on writes. Legacy HTTP Basic auth remains enabled by default (`BACKPLANE_ALLOW_BASIC_AUTH=true`) as an `owner` fallback for automation and emergency access. Additional users/roles (`owner`, `operator`, `support`, `viewer`) are supported via `BACKPLANE_USERS` or the SQLite `admin_users` table. See [docs/security.md](docs/security.md) for the full RBAC matrix, login rate limiting (5 failures -> 15 min lockout with `429` + `Retry-After`), security headers, and `GET /api/v1/audit` audit log.
 - `backplane-control` uses constant-time credential comparison and refuses to start if required auth variables are missing.
-- The agent uses structured Podman REST calls over the Unix socket; it does not build shell commands.
-- Static HTML gets a CSP whose `script-src` allows the SHA-256 hashes of inline scripts extracted from the embedded `index.html`. Rebuild `backplane-control` whenever `web/build` changes.
+- The agent uses structured Podman REST calls over the Unix socket and authenticates via `Authorization: Bearer <BACKPLANE_AGENT_TOKEN>`; it does not build shell commands.
+- All responses receive `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy`, CSP with `frame-ancestors 'none'` (merged with the SHA-256 hashes of inline scripts extracted from the embedded `index.html`), `Cache-Control: no-store` on `/api/*` and `/auth/*`, and `Strict-Transport-Security` when served over HTTPS/`X-Forwarded-Proto: https`. Rebuild `backplane-control` whenever `web/build` changes.
 - The repository contains no real patient data, tokens, or production credentials.
 - For Pangolin host hardening, Cloudflare Tunnel hostname separation, Cloudflare Access/WAF rules, credential rotation (`scripts/rotate-credentials.sh`), read-only host audits (`scripts/security-preflight.sh`), and incident response, see [docs/security-hardening.md](docs/security-hardening.md) and [docs/security-acceptance.md](docs/security-acceptance.md).
 

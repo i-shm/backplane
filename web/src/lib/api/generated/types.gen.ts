@@ -96,6 +96,77 @@ export type ApplyInstanceResourcesResponse = {
 };
 
 /**
+ * Persistent security and mutation audit record returned by `GET /api/v1/audit`.
+ */
+export type AuditEvent = {
+    /**
+     * Structured action name (for example `auth.login`, `instance.create`, `rbac.denied`).
+     */
+    action: string;
+    /**
+     * Username or principal that initiated the action.
+     */
+    actor: string;
+    /**
+     * UTC timestamp when the event was recorded.
+     */
+    at: string;
+    /**
+     * Structured, non-secret diagnostic details associated with the event.
+     */
+    details?: unknown;
+    /**
+     * Monotonic audit event sequence identifier.
+     */
+    id: number;
+    /**
+     * Client IP address observed by the control plane, if available.
+     */
+    ip?: string | null;
+    /**
+     * Outcome classification (`success`, `failure`, `denied`, `locked_out`).
+     */
+    outcome: AuditOutcome;
+    role?: null | Role;
+    /**
+     * Target identifier (such as an instance ID, session ID, or HTTP route).
+     */
+    target?: string | null;
+};
+
+/**
+ * Paginated audit log query response returned by `GET /api/v1/audit`.
+ */
+export type AuditLogResponse = {
+    /**
+     * Matching audit events ordered newest-first.
+     */
+    events: Array<AuditEvent>;
+    /**
+     * Applied maximum page size.
+     */
+    limit: number;
+    /**
+     * Applied pagination offset.
+     */
+    offset: number;
+    /**
+     * Total matching audit events across all pages.
+     */
+    total: number;
+};
+
+/**
+ * Outcome classification recorded on an [`AuditEvent`].
+ */
+export type AuditOutcome = 'success' | 'failure' | 'denied' | 'locked_out';
+
+/**
+ * Mechanism used to authenticate the current request.
+ */
+export type AuthMethod = 'session' | 'basic';
+
+/**
  * Request payload for `POST /api/v1/instances` describing a new managed Hermes instance.
  */
 export type CreateInstanceRequest = {
@@ -515,6 +586,20 @@ export type JobSummary = {
      * Current durable job status.
      */
     status: JobStatus;
+};
+
+/**
+ * Request body for `POST /auth/login`.
+ */
+export type LoginRequest = {
+    /**
+     * Account password (never logged or echoed).
+     */
+    password: string;
+    /**
+     * Account username.
+     */
+    username: string;
 };
 
 /**
@@ -956,9 +1041,52 @@ export type ReportedInstance = {
 };
 
 /**
+ * Coarse-grained RBAC role assigned to an authenticated Backplane console/API principal.
+ */
+export type Role = 'owner' | 'operator' | 'support' | 'viewer';
+
+/**
  * Container runtime kind used by a node agent.
  */
 export type RuntimeKind = 'podman_rootless' | 'podman_machine' | 'podman_wsl2' | 'podman_remote';
+
+/**
+ * Authenticated session details returned by `POST /auth/login` and `GET /auth/session`.
+ */
+export type SessionInfo = {
+    /**
+     * Authentication method (`session` or `basic`).
+     */
+    auth_method: AuthMethod;
+    /**
+     * Session creation timestamp (present for cookie sessions).
+     */
+    created_at?: string | null;
+    /**
+     * Session-bound CSRF token required in `X-CSRF-Token` for cookie-authenticated writes.
+     */
+    csrf_token?: string | null;
+    /**
+     * Absolute session expiration timestamp (present for cookie sessions).
+     */
+    expires_at?: string | null;
+    /**
+     * Sliding idle expiration timestamp based on last activity (present for cookie sessions).
+     */
+    idle_expires_at?: string | null;
+    /**
+     * Effective RBAC role.
+     */
+    role: Role;
+    /**
+     * Opaque session identifier (present for cookie sessions; omitted for Basic auth).
+     */
+    session_id?: string | null;
+    /**
+     * Authenticated username.
+     */
+    user: string;
+};
 
 /**
  * Platform support tier defined by ADR 0002.
@@ -1137,6 +1265,68 @@ export type PostAgentJobResultResponses = {
 
 export type PostAgentJobResultResponse = PostAgentJobResultResponses[keyof PostAgentJobResultResponses];
 
+export type GetAuditLogData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Maximum number of events to return (1..=500, default 50)
+         */
+        limit?: number;
+        /**
+         * Pagination offset (default 0)
+         */
+        offset?: number;
+        /**
+         * Optional RFC3339 lower-bound timestamp filter (at >= since)
+         */
+        since?: string;
+        /**
+         * Optional exact actor username filter
+         */
+        actor?: string;
+        /**
+         * Optional exact action name filter
+         */
+        action?: string;
+        /**
+         * Optional outcome filter (success, failure, denied, locked_out)
+         */
+        outcome?: string;
+    };
+    url: '/api/v1/audit';
+};
+
+export type GetAuditLogErrors = {
+    /**
+     * Invalid query parameter
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Owner role required
+     */
+    403: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type GetAuditLogError = GetAuditLogErrors[keyof GetAuditLogErrors];
+
+export type GetAuditLogResponses = {
+    /**
+     * Paginated audit events
+     */
+    200: AuditLogResponse;
+};
+
+export type GetAuditLogResponse = GetAuditLogResponses[keyof GetAuditLogResponses];
+
 export type GetFleetData = {
     body?: never;
     path?: never;
@@ -1146,7 +1336,7 @@ export type GetFleetData = {
 
 export type GetFleetErrors = {
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
     /**
@@ -1185,9 +1375,13 @@ export type PostInstanceErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
     /**
      * Target node not found
      */
@@ -1237,9 +1431,13 @@ export type PostInstanceActionErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
     /**
      * Instance not found
      */
@@ -1289,9 +1487,13 @@ export type PostInstanceRemoveErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
     /**
      * Instance not found
      */
@@ -1335,9 +1537,13 @@ export type PatchInstanceResourcesErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
     /**
      * Instance not found
      */
@@ -1387,9 +1593,13 @@ export type PostInstanceResourcesApplyErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
     /**
      * Instance not found
      */
@@ -1439,9 +1649,13 @@ export type PostInstanceUpdateErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
     /**
      * Instance not found
      */
@@ -1481,7 +1695,7 @@ export type GetJobData = {
 
 export type GetJobErrors = {
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
     /**
@@ -1523,9 +1737,13 @@ export type GetJobArtifactErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
+    /**
+     * Insufficient permissions
+     */
+    403: ApiErrorBody;
     /**
      * Job or artifact file not found
      */
@@ -1574,7 +1792,7 @@ export type GetNodeMetricsErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
     /**
@@ -1607,7 +1825,7 @@ export type GetOpenApiData = {
 
 export type GetOpenApiErrors = {
     /**
-     * Missing or invalid Basic credentials
+     * Missing or invalid credentials
      */
     401: ApiErrorBody;
 };
@@ -1620,6 +1838,135 @@ export type GetOpenApiResponses = {
      */
     200: unknown;
 };
+
+export type PostAuthLoginData = {
+    body: LoginRequest;
+    path?: never;
+    query?: never;
+    url: '/auth/login';
+};
+
+export type PostAuthLoginErrors = {
+    /**
+     * Invalid login payload
+     */
+    400: ApiErrorBody;
+    /**
+     * Invalid credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Too many failed login attempts; check Retry-After header
+     */
+    429: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostAuthLoginError = PostAuthLoginErrors[keyof PostAuthLoginErrors];
+
+export type PostAuthLoginResponses = {
+    /**
+     * Authenticated session created; Set-Cookie sets backplane_session
+     */
+    200: SessionInfo;
+};
+
+export type PostAuthLoginResponse = PostAuthLoginResponses[keyof PostAuthLoginResponses];
+
+export type PostAuthLogoutData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/logout';
+};
+
+export type PostAuthLogoutErrors = {
+    /**
+     * Unauthenticated or expired session
+     */
+    401: ApiErrorBody;
+    /**
+     * Missing/invalid CSRF token or mismatched Origin
+     */
+    403: ApiErrorBody;
+};
+
+export type PostAuthLogoutError = PostAuthLogoutErrors[keyof PostAuthLogoutErrors];
+
+export type PostAuthLogoutResponses = {
+    /**
+     * Session revoked and cookie cleared
+     */
+    200: OkResponse;
+};
+
+export type PostAuthLogoutResponse = PostAuthLogoutResponses[keyof PostAuthLogoutResponses];
+
+export type GetAuthSessionData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/auth/session';
+};
+
+export type GetAuthSessionErrors = {
+    /**
+     * Unauthenticated or expired session
+     */
+    401: ApiErrorBody;
+};
+
+export type GetAuthSessionError = GetAuthSessionErrors[keyof GetAuthSessionErrors];
+
+export type GetAuthSessionResponses = {
+    /**
+     * Current authenticated session metadata and CSRF token
+     */
+    200: SessionInfo;
+};
+
+export type GetAuthSessionResponse = GetAuthSessionResponses[keyof GetAuthSessionResponses];
+
+export type PostAuthRevokeSessionData = {
+    body?: never;
+    path: {
+        /**
+         * Session identifier to revoke
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/auth/sessions/{id}/revoke';
+};
+
+export type PostAuthRevokeSessionErrors = {
+    /**
+     * Unauthenticated or expired session
+     */
+    401: ApiErrorBody;
+    /**
+     * Insufficient permissions, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
+    /**
+     * Session not found
+     */
+    404: ApiErrorBody;
+};
+
+export type PostAuthRevokeSessionError = PostAuthRevokeSessionErrors[keyof PostAuthRevokeSessionErrors];
+
+export type PostAuthRevokeSessionResponses = {
+    /**
+     * Target session revoked
+     */
+    200: OkResponse;
+};
+
+export type PostAuthRevokeSessionResponse = PostAuthRevokeSessionResponses[keyof PostAuthRevokeSessionResponses];
 
 export type GetHealthzData = {
     body?: never;
