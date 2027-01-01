@@ -203,8 +203,9 @@ The Phase 1 deployment uses two systemd user services on Linux (`backplane-contr
 Operational constraints:
 
 - Keep `backplane.env` and `agent.env` at mode `0600`; never commit secrets or real hostnames.
-- The control plane listens on `8787` in the current deployment; keep it on a trusted network or behind TLS.
-- When exposing the console through Cloudflare Tunnel, do not put Cloudflare Access in front of Hermes instance URLs; use each Hermes instance's own login gate.
+- Bind the control plane to `127.0.0.1:8787` behind Cloudflare Tunnel for hardened production (see [docs/security-hardening.md](docs/security-hardening.md) and [deploy/cloudflared/README.md](deploy/cloudflared/README.md)).
+- Separate the admin console hostname and node agent hostname; never put Cloudflare Access in front of Hermes instance URLs (use each Hermes instance's own login gate).
+- Validate host and repository security posture with `bash scripts/security-preflight.sh` and the [security acceptance checklist](docs/security-acceptance.md).
 
 ## Repository layout
 
@@ -226,8 +227,10 @@ scripts/
   build-web.sh             Builds web/ and writes web/build
   gen-sdk.sh               Exports OpenAPI and regenerates the TypeScript SDK
   check.sh                 Full verification pipeline
-docs/                      Spec, ADRs, plan, deployment, UI and skill matrices
-deploy/                    systemd unit templates and environment examples
+  security-preflight.sh    Read-only host and repository security audit (PASS/WARN/FAIL)
+  rotate-credentials.sh    Safe openssl credential generator into 0600 secret files
+docs/                      Spec, ADRs, plan, deployment, security, UI and skill matrices
+deploy/                    systemd unit templates, env examples, and cloudflared ingress guide
 ```
 
 ## Documentation
@@ -237,6 +240,9 @@ deploy/                    systemd unit templates and environment examples
 - [Platform abstraction and OS tiers (ADR 0002)](docs/adr/0002-platform-abstraction.md)
 - [Phase 1 implementation plan](docs/superpowers/plans/2026-12-29-backplane-phase-1-foundation.md)
 - [Deployment guide](docs/deployment.md)
+- [Security hardening plan](docs/security-hardening.md)
+- [Security acceptance checklist](docs/security-acceptance.md)
+- [Cloudflare Tunnel & Access guide](deploy/cloudflared/README.md)
 - [UI component usage matrix](docs/ui/component-usage.md)
 - [Installed shadcn-svelte inventory](docs/ui/installed-components.json)
 - [Agent constraints](AGENTS.md)
@@ -250,6 +256,7 @@ deploy/                    systemd unit templates and environment examples
 - The agent uses structured Podman REST calls over the Unix socket; it does not build shell commands.
 - Static HTML gets a CSP whose `script-src` allows the SHA-256 hashes of inline scripts extracted from the embedded `index.html`. Rebuild `backplane-control` whenever `web/build` changes.
 - The repository contains no real patient data, tokens, or production credentials.
+- For Pangolin host hardening, Cloudflare Tunnel hostname separation, Cloudflare Access/WAF rules, credential rotation (`scripts/rotate-credentials.sh`), read-only host audits (`scripts/security-preflight.sh`), and incident response, see [docs/security-hardening.md](docs/security-hardening.md) and [docs/security-acceptance.md](docs/security-acceptance.md).
 
 ## Roadmap
 
