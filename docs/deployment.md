@@ -12,7 +12,7 @@ systemctl --user enable --now podman.socket
 ```
 
 - A user with lingering enabled so user services survive logout/reboot.
-- Port `8787` reachable only from trusted networks or a tunnel; `BACKPLANE_BIND=0.0.0.0:8787` is a LAN pilot setting.
+- Port `8787` reachable only from trusted networks or a tunnel; `BACKPLANE_BIND=0.0.0.0:8787` is a LAN pilot setting. For hardened production behind Cloudflare Tunnel, switch to `BACKPLANE_BIND=127.0.0.1:8787` as described in [docs/security-hardening.md](security-hardening.md).
 
 ## Build
 
@@ -103,8 +103,16 @@ The fleet should list the node `pangolin` as `online` and containers discovered 
 ## CSP and auth notes
 
 - Static HTML responses receive a CSP whose `script-src` includes SHA-256 hashes of inline scripts extracted from the embedded `index.html` (SvelteKit's bootstrap). Rebuild `backplane-control` whenever `web/build` changes.
-- Basic auth is a Phase 1 pilot gate for both console and API. Keep the service on a trusted network or behind a TLS tunnel; do not put Cloudflare Access in front of Hermes instance URLs (the console itself may be behind a tunnel with TLS).
+- Basic auth is a Phase 1 pilot gate for both console and API. Keep the service bound to loopback behind Cloudflare Tunnel with TLS, WAF, and Cloudflare Access on a dedicated admin hostname; never put Cloudflare Access in front of Hermes instance URLs.
 - The control plane never proxies Hermes user chat traffic.
+
+## Security hardening, audits & credential rotation
+
+- **Operational hardening plan:** [docs/security-hardening.md](security-hardening.md) covers loopback-only binding, admin/agent hostname separation, Cloudflare Access/OIDC, WAF/rate limits, HSTS/TLS, SSH key-only access, firewall/fail2ban/auto-updates, per-node credential/mTLS migration, terminal/screen/file rules, alerting, and incident response.
+- **Security acceptance checks:** [docs/security-acceptance.md](security-acceptance.md) provides concrete verification commands and expected outputs (`SEC-01` through `SEC-11`).
+- **Cloudflare Tunnel ingress guide:** [deploy/cloudflared/README.md](../deploy/cloudflared/README.md) documents split admin/agent/instance ingress templates and Pangolin resolver notes (do not apply automatically).
+- **Read-only host preflight audit:** run `bash scripts/security-preflight.sh` (optionally with `BACKPLANE_CHECK_URL=https://...`) to audit loopback bindings, Podman socket mounts, SSH/firewall posture, file permissions, `cloudflared`, TLS headers, and repository secret hygiene without printing secrets.
+- **Credential rotation helper:** run `bash scripts/rotate-credentials.sh --all` (or `--admin` / `--agent`; requires `--force` to overwrite) to generate new `openssl` secrets into mode `0600` files under `~/.hermes/secrets/backplane-*`.
 
 ## Rollback
 
@@ -119,4 +127,4 @@ Stop the user services and restore the previous binary and database copy. SQLite
 - Webapp auto-provisioning on create (`provision_webapp` defaults to `true`): the control plane generates a strong random password and returns `webapp: { username, password, url }` once in the initial `201 Created` response (never persisted in job results, specs, or logs, and omitted on idempotent replays). The agent configures `webapp.enabled`, `webapp.host`, `webapp.port`, optional `webapp.public_url`, and sets the password over stdin via Podman exec (`hermes webapp password --username <user> --password-stdin`), rolling back the container if provisioning fails.
 - Version and runtime metadata: container/image inspect populates `image_digest`, `image_created_at`, and label-based `version`; if no version label exists, the agent runs `hermes --version` once during `create`/`start`/`update` and caches the version while the image/digest remain unchanged. `desktop_status.computer_use_ready` remains `false` unless explicitly reported by the runtime.
 - Live vs spec-only resource updates: use `POST /api/v1/instances/{id}/resources/apply` to apply `memory_bytes`, `cpus`, and `pids_limit` live via Podman's update API (revision bumps only on success). Live `/dev/shm` (`shm_bytes`) changes are unsupported by Podman and fail explicitly; to change `shm_bytes`, persist the new limit with spec-only `PATCH /api/v1/instances/{id}/resources` and recreate the container via `POST /api/v1/instances/{id}/update`.
-- On Pangolin, cloudflared uses a wrapper at `/home/somhairle/bin/cloudflared` that pins `TUNNEL_DNS_RESOLVER_ADDRS=192.168.3.1:53` before executing `cloudflared.real`. Preserve this wrapper when upgrading cloudflared, or move the flag into a root-managed systemd drop-in.
+- On Pangolin, cloudflared uses a wrapper at `/home/somhairle/bin/cloudflared` that pins `TUNNEL_DNS_RESOLVER_ADDRS=192.168.3.1:53` before executing `cloudflared.real`. Preserve this wrapper when upgrading cloudflared, or move the flag into a root-managed systemd drop-in; see [deploy/cloudflared/README.md](../deploy/cloudflared/README.md).
