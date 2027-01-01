@@ -6,17 +6,21 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path as StdPath, PathBuf};
 
-use axum::Json;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use backplane_domain::{ApiErrorBody, JobKind, JobResultRequest, JobStatus, JobSummary};
+use axum::{Extension, Json};
+use backplane_domain::{
+    ApiErrorBody, AuditOutcome, JobKind, JobResultRequest, JobStatus, JobSummary,
+};
 use chrono::Utc;
 
 use crate::AppState;
-use crate::error::ApiError;
+use crate::auth::AgentAuthContext;
+use crate::db::AuditEventInput;
+use crate::error::{ApiError, StoreError};
 
 /// Returns the current status, attempts, error, and result payload of a lifecycle job.
 #[utoipa::path(
@@ -311,12 +315,16 @@ pub(crate) fn sanitize_download_filename(primary: &str, fallback: &str) -> Strin
 }
 
 /// Records the terminal execution result of a `running` job reported by a node agent.
+///
+/// When authenticated via per-node HMAC credentials, both `request.node_id` and the target job's
+/// owning node must match the authenticated node UUID; cross-node submissions are rejected with
+/// `409 Conflict` and audited.
 #[utoipa::path(
     post,
     path = "/api/v1/agents/jobs/{job_id}/result",
     tag = "agents",
     operation_id = "postAgentJobResult",
-    security(("bearerAuth" = [])),
+    security(("agentHmac" = []), ("bearerAuth" = [])),
     params(
         ("job_id" = String, Path, description = "Claimed job identifier")
     ),
@@ -324,28 +332,96 @@ pub(crate) fn sanitize_download_filename(primary: &str, fallback: &str) -> Strin
     responses(
         (status = 200, description = "Job result recorded", body = JobSummary),
         (status = 400, description = "Invalid job result payload", body = ApiErrorBody),
-        (status = 401, description = "Missing or invalid Bearer token", body = ApiErrorBody),
+        (status = 401, description = "Missing, expired, revoked, or invalid agent credentials", body = ApiErrorBody),
         (status = 404, description = "Job not found", body = ApiErrorBody),
-        (status = 409, description = "Job belongs to another node or is not running", body = ApiErrorBody),
+        (status = 409, description = "Job belongs to another node, nonce replayed, authenticated node_id mismatch, or job is not running", body = ApiErrorBody),
         (status = 500, description = "Internal server error", body = ApiErrorBody)
     )
 )]
 pub async fn post_job_result(
     State(state): State<AppState>,
+    Extension(agent_auth): Extension<AgentAuthContext>,
     Path(job_id): Path<String>,
     payload: Result<Json<JobResultRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
     let Json(request) =
         payload.map_err(|err| ApiError::bad_request("invalid_json", err.body_text()))?;
 
-    let updated = state
-        .store
-        .complete_job(&job_id, &request, Utc::now())
-        .await?;
+    let now = Utc::now();
+
+    if let Some(auth_node_id) = agent_auth
+        .node_id
+        .filter(|&auth_node_id| request.node_id != auth_node_id)
+    {
+        state
+            .record_audit(AuditEventInput {
+                at: now,
+                actor: format!("node:{auth_node_id}"),
+                role: None,
+                action: "agent.auth.failure".to_owned(),
+                target: Some(format!("POST /api/v1/agents/jobs/{job_id}/result")),
+                outcome: AuditOutcome::Denied,
+                ip: Some(agent_auth.client_ip),
+                details: Some(serde_json::json!({
+                    "auth_mode": agent_auth.auth_mode,
+                    "credential_id": agent_auth.credential_id,
+                    "reason": "job_result_node_mismatch",
+                    "job_id": job_id,
+                    "authenticated_node_id": auth_node_id,
+                    "payload_node_id": request.node_id,
+                })),
+            })
+            .await;
+        return Err(ApiError::conflict(
+            "node_id_mismatch",
+            format!(
+                "job result node_id '{}' does not match authenticated node '{auth_node_id}'",
+                request.node_id
+            ),
+        ));
+    }
+
+    let updated = match state.store.complete_job(&job_id, &request, now).await {
+        Ok(summary) => summary,
+        Err(
+            err @ StoreError::JobNodeMismatch {
+                expected_node_id,
+                actual_node_id,
+                ..
+            },
+        ) => {
+            let actor = agent_auth
+                .node_id
+                .map(|id| format!("node:{id}"))
+                .unwrap_or_else(|| format!("node:{actual_node_id}"));
+            state
+                .record_audit(AuditEventInput {
+                    at: now,
+                    actor,
+                    role: None,
+                    action: "agent.auth.failure".to_owned(),
+                    target: Some(format!("POST /api/v1/agents/jobs/{job_id}/result")),
+                    outcome: AuditOutcome::Denied,
+                    ip: Some(agent_auth.client_ip),
+                    details: Some(serde_json::json!({
+                        "auth_mode": agent_auth.auth_mode,
+                        "credential_id": agent_auth.credential_id,
+                        "reason": "job_assigned_to_other_node",
+                        "job_id": job_id,
+                        "expected_node_id": expected_node_id,
+                        "actual_node_id": actual_node_id,
+                    })),
+                })
+                .await;
+            return Err(ApiError::from(err));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
 
     tracing::info!(
         job_id = %updated.id,
         node_id = %updated.node_id,
+        auth_mode = agent_auth.auth_mode,
         status = %updated.status,
         "recorded agent job result"
     );

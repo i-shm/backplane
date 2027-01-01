@@ -631,8 +631,14 @@ async fn rbac_enforces_owner_operator_support_viewer_boundaries() {
     let (node_id, created) = seed_node_and_managed_instance(&app).await;
     let inst_id = created.instance.id.0.clone();
 
-    let (viewer_tok, _, viewer_sess) =
-        login_session(&app, "viewer-user", "viewer-password-123", "10.3.0.1", false).await;
+    let (viewer_tok, _, viewer_sess) = login_session(
+        &app,
+        "viewer-user",
+        "viewer-password-123",
+        "10.3.0.1",
+        false,
+    )
+    .await;
     let viewer_csrf = viewer_sess.csrf_token.expect("viewer csrf");
     assert_eq!(viewer_sess.role, Role::Viewer);
 
@@ -962,8 +968,14 @@ async fn login_rate_limiting_locks_out_after_five_failures_and_success_clears() 
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    let (_, _, ok_sess) =
-        login_session(&app, "owner-admin", "owner-password-123", "192.0.2.10", false).await;
+    let (_, _, ok_sess) = login_session(
+        &app,
+        "owner-admin",
+        "owner-password-123",
+        "192.0.2.10",
+        false,
+    )
+    .await;
     assert_eq!(ok_sess.user, "owner-admin");
 
     // Now send 5 consecutive bad attempts for ip B + owner-admin -> 401 on 1..=5, then 429 with Retry-After on 6th even with valid password!
@@ -987,11 +999,7 @@ async fn login_rate_limiting_locks_out_after_five_failures_and_success_clears() 
             )
             .await
             .expect("bad login");
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "attempt {attempt}"
-        );
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
     }
 
     let locked_resp = app
@@ -1030,8 +1038,14 @@ async fn login_rate_limiting_locks_out_after_five_failures_and_success_clears() 
     assert_eq!(err.error.code, "rate_limited");
 
     // Different IP is not locked out for the same username.
-    let (_, _, other_ip_sess) =
-        login_session(&app, "owner-admin", "owner-password-123", "192.0.2.21", false).await;
+    let (_, _, other_ip_sess) = login_session(
+        &app,
+        "owner-admin",
+        "owner-password-123",
+        "192.0.2.21",
+        false,
+    )
+    .await;
     assert_eq!(other_ip_sess.user, "owner-admin");
 
     // Audit log recorded login failures and locked_out event.
@@ -1363,7 +1377,9 @@ async fn audit_log_records_instance_mutations_and_supports_filters() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/v1/audit?limit=100&offset=0&since={since_param}"))
+                .uri(format!(
+                    "/api/v1/audit?limit=100&offset=0&since={since_param}"
+                ))
                 .header(header::AUTHORIZATION, &owner_basic)
                 .body(Body::empty())
                 .expect("build audit query"),

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::routing::{get, post};
@@ -13,12 +14,13 @@ use backplane_agent::config::AgentConfig;
 use backplane_agent::error::AgentError;
 use backplane_agent::run_agent;
 use backplane_domain::{
+    AGENT_HEADER_NODE, AGENT_HEADER_NONCE, AGENT_HEADER_SIGNATURE, AGENT_HEADER_TIMESTAMP,
     AgentHeartbeat, AgentJob, ArchiveArtifactResult, CreateInstanceJobPayload, HERMES_GATEWAY_CMD,
     HealthStatus, HeartbeatAck, InstanceActionJobPayload, InstanceId, InstanceProfile,
     InstanceSpec, InstanceState, JobKind, JobResultRequest, JobResultStatus, LABEL_INSTANCE_ID,
     LABEL_MANAGED, LABEL_MANAGED_TRUE, LABEL_NODE_ID, LABEL_PROFILE, LABEL_URL, NodeDisk, NodeGpu,
     NodeGpuMetric, NodeHardware, NodeMetricSample, OkResponse, OsFamily, PortMapping, RemoveMode,
-    SupportTier, UpdateInstanceJobPayload, WebappProvisioning,
+    SupportTier, UpdateInstanceJobPayload, WebappProvisioning, sign_agent_request,
 };
 use backplane_platform::{
     ContainerRuntime, ExecOutput, FakePlatform, FakeRuntimeCall, HostFacts, PlatformError,
@@ -31,12 +33,22 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct CapturedHeartbeat {
     auth_header: Option<String>,
+    node_header: Option<String>,
+    timestamp_header: Option<String>,
+    nonce_header: Option<String>,
+    signature_header: Option<String>,
+    raw_body: Vec<u8>,
     heartbeat: AgentHeartbeat,
 }
 
 #[derive(Clone)]
 struct CapturedJobResult {
     auth_header: Option<String>,
+    node_header: Option<String>,
+    timestamp_header: Option<String>,
+    nonce_header: Option<String>,
+    signature_header: Option<String>,
+    raw_body: Vec<u8>,
     job_id: String,
     payload: JobResultRequest,
 }
@@ -52,8 +64,16 @@ struct MockControlState {
 async fn handle_heartbeat(
     State(state): State<MockControlState>,
     headers: HeaderMap,
-    Json(heartbeat): Json<AgentHeartbeat>,
+    raw_body: Bytes,
 ) -> (StatusCode, Json<HeartbeatAck>) {
+    let heartbeat: AgentHeartbeat =
+        serde_json::from_slice(&raw_body).expect("decode captured heartbeat JSON");
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+    };
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -62,6 +82,11 @@ async fn handle_heartbeat(
     if let Ok(mut guard) = state.captured_heartbeats.lock() {
         guard.push(CapturedHeartbeat {
             auth_header,
+            node_header: header_str(AGENT_HEADER_NODE),
+            timestamp_header: header_str(AGENT_HEADER_TIMESTAMP),
+            nonce_header: header_str(AGENT_HEADER_NONCE),
+            signature_header: header_str(AGENT_HEADER_SIGNATURE),
+            raw_body: raw_body.to_vec(),
             heartbeat,
         });
     }
@@ -89,8 +114,16 @@ async fn handle_job_result(
     State(state): State<MockControlState>,
     Path(job_id): Path<String>,
     headers: HeaderMap,
-    Json(payload): Json<JobResultRequest>,
+    raw_body: Bytes,
 ) -> (StatusCode, Json<OkResponse>) {
+    let payload: JobResultRequest =
+        serde_json::from_slice(&raw_body).expect("decode captured job result JSON");
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+    };
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -99,6 +132,11 @@ async fn handle_job_result(
     if let Ok(mut guard) = state.captured_results.lock() {
         guard.push(CapturedJobResult {
             auth_header,
+            node_header: header_str(AGENT_HEADER_NODE),
+            timestamp_header: header_str(AGENT_HEADER_TIMESTAMP),
+            nonce_header: header_str(AGENT_HEADER_NONCE),
+            signature_header: header_str(AGENT_HEADER_SIGNATURE),
+            raw_body: raw_body.to_vec(),
             job_id,
             payload,
         });
@@ -207,6 +245,7 @@ async fn agent_once_posts_heartbeat_with_bearer_auth_and_platform_block() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "test-bearer-token".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "edge-node-1".to_owned(),
         podman_socket: None,
@@ -271,6 +310,7 @@ async fn agent_once_fails_when_control_plane_returns_non_2xx() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "bad-token".to_owned(),
+        agent_secret: None,
         node_id: Uuid::nil(),
         node_name: "edge-node-2".to_owned(),
         podman_socket: None,
@@ -346,6 +386,7 @@ async fn agent_executes_create_instance_job_and_posts_succeeded_result() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -474,6 +515,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_container_exits_after_s
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -571,6 +613,7 @@ async fn agent_create_rolls_back_and_reports_failed_when_http_stays_503() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -669,6 +712,7 @@ async fn agent_start_and_restart_report_failed_without_removing_container_on_rea
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -797,6 +841,7 @@ async fn agent_rejects_unmanaged_container_and_reports_failed_result() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -884,6 +929,7 @@ async fn agent_rejects_data_dir_outside_data_root_without_calling_runtime() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -968,6 +1014,7 @@ async fn agent_deletes_managed_container_and_handles_absent_container_idempotent
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -1076,6 +1123,7 @@ async fn agent_executes_export_and_archive_jobs_without_readiness_probe() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -1272,6 +1320,7 @@ async fn agent_executes_update_instance_job_with_readiness_and_backup_cleanup() 
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -1413,6 +1462,7 @@ async fn agent_create_provisions_webapp_and_probes_version_without_leaking_passw
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "agent-secret".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "pangolin-test".to_owned(),
         podman_socket: None,
@@ -1589,6 +1639,7 @@ async fn agent_once_propagates_sampled_metrics_and_hardware_in_heartbeat() {
     let config = AgentConfig {
         control_url: control_url.clone(),
         agent_token: "metrics-token".to_owned(),
+        agent_secret: None,
         node_id,
         node_name: "metrics-node-1".to_owned(),
         podman_socket: None,
@@ -1612,4 +1663,197 @@ async fn agent_once_propagates_sampled_metrics_and_hardware_in_heartbeat() {
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0].heartbeat.node.hardware, hardware);
     assert_eq!(captured[0].heartbeat.metrics, Some(sample));
+}
+
+#[tokio::test]
+async fn agent_once_sends_per_node_hmac_headers_when_secret_set_and_falls_back_to_bearer() {
+    let temp = tempfile::tempdir().expect("temp data root");
+    let data_root = temp.path().join("instances");
+    let node_id = Uuid::new_v4();
+    let instance_id = InstanceId::deterministic(node_id, "hermes-hmac");
+
+    let mock_state = MockControlState::default();
+    mock_state
+        .queued_jobs
+        .lock()
+        .expect("lock queued jobs")
+        .push(AgentJob {
+            id: "job-hmac-stop".to_owned(),
+            kind: JobKind::StopInstance,
+            node_id,
+            instance_id: Some(instance_id.as_str().to_owned()),
+            payload_json: serde_json::to_string(&InstanceActionJobPayload {
+                instance_id: instance_id.clone(),
+                name: "hermes-hmac".to_owned(),
+                host_port: None,
+                data_dir: None,
+                delete_data: false,
+            })
+            .expect("serialize stop payload"),
+        });
+
+    let control_url = spawn_mock_control(mock_state.clone()).await;
+    let platform = Arc::new(FakePlatform::with_containers(vec![RuntimeContainer {
+        id: "cid-hmac".to_owned(),
+        name: "hermes-hmac".to_owned(),
+        image: "ghcr.io/hermes/hermes-desktop:latest".to_owned(),
+        state: "running".to_owned(),
+        status_text: Some("Up 1m".to_owned()),
+        health: Some(HealthStatus::Healthy),
+        ports: Vec::new(),
+        labels: BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), LABEL_MANAGED_TRUE.to_owned()),
+            (
+                LABEL_INSTANCE_ID.to_owned(),
+                instance_id.as_str().to_owned(),
+            ),
+            (LABEL_NODE_ID.to_owned(), node_id.to_string()),
+        ]),
+        restart_count: None,
+        version: None,
+        image_digest: None,
+        image_created_at: None,
+    }]));
+
+    let secret = "bpa_per_node_integration_secret_value";
+    let config_per_node = AgentConfig {
+        control_url: control_url.clone(),
+        agent_token: "legacy-ignored-when-secret-set".to_owned(),
+        agent_secret: Some(secret.to_owned()),
+        node_id,
+        node_name: "hmac-node-1".to_owned(),
+        podman_socket: None,
+        data_root: data_root.clone(),
+        archive_root: None,
+        interval_secs: 10,
+        ready_timeout_secs: 2,
+        once: true,
+    };
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build reqwest client");
+    let client_per_node = HeartbeatClient::with_client_from_config(http.clone(), &config_per_node)
+        .expect("build per-node client from config");
+
+    run_agent(
+        platform.clone(),
+        config_per_node,
+        client_per_node,
+        std::future::pending(),
+    )
+    .await
+    .expect("per-node signed heartbeat + job result succeed");
+
+    let hbs = mock_state
+        .captured_heartbeats
+        .lock()
+        .expect("lock heartbeats")
+        .clone();
+    assert_eq!(hbs.len(), 1);
+    assert!(
+        hbs[0].auth_header.is_none(),
+        "per-node mode must not send legacy Authorization Bearer header"
+    );
+    assert_eq!(
+        hbs[0].node_header.as_deref(),
+        Some(node_id.to_string().as_str())
+    );
+    let hb_ts = hbs[0]
+        .timestamp_header
+        .as_deref()
+        .expect("X-Backplane-Timestamp present");
+    let hb_nonce = hbs[0]
+        .nonce_header
+        .as_deref()
+        .expect("X-Backplane-Nonce present");
+    let hb_sig = hbs[0]
+        .signature_header
+        .as_deref()
+        .expect("X-Backplane-Signature present");
+    let expected_hb_sig = sign_agent_request(
+        secret,
+        "POST",
+        "/api/v1/agents/heartbeat",
+        hb_ts,
+        hb_nonce,
+        &hbs[0].raw_body,
+    );
+    assert_eq!(hb_sig, expected_hb_sig);
+
+    let results = mock_state
+        .captured_results
+        .lock()
+        .expect("lock results")
+        .clone();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].auth_header.is_none());
+    assert_eq!(
+        results[0].node_header.as_deref(),
+        Some(node_id.to_string().as_str())
+    );
+    let res_ts = results[0]
+        .timestamp_header
+        .as_deref()
+        .expect("result timestamp present");
+    let res_nonce = results[0]
+        .nonce_header
+        .as_deref()
+        .expect("result nonce present");
+    let res_sig = results[0]
+        .signature_header
+        .as_deref()
+        .expect("result signature present");
+    assert_ne!(
+        hb_nonce, res_nonce,
+        "distinct requests must use fresh nonces"
+    );
+    let expected_res_sig = sign_agent_request(
+        secret,
+        "POST",
+        "/api/v1/agents/jobs/job-hmac-stop/result",
+        res_ts,
+        res_nonce,
+        &results[0].raw_body,
+    );
+    assert_eq!(res_sig, expected_res_sig);
+
+    // When agent_secret is None, HeartbeatClient::with_client_from_config falls back to legacy Bearer.
+    let config_legacy = AgentConfig {
+        control_url,
+        agent_token: "legacy-fallback-token".to_owned(),
+        agent_secret: None,
+        node_id,
+        node_name: "hmac-node-1".to_owned(),
+        podman_socket: None,
+        data_root,
+        archive_root: None,
+        interval_secs: 10,
+        ready_timeout_secs: 2,
+        once: true,
+    };
+    let client_legacy = HeartbeatClient::with_client_from_config(http, &config_legacy)
+        .expect("build legacy client from config");
+    run_agent(
+        platform,
+        config_legacy,
+        client_legacy,
+        std::future::pending(),
+    )
+    .await
+    .expect("legacy fallback heartbeat succeeds");
+
+    let hbs_after = mock_state
+        .captured_heartbeats
+        .lock()
+        .expect("lock heartbeats")
+        .clone();
+    assert_eq!(hbs_after.len(), 2);
+    assert_eq!(
+        hbs_after[1].auth_header.as_deref(),
+        Some("Bearer legacy-fallback-token")
+    );
+    assert!(hbs_after[1].node_header.is_none());
+    assert!(hbs_after[1].signature_header.is_none());
 }

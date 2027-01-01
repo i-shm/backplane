@@ -15,6 +15,7 @@
           "agents"
         ],
         "summary": "Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically\nclaims at most one pending lifecycle job for the reporting node.",
+        "description": "When authenticated via per-node HMAC credentials, `heartbeat.node_id` must match the\nauthenticated credential's bound node UUID; mismatched payloads are rejected with `409 Conflict`\nand audited.",
         "operationId": "postAgentHeartbeat",
         "requestBody": {
           "content": {
@@ -48,7 +49,7 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Bearer token",
+            "description": "Missing, expired, revoked, or invalid agent credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -58,7 +59,7 @@
             }
           },
           "409": {
-            "description": "Node name conflict",
+            "description": "Node name conflict, replayed nonce, or authenticated node_id mismatch",
             "content": {
               "application/json": {
                 "schema": {
@@ -80,6 +81,9 @@
         },
         "security": [
           {
+            "agentHmac": []
+          },
+          {
             "bearerAuth": []
           }
         ]
@@ -91,6 +95,7 @@
           "agents"
         ],
         "summary": "Records the terminal execution result of a `running` job reported by a node agent.",
+        "description": "When authenticated via per-node HMAC credentials, both `request.node_id` and the target job's\nowning node must match the authenticated node UUID; cross-node submissions are rejected with\n`409 Conflict` and audited.",
         "operationId": "postAgentJobResult",
         "parameters": [
           {
@@ -135,7 +140,7 @@
             }
           },
           "401": {
-            "description": "Missing or invalid Bearer token",
+            "description": "Missing, expired, revoked, or invalid agent credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -155,7 +160,7 @@
             }
           },
           "409": {
-            "description": "Job belongs to another node or is not running",
+            "description": "Job belongs to another node, nonce replayed, authenticated node_id mismatch, or job is not running",
             "content": {
               "application/json": {
                 "schema": {
@@ -176,6 +181,9 @@
           }
         },
         "security": [
+          {
+            "agentHmac": []
+          },
           {
             "bearerAuth": []
           }
@@ -1224,6 +1232,354 @@
           },
           "409": {
             "description": "Job has not succeeded yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/nodes/{id}/credentials": {
+      "get": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Lists per-node agent credential metadata for `id` (`owner` role only).",
+        "description": "Plaintext tokens and SHA-256 secret hashes are never returned by this endpoint.",
+        "operationId": "getNodeCredentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Node UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-node agent credential metadata (secrets never exposed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeCredentialsListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid node UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Generates a new active per-node agent credential for `id` (`owner` role only) and returns the\nplaintext token **once**.",
+        "description": "Only the SHA-256 hash is persisted in SQLite (`agent_node_credentials`); the plaintext secret\nis never stored, logged, or returned again. Fails with `409 Conflict` if `id` already has an\nactive credential (use `POST /api/v1/nodes/{id}/credentials/rotate` instead).",
+        "operationId": "postNodeCredentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Node UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Per-node agent credential created; plaintext token returned once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeCredentialIssuedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid node UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required, invalid CSRF token, or mismatched Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Node already has an active credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Revokes all active per-node agent credentials for `id` (`owner` role only).",
+        "operationId": "deleteNodeCredentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Node UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Node agent credentials revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeNodeCredentialsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid node UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required, invalid CSRF token, or mismatched Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No credentials found for node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/nodes/{id}/credentials/rotate": {
+      "post": {
+        "tags": [
+          "nodes"
+        ],
+        "summary": "Rotates the active per-node agent credential for `id` (`owner` role only), atomically revoking\nprior active credentials and returning the new plaintext token **once**.",
+        "operationId": "postRotateNodeCredentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Node UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-node agent credential rotated; new plaintext token returned once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeCredentialIssuedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid node UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required, invalid CSRF token, or mismatched Origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active credential found for node",
             "content": {
               "application/json": {
                 "schema": {
@@ -2573,6 +2929,108 @@
           }
         }
       },
+      "NodeCredentialIssuedResponse": {
+        "type": "object",
+        "description": "Response returned once by `POST /api/v1/nodes/{id}/credentials` and\n`POST /api/v1/nodes/{id}/credentials/rotate`.\n\nThe plaintext `token` is never persisted in SQLite, never logged, and never returned again.",
+        "required": [
+          "credential",
+          "token"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/NodeCredentialSummary",
+            "description": "Persisted credential metadata (without secret material)."
+          },
+          "token": {
+            "type": "string",
+            "description": "One-time plaintext per-node agent secret token."
+          }
+        }
+      },
+      "NodeCredentialStatus": {
+        "type": "string",
+        "description": "Lifecycle state of a per-node agent credential stored in `agent_node_credentials`.",
+        "enum": [
+          "active",
+          "revoked"
+        ]
+      },
+      "NodeCredentialSummary": {
+        "type": "object",
+        "description": "Public metadata for a per-node agent credential (never exposes the plaintext token or hash).",
+        "required": [
+          "id",
+          "node_id",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the credential was created."
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique credential token identifier."
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when this credential last authenticated a node agent request."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Node UUID bound to this credential."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the credential was revoked, if applicable."
+          },
+          "rotated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the credential was rotated, if applicable."
+          },
+          "status": {
+            "$ref": "#/components/schemas/NodeCredentialStatus",
+            "description": "Lifecycle status (`active` or `revoked`)."
+          }
+        }
+      },
+      "NodeCredentialsListResponse": {
+        "type": "object",
+        "description": "Response returned by `GET /api/v1/nodes/{id}/credentials` listing metadata only.",
+        "required": [
+          "node_id",
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeCredentialSummary"
+            },
+            "description": "Credential metadata ordered newest-first (never contains plaintext secrets or hashes)."
+          },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Target node UUID."
+          }
+        }
+      },
       "NodeDisk": {
         "type": "object",
         "description": "Mounted host filesystem capacity reported in [`NodeHardware`].",
@@ -3296,6 +3754,32 @@
           }
         }
       },
+      "RevokeNodeCredentialsResponse": {
+        "type": "object",
+        "description": "Response returned by `DELETE /api/v1/nodes/{id}/credentials`.",
+        "required": [
+          "ok",
+          "node_id",
+          "revoked_count"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Target node UUID."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Always `true` when revocation succeeded."
+          },
+          "revoked_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of previously active credentials revoked by this operation.",
+            "minimum": 0
+          }
+        }
+      },
       "Role": {
         "type": "string",
         "description": "Coarse-grained RBAC role assigned to an authenticated Backplane console/API principal.",
@@ -3511,6 +3995,12 @@
       }
     },
     "securitySchemes": {
+      "agentHmac": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Backplane-Signature",
+        "description": "Per-node agent HMAC-SHA256 authentication headers: X-Backplane-Node (node UUID), X-Backplane-Timestamp (Unix secs, ±60s), X-Backplane-Nonce (unique replay nonce, TTL >= 120s), and X-Backplane-Signature = hex(HMAC-SHA256(sha256_hex(secret), METHOD\\nPATH_AND_QUERY\\nTIMESTAMP\\nNONCE\\nSHA256_HEX(BODY)))"
+      },
       "basicAuth": {
         "type": "http",
         "scheme": "basic",
@@ -3519,7 +4009,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "HTTP Bearer token authentication for node agent heartbeats and job results"
+        "description": "Legacy global HTTP Bearer token fallback for node agent heartbeats and job results (controlled by BACKPLANE_ALLOW_LEGACY_AGENT_TOKEN)"
       },
       "sessionCookie": {
         "type": "apiKey",

@@ -603,6 +603,76 @@ export type LoginRequest = {
 };
 
 /**
+ * Response returned once by `POST /api/v1/nodes/{id}/credentials` and
+ * `POST /api/v1/nodes/{id}/credentials/rotate`.
+ *
+ * The plaintext `token` is never persisted in SQLite, never logged, and never returned again.
+ */
+export type NodeCredentialIssuedResponse = {
+    /**
+     * Persisted credential metadata (without secret material).
+     */
+    credential: NodeCredentialSummary;
+    /**
+     * One-time plaintext per-node agent secret token.
+     */
+    token: string;
+};
+
+/**
+ * Lifecycle state of a per-node agent credential stored in `agent_node_credentials`.
+ */
+export type NodeCredentialStatus = 'active' | 'revoked';
+
+/**
+ * Public metadata for a per-node agent credential (never exposes the plaintext token or hash).
+ */
+export type NodeCredentialSummary = {
+    /**
+     * UTC timestamp when the credential was created.
+     */
+    created_at: string;
+    /**
+     * Unique credential token identifier.
+     */
+    id: string;
+    /**
+     * UTC timestamp when this credential last authenticated a node agent request.
+     */
+    last_used_at?: string | null;
+    /**
+     * Node UUID bound to this credential.
+     */
+    node_id: string;
+    /**
+     * UTC timestamp when the credential was revoked, if applicable.
+     */
+    revoked_at?: string | null;
+    /**
+     * UTC timestamp when the credential was rotated, if applicable.
+     */
+    rotated_at?: string | null;
+    /**
+     * Lifecycle status (`active` or `revoked`).
+     */
+    status: NodeCredentialStatus;
+};
+
+/**
+ * Response returned by `GET /api/v1/nodes/{id}/credentials` listing metadata only.
+ */
+export type NodeCredentialsListResponse = {
+    /**
+     * Credential metadata ordered newest-first (never contains plaintext secrets or hashes).
+     */
+    credentials: Array<NodeCredentialSummary>;
+    /**
+     * Target node UUID.
+     */
+    node_id: string;
+};
+
+/**
  * Mounted host filesystem capacity reported in [`NodeHardware`].
  */
 export type NodeDisk = {
@@ -1041,6 +1111,24 @@ export type ReportedInstance = {
 };
 
 /**
+ * Response returned by `DELETE /api/v1/nodes/{id}/credentials`.
+ */
+export type RevokeNodeCredentialsResponse = {
+    /**
+     * Target node UUID.
+     */
+    node_id: string;
+    /**
+     * Always `true` when revocation succeeded.
+     */
+    ok: boolean;
+    /**
+     * Number of previously active credentials revoked by this operation.
+     */
+    revoked_count: number;
+};
+
+/**
  * Coarse-grained RBAC role assigned to an authenticated Backplane console/API principal.
  */
 export type Role = 'owner' | 'operator' | 'support' | 'viewer';
@@ -1195,11 +1283,11 @@ export type PostAgentHeartbeatErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Bearer token
+     * Missing, expired, revoked, or invalid agent credentials
      */
     401: ApiErrorBody;
     /**
-     * Node name conflict
+     * Node name conflict, replayed nonce, or authenticated node_id mismatch
      */
     409: ApiErrorBody;
     /**
@@ -1237,7 +1325,7 @@ export type PostAgentJobResultErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Missing or invalid Bearer token
+     * Missing, expired, revoked, or invalid agent credentials
      */
     401: ApiErrorBody;
     /**
@@ -1245,7 +1333,7 @@ export type PostAgentJobResultErrors = {
      */
     404: ApiErrorBody;
     /**
-     * Job belongs to another node or is not running
+     * Job belongs to another node, nonce replayed, authenticated node_id mismatch, or job is not running
      */
     409: ApiErrorBody;
     /**
@@ -1768,6 +1856,186 @@ export type GetJobArtifactResponses = {
 };
 
 export type GetJobArtifactResponse = GetJobArtifactResponses[keyof GetJobArtifactResponses];
+
+export type DeleteNodeCredentialsData = {
+    body?: never;
+    path: {
+        /**
+         * Node UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/nodes/{id}/credentials';
+};
+
+export type DeleteNodeCredentialsErrors = {
+    /**
+     * Invalid node UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Owner role required, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
+    /**
+     * No credentials found for node
+     */
+    404: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type DeleteNodeCredentialsError = DeleteNodeCredentialsErrors[keyof DeleteNodeCredentialsErrors];
+
+export type DeleteNodeCredentialsResponses = {
+    /**
+     * Node agent credentials revoked
+     */
+    200: RevokeNodeCredentialsResponse;
+};
+
+export type DeleteNodeCredentialsResponse = DeleteNodeCredentialsResponses[keyof DeleteNodeCredentialsResponses];
+
+export type GetNodeCredentialsData = {
+    body?: never;
+    path: {
+        /**
+         * Node UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/nodes/{id}/credentials';
+};
+
+export type GetNodeCredentialsErrors = {
+    /**
+     * Invalid node UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Owner role required
+     */
+    403: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type GetNodeCredentialsError = GetNodeCredentialsErrors[keyof GetNodeCredentialsErrors];
+
+export type GetNodeCredentialsResponses = {
+    /**
+     * Per-node agent credential metadata (secrets never exposed)
+     */
+    200: NodeCredentialsListResponse;
+};
+
+export type GetNodeCredentialsResponse = GetNodeCredentialsResponses[keyof GetNodeCredentialsResponses];
+
+export type PostNodeCredentialsData = {
+    body?: never;
+    path: {
+        /**
+         * Node UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/nodes/{id}/credentials';
+};
+
+export type PostNodeCredentialsErrors = {
+    /**
+     * Invalid node UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Owner role required, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
+    /**
+     * Node already has an active credential
+     */
+    409: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostNodeCredentialsError = PostNodeCredentialsErrors[keyof PostNodeCredentialsErrors];
+
+export type PostNodeCredentialsResponses = {
+    /**
+     * Per-node agent credential created; plaintext token returned once
+     */
+    201: NodeCredentialIssuedResponse;
+};
+
+export type PostNodeCredentialsResponse = PostNodeCredentialsResponses[keyof PostNodeCredentialsResponses];
+
+export type PostRotateNodeCredentialsData = {
+    body?: never;
+    path: {
+        /**
+         * Node UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/nodes/{id}/credentials/rotate';
+};
+
+export type PostRotateNodeCredentialsErrors = {
+    /**
+     * Invalid node UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Missing or invalid credentials
+     */
+    401: ApiErrorBody;
+    /**
+     * Owner role required, invalid CSRF token, or mismatched Origin
+     */
+    403: ApiErrorBody;
+    /**
+     * No active credential found for node
+     */
+    404: ApiErrorBody;
+    /**
+     * Internal server error
+     */
+    500: ApiErrorBody;
+};
+
+export type PostRotateNodeCredentialsError = PostRotateNodeCredentialsErrors[keyof PostRotateNodeCredentialsErrors];
+
+export type PostRotateNodeCredentialsResponses = {
+    /**
+     * Per-node agent credential rotated; new plaintext token returned once
+     */
+    200: NodeCredentialIssuedResponse;
+};
+
+export type PostRotateNodeCredentialsResponse = PostRotateNodeCredentialsResponses[keyof PostRotateNodeCredentialsResponses];
 
 export type GetNodeMetricsData = {
     body?: never;

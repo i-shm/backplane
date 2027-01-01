@@ -93,10 +93,9 @@ pub async fn post_login(
 
     let verified = verify_user_credentials(&state, &username, &request.password).await?;
     let Some((canonical_user, role)) = verified else {
-        let (failures, locked_retry) =
-            state
-                .login_limiter
-                .record_failure(&client_ip, &username, now);
+        let (failures, locked_retry) = state
+            .login_limiter
+            .record_failure(&client_ip, &username, now);
         state
             .record_audit(AuditEventInput {
                 at: now,
@@ -144,11 +143,8 @@ pub async fn post_login(
 
     let csrf_token = derive_csrf_token(&raw_token);
     let secure = is_https_request(&headers, &uri);
-    let cookie_value = build_session_cookie(
-        &raw_token,
-        state.session_absolute_ttl.num_seconds(),
-        secure,
-    );
+    let cookie_value =
+        build_session_cookie(&raw_token, state.session_absolute_ttl.num_seconds(), secure);
 
     state
         .record_audit(AuditEventInput {

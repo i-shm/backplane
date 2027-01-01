@@ -109,6 +109,18 @@ pub enum StoreError {
         /// Target session identifier.
         session_id: String,
     },
+    /// Node already has an active per-node agent credential.
+    #[error("node '{node_id}' already has an active agent credential; rotate or revoke it first")]
+    NodeCredentialAlreadyExists {
+        /// Target node UUID.
+        node_id: NodeId,
+    },
+    /// Referenced node has no matching agent credential.
+    #[error("no agent credential found for node '{node_id}'")]
+    NodeCredentialNotFound {
+        /// Target node UUID.
+        node_id: NodeId,
+    },
     /// Stored database row failed domain decoding.
     #[error("corrupted database record: {message}")]
     CorruptedRecord {
@@ -264,6 +276,15 @@ impl From<StoreError> for ApiError {
             ),
             StoreError::SessionNotFound { session_id } => {
                 Self::not_found(format!("session '{session_id}' was not found"))
+            }
+            StoreError::NodeCredentialAlreadyExists { node_id } => Self::conflict(
+                "credential_already_exists",
+                format!(
+                    "node '{node_id}' already has an active agent credential; rotate or revoke it first"
+                ),
+            ),
+            StoreError::NodeCredentialNotFound { node_id } => {
+                Self::not_found(format!("no agent credential found for node '{node_id}'"))
             }
             other => Self::internal(other),
         }

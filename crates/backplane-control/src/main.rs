@@ -28,6 +28,7 @@ async fn run() -> Result<(), ControlError> {
     let state = AppState::new(store, config.auth)
         .with_users(config.users)
         .with_basic_auth_enabled(config.allow_basic_auth)
+        .with_legacy_agent_token_enabled(config.allow_legacy_agent_token)
         .with_archive_root(config.archive_root);
     let router = build_router(state);
 

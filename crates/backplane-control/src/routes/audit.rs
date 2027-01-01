@@ -71,7 +71,12 @@ pub async fn get_audit(
         ));
     }
 
-    let since = match params.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let since = match params
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => {
             let parsed = DateTime::parse_from_rfc3339(raw)
                 .map(|dt| dt.with_timezone(&Utc))

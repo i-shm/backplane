@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetAuditLogData, GetAuditLogErrors, GetAuditLogResponses, GetAuthSessionData, GetAuthSessionErrors, GetAuthSessionResponses, GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetNodeMetricsData, GetNodeMetricsErrors, GetNodeMetricsResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostAuthLoginData, PostAuthLoginErrors, PostAuthLoginResponses, PostAuthLogoutData, PostAuthLogoutErrors, PostAuthLogoutResponses, PostAuthRevokeSessionData, PostAuthRevokeSessionErrors, PostAuthRevokeSessionResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses } from './types.gen';
+import type { DeleteNodeCredentialsData, DeleteNodeCredentialsErrors, DeleteNodeCredentialsResponses, GetAuditLogData, GetAuditLogErrors, GetAuditLogResponses, GetAuthSessionData, GetAuthSessionErrors, GetAuthSessionResponses, GetFleetData, GetFleetErrors, GetFleetResponses, GetHealthzData, GetHealthzResponses, GetJobArtifactData, GetJobArtifactErrors, GetJobArtifactResponses, GetJobData, GetJobErrors, GetJobResponses, GetNodeCredentialsData, GetNodeCredentialsErrors, GetNodeCredentialsResponses, GetNodeMetricsData, GetNodeMetricsErrors, GetNodeMetricsResponses, GetOpenApiData, GetOpenApiErrors, GetOpenApiResponses, PatchInstanceResourcesData, PatchInstanceResourcesErrors, PatchInstanceResourcesResponses, PostAgentHeartbeatData, PostAgentHeartbeatErrors, PostAgentHeartbeatResponses, PostAgentJobResultData, PostAgentJobResultErrors, PostAgentJobResultResponses, PostAuthLoginData, PostAuthLoginErrors, PostAuthLoginResponses, PostAuthLogoutData, PostAuthLogoutErrors, PostAuthLogoutResponses, PostAuthRevokeSessionData, PostAuthRevokeSessionErrors, PostAuthRevokeSessionResponses, PostInstanceActionData, PostInstanceActionErrors, PostInstanceActionResponses, PostInstanceData, PostInstanceErrors, PostInstanceRemoveData, PostInstanceRemoveErrors, PostInstanceRemoveResponses, PostInstanceResourcesApplyData, PostInstanceResourcesApplyErrors, PostInstanceResourcesApplyResponses, PostInstanceResponses, PostInstanceUpdateData, PostInstanceUpdateErrors, PostInstanceUpdateResponses, PostNodeCredentialsData, PostNodeCredentialsErrors, PostNodeCredentialsResponses, PostRotateNodeCredentialsData, PostRotateNodeCredentialsErrors, PostRotateNodeCredentialsResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -21,9 +21,13 @@ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends 
 /**
  * Accepts a node agent heartbeat, idempotently upserts node/instance inventory, and atomically
  * claims at most one pending lifecycle job for the reporting node.
+ *
+ * When authenticated via per-node HMAC credentials, `heartbeat.node_id` must match the
+ * authenticated credential's bound node UUID; mismatched payloads are rejected with `409 Conflict`
+ * and audited.
  */
 export const postAgentHeartbeat = <ThrowOnError extends boolean = false>(options: Options<PostAgentHeartbeatData, ThrowOnError>): RequestResult<PostAgentHeartbeatResponses, PostAgentHeartbeatErrors, ThrowOnError> => (options.client ?? client).post<PostAgentHeartbeatResponses, PostAgentHeartbeatErrors, ThrowOnError>({
-    security: [{ scheme: 'bearer', type: 'http' }],
+    security: [{ name: 'X-Backplane-Signature', type: 'apiKey' }, { scheme: 'bearer', type: 'http' }],
     url: '/api/v1/agents/heartbeat',
     ...options,
     headers: {
@@ -34,9 +38,13 @@ export const postAgentHeartbeat = <ThrowOnError extends boolean = false>(options
 
 /**
  * Records the terminal execution result of a `running` job reported by a node agent.
+ *
+ * When authenticated via per-node HMAC credentials, both `request.node_id` and the target job's
+ * owning node must match the authenticated node UUID; cross-node submissions are rejected with
+ * `409 Conflict` and audited.
  */
 export const postAgentJobResult = <ThrowOnError extends boolean = false>(options: Options<PostAgentJobResultData, ThrowOnError>): RequestResult<PostAgentJobResultResponses, PostAgentJobResultErrors, ThrowOnError> => (options.client ?? client).post<PostAgentJobResultResponses, PostAgentJobResultErrors, ThrowOnError>({
-    security: [{ scheme: 'bearer', type: 'http' }],
+    security: [{ name: 'X-Backplane-Signature', type: 'apiKey' }, { scheme: 'bearer', type: 'http' }],
     url: '/api/v1/agents/jobs/{job_id}/result',
     ...options,
     headers: {
@@ -265,6 +273,66 @@ export const getJobArtifact = <ThrowOnError extends boolean = false>(options: Op
             type: 'apiKey'
         }, { scheme: 'basic', type: 'http' }],
     url: '/api/v1/jobs/{id}/artifact',
+    ...options
+});
+
+/**
+ * Revokes all active per-node agent credentials for `id` (`owner` role only).
+ */
+export const deleteNodeCredentials = <ThrowOnError extends boolean = false>(options: Options<DeleteNodeCredentialsData, ThrowOnError>): RequestResult<DeleteNodeCredentialsResponses, DeleteNodeCredentialsErrors, ThrowOnError> => (options.client ?? client).delete<DeleteNodeCredentialsResponses, DeleteNodeCredentialsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/api/v1/nodes/{id}/credentials',
+    ...options
+});
+
+/**
+ * Lists per-node agent credential metadata for `id` (`owner` role only).
+ *
+ * Plaintext tokens and SHA-256 secret hashes are never returned by this endpoint.
+ */
+export const getNodeCredentials = <ThrowOnError extends boolean = false>(options: Options<GetNodeCredentialsData, ThrowOnError>): RequestResult<GetNodeCredentialsResponses, GetNodeCredentialsErrors, ThrowOnError> => (options.client ?? client).get<GetNodeCredentialsResponses, GetNodeCredentialsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/api/v1/nodes/{id}/credentials',
+    ...options
+});
+
+/**
+ * Generates a new active per-node agent credential for `id` (`owner` role only) and returns the
+ * plaintext token **once**.
+ *
+ * Only the SHA-256 hash is persisted in SQLite (`agent_node_credentials`); the plaintext secret
+ * is never stored, logged, or returned again. Fails with `409 Conflict` if `id` already has an
+ * active credential (use `POST /api/v1/nodes/{id}/credentials/rotate` instead).
+ */
+export const postNodeCredentials = <ThrowOnError extends boolean = false>(options: Options<PostNodeCredentialsData, ThrowOnError>): RequestResult<PostNodeCredentialsResponses, PostNodeCredentialsErrors, ThrowOnError> => (options.client ?? client).post<PostNodeCredentialsResponses, PostNodeCredentialsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/api/v1/nodes/{id}/credentials',
+    ...options
+});
+
+/**
+ * Rotates the active per-node agent credential for `id` (`owner` role only), atomically revoking
+ * prior active credentials and returning the new plaintext token **once**.
+ */
+export const postRotateNodeCredentials = <ThrowOnError extends boolean = false>(options: Options<PostRotateNodeCredentialsData, ThrowOnError>): RequestResult<PostRotateNodeCredentialsResponses, PostRotateNodeCredentialsErrors, ThrowOnError> => (options.client ?? client).post<PostRotateNodeCredentialsResponses, PostRotateNodeCredentialsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'backplane_session',
+            type: 'apiKey'
+        }, { scheme: 'basic', type: 'http' }],
+    url: '/api/v1/nodes/{id}/credentials/rotate',
     ...options
 });
 

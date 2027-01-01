@@ -23,10 +23,11 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn run(config: AgentConfig) -> Result<(), AgentError> {
+async fn run(mut config: AgentConfig) -> Result<(), AgentError> {
+    config.apply_env_fallbacks();
     config.validate()?;
     let platform = build_platform(&config);
-    let client = HeartbeatClient::new(&config.control_url, config.agent_token.clone())?;
+    let client = HeartbeatClient::from_config(&config)?;
     run_agent(platform, config, client, shutdown_signal()).await
 }
 

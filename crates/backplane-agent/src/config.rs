@@ -32,9 +32,17 @@ pub struct AgentConfig {
     #[arg(long, env = "BACKPLANE_CONTROL_URL")]
     pub control_url: String,
 
-    /// Bearer token used to authenticate heartbeat and job-result requests to the control plane.
-    #[arg(long, env = "BACKPLANE_AGENT_TOKEN")]
+    /// Legacy global Bearer token fallback used when `agent_secret` is not configured.
+    #[arg(long, env = "BACKPLANE_AGENT_TOKEN", default_value = "")]
     pub agent_token: String,
+
+    /// Per-node secret token used to sign `/api/v1/agents/*` requests with HMAC-SHA256 headers
+    /// (`X-Backplane-Node`, `X-Backplane-Timestamp`, `X-Backplane-Nonce`, `X-Backplane-Signature`).
+    ///
+    /// Configured via `--agent-secret`, `BACKPLANE_AGENT_SECRET`, or fallback `AGENT_SECRET`
+    /// environment variable. When set, takes precedence over legacy `agent_token`.
+    #[arg(long, env = "BACKPLANE_AGENT_SECRET")]
+    pub agent_secret: Option<String>,
 
     /// Stable UUID identifying this node.
     #[arg(long, env = "BACKPLANE_NODE_ID")]
@@ -79,6 +87,10 @@ impl fmt::Debug for AgentConfig {
         f.debug_struct("AgentConfig")
             .field("control_url", &self.control_url)
             .field("agent_token", &"[REDACTED]")
+            .field(
+                "agent_secret",
+                &self.agent_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("node_id", &self.node_id)
             .field("node_name", &self.node_name)
             .field("podman_socket", &self.podman_socket)
@@ -92,6 +104,50 @@ impl fmt::Debug for AgentConfig {
 }
 
 impl AgentConfig {
+    /// Applies environment fallbacks not bound directly to a single clap `env` key
+    /// (specifically `AGENT_SECRET` when neither `--agent-secret` nor `BACKPLANE_AGENT_SECRET`
+    /// was supplied).
+    pub fn apply_env_fallbacks(&mut self) {
+        self.apply_env_fallbacks_with(|key| std::env::var(key).ok());
+    }
+
+    /// Applies environment fallbacks using a custom lookup closure (useful in unit tests without
+    /// mutating process environment variables).
+    pub fn apply_env_fallbacks_with<F>(&mut self, lookup: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if self.effective_agent_secret().is_some() {
+            return;
+        }
+        if let Some(secret) = lookup("AGENT_SECRET")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            self.agent_secret = Some(secret);
+        }
+    }
+
+    /// Returns the trimmed per-node agent secret if configured and non-empty.
+    #[must_use]
+    pub fn effective_agent_secret(&self) -> Option<&str> {
+        self.agent_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the trimmed legacy global Bearer token if configured and non-empty.
+    #[must_use]
+    pub fn effective_agent_token(&self) -> Option<&str> {
+        let trimmed = self.agent_token.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
     /// Resolves the effective archive root directory.
     ///
     /// Returns [`Self::archive_root`] when explicitly configured; otherwise derives
@@ -124,9 +180,9 @@ impl AgentConfig {
             });
         }
 
-        if self.agent_token.trim().is_empty() {
+        if self.effective_agent_secret().is_none() && self.effective_agent_token().is_none() {
             return Err(AgentError::InvalidConfig {
-                message: "agent_token must not be empty".to_owned(),
+                message: "either agent_secret (BACKPLANE_AGENT_SECRET / AGENT_SECRET) or legacy agent_token (BACKPLANE_AGENT_TOKEN) must be configured".to_owned(),
             });
         }
 
@@ -187,6 +243,7 @@ mod tests {
         AgentConfig {
             control_url: "http://127.0.0.1:8080".to_owned(),
             agent_token: "super-secret-agent-token".to_owned(),
+            agent_secret: None,
             node_id: Uuid::nil(),
             node_name: "node-01".to_owned(),
             podman_socket: None,
@@ -200,12 +257,43 @@ mod tests {
 
     #[test]
     fn validates_config_and_redacts_token_in_debug() {
-        let cfg = valid_config();
+        let mut cfg = valid_config();
         cfg.validate().expect("valid config passes");
 
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("super-secret-agent-token"));
         assert!(debug.contains("[REDACTED]"));
+
+        // Per-node agent_secret works even without legacy agent_token and is redacted in Debug.
+        cfg.agent_token = String::new();
+        cfg.agent_secret = Some("bpa_per_node_super_secret".to_owned());
+        cfg.validate().expect("per-node secret alone is valid");
+        let per_node_debug = format!("{cfg:?}");
+        assert!(!per_node_debug.contains("bpa_per_node_super_secret"));
+        assert!(per_node_debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn applies_agent_secret_env_fallback_without_overriding_explicit_secret() {
+        let mut cfg = valid_config();
+        cfg.agent_token = String::new();
+        cfg.apply_env_fallbacks_with(|key| {
+            (key == "AGENT_SECRET").then(|| "bpa_from_agent_secret_env".to_owned())
+        });
+        assert_eq!(
+            cfg.effective_agent_secret(),
+            Some("bpa_from_agent_secret_env")
+        );
+        cfg.validate().expect("valid after AGENT_SECRET fallback");
+
+        // Explicit secret is preserved over AGENT_SECRET fallback.
+        cfg.apply_env_fallbacks_with(|key| {
+            (key == "AGENT_SECRET").then(|| "bpa_should_not_override".to_owned())
+        });
+        assert_eq!(
+            cfg.effective_agent_secret(),
+            Some("bpa_from_agent_secret_env")
+        );
     }
 
     #[test]
